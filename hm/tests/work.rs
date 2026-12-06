@@ -506,6 +506,38 @@ fn a_plan_edited_after_the_first_dispatch_stops_new_starts_but_outcomes_are_reco
 }
 
 #[test]
+fn a_failed_fetch_stops_new_starts_but_the_running_thread_is_recorded() {
+    let s = Setup::new(&config(2, 3), 1, "NEVER");
+    let tasks: &[(&str, &str, &[&str])] = &[("a", "pa", &[]), ("b", "pb", &[])];
+    let id = s.plan(&plan_text(None, tasks));
+    // a has an open, held attempt; the recorded push address no longer leads
+    // anywhere when b's fetch runs.
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&id, "a", &start);
+    std::fs::write(s.p("hold"), "").unwrap();
+    std::fs::rename(s.p("remote.git"), s.p("gone.git")).unwrap();
+    let mut w = s.spawn(&id, "first");
+    s.wait_for_starts(1);
+    let until = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("no further task will start")) {
+        assert!(Instant::now() < until, "no halt message");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The run waits for a instead of exiting.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(w.child.try_wait().unwrap().is_none(), "exited with a open");
+    assert_eq!(s.open_attempts(), 1);
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let f = w.finish();
+    assert!(f.err.contains("no further task will start"), "{}", f.err);
+    assert_eq!(s.task(&id, "a").0, "approved");
+    assert_eq!(s.task(&id, "b").0, "planned");
+    assert_eq!(s.attempts(), 1);
+    assert_eq!(s.open_attempts(), 0);
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
 fn a_plan_that_was_never_approved_leaves_no_work_database() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     std::fs::write(s.p("plan.yaml"), plan_text(None, &[("a", "pa", &[])])).unwrap();

@@ -114,9 +114,10 @@ struct Supervisor {
     poll: Duration,
     last_poll: Instant,
     slots: BTreeMap<String, Slot>,
-    /// Set when the approval stopped verifying after the start: no new
-    /// attempt is started for the rest of this process, and this is the error
-    /// to exit with once no attempt is open.
+    /// Set when the approval stopped verifying after the start, or the fetch
+    /// of the publish branch failed: no new attempt is started for the rest of
+    /// this process, and this is the error to exit with once no attempt is
+    /// open.
     halted: Option<String>,
 }
 
@@ -428,7 +429,15 @@ impl Supervisor {
             return Ok(());
         }
         let dest = &approval.destination;
-        let start = fetch(&self.repo, dest)?;
+        let start = match fetch(&self.repo, dest) {
+            Ok(start) => start,
+            Err(e) => {
+                let why = format!("{e:#}");
+                eprintln!("hm work: no further task will start: {why}");
+                self.halted = Some(why);
+                return Ok(());
+            }
+        };
         let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
         let mut refused = self.refusal(snap, rows, task, &start, &thread)?;
         // A run folder that already exists is not ours.

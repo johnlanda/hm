@@ -65,6 +65,15 @@ pub fn at_push_url(publish: &Publish, push_url: String) -> Result<Destination> {
             publish.remote
         );
     }
+    let before_slash = push_url.split('/').next().unwrap_or("");
+    let absolute =
+        push_url.contains("://") || push_url.starts_with('/') || before_slash.contains(':');
+    if !absolute {
+        bail!(
+            "the push URL {push_url:?} of remote {} is a relative path; use an absolute path or a URL",
+            publish.remote
+        );
+    }
     Ok(Destination {
         remote: publish.remote.clone(),
         push_url,
@@ -258,4 +267,43 @@ pub fn verify(repo: &Path, id: &str) -> Result<Approval> {
         bail!("{id} is not as approved: {}", changed.join("; "));
     }
     Ok(approval)
+}
+
+#[cfg(test)]
+mod push_url_tests {
+    use super::*;
+
+    fn publish() -> Publish {
+        Publish {
+            repo: "o/r".into(),
+            remote: "origin".into(),
+            branch: "main".into(),
+        }
+    }
+
+    #[test]
+    fn absolute_addresses_are_accepted() {
+        for url in [
+            "https://github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "/srv/git/r.git",
+            "host:r.git",
+        ] {
+            let d = at_push_url(&publish(), url.to_string()).unwrap();
+            assert_eq!(d.push_url, url);
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        for url in ["../r.git", "r.git", "./r.git", "~/r.git", "dir/r:x.git"] {
+            let e = at_push_url(&publish(), url.to_string()).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "the push URL {url:?} of remote origin is a relative path; use an absolute path or a URL"
+                )
+            );
+        }
+    }
 }

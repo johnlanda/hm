@@ -22,6 +22,7 @@ pub mod plan;
 pub mod pr;
 pub mod private;
 pub mod proc;
+pub mod protected;
 pub mod queue;
 pub mod store;
 pub mod supervisor;

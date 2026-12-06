@@ -27,6 +27,7 @@ use crate::backlog::{Backlog, Status};
 use crate::config::{self, Config};
 use crate::model::Phase;
 use crate::plan::{self, Plan, Task};
+use crate::protected;
 use crate::store::Store;
 use crate::work::{self, Attempt, NewAttempt, Observation, Outcome, TaskRow};
 use crate::{git, private, proc};
@@ -230,6 +231,20 @@ impl Supervisor {
             return Ok(());
         }
         if let Some((outcome, commit)) = read_outcome(&attempt)? {
+            if let (Outcome::Approved, Some(c)) = (outcome, commit.as_deref()) {
+                let config = Config::parse(&attempt.config_text, "the recorded configuration")?;
+                let paths = protected::touched(&self.repo, &attempt.start_commit, c, &config.gate)?;
+                if !paths.is_empty() {
+                    let why = format!(
+                        "approved commit changes protected paths: {}",
+                        paths.join(", ")
+                    );
+                    work::abandon_attempt(&mut self.conn, thread, &why)?;
+                    eprintln!("hm work: {thread}: {why}");
+                    self.slots.remove(thread);
+                    return Ok(());
+                }
+            }
             work::finish_attempt(&mut self.conn, thread, outcome, commit.as_deref())?;
             eprintln!("hm work: {thread} is {}", outcome_name(outcome));
             self.slots.remove(thread);

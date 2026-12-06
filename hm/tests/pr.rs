@@ -82,6 +82,11 @@ fn fixture(approve: bool) -> Fixture {
 }
 
 fn fixture_with(approve: bool, summary: &str) -> Fixture {
+    fixture_full(approve, summary, false)
+}
+
+/// With `protected`, the approved commit adds `.hm/x` to a base commit.
+fn fixture_full(approve: bool, summary: &str, protected: bool) -> Fixture {
     let tmp = TempDir::new("pr");
     let repo = tmp.0.join("repo");
     let remote = tmp.0.join("remote.git");
@@ -92,7 +97,17 @@ fn fixture_with(approve: bool, summary: &str) -> Fixture {
     std::fs::write(repo.join("a.txt"), "1").unwrap();
     sh(&repo, &["add", "."]);
     sh(&repo, &["commit", "-q", "-m", "approved"]);
+    let mut base = sh(&repo, &["rev-parse", "HEAD"]);
+    if protected {
+        std::fs::create_dir_all(repo.join(".hm")).unwrap();
+        std::fs::write(repo.join(".hm/x"), "x").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "protected"]);
+    }
     let approved = sh(&repo, &["rev-parse", "HEAD"]);
+    if !protected {
+        base = approved.clone();
+    }
     std::fs::write(repo.join("a.txt"), "2").unwrap();
     sh(&repo, &["commit", "-q", "-am", "later"]);
     let later = sh(&repo, &["rev-parse", "HEAD"]);
@@ -105,7 +120,7 @@ fn fixture_with(approve: bool, summary: &str) -> Fixture {
     // The worktree never exists: the push must not need it.
     let cfg = serde_json::json!({
         "id": ID, "repo": repo, "worktree": run_dir.join("worktree"),
-        "branch": "hm/t1", "base_commit": approved, "task": "# Add the thing\n\nDo it.",
+        "branch": "hm/t1", "base_commit": base, "task": "# Add the thing\n\nDo it.",
         "gate": "sh /Users/alice/gate.sh",
     });
     std::fs::write(run_dir.join("run.json"), cfg.to_string()).unwrap();
@@ -193,6 +208,22 @@ fi
 
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn a_commit_that_changes_dot_hm_is_refused_before_any_push() {
+    let f = fixture_full(true, "The summary of the change.", true);
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let o = f.hm(extra);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("the approved commit changes protected paths: .hm/x; nothing was pushed"),
+            "{err}"
+        );
+    }
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
 }
 
 #[test]

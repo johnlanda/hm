@@ -1,0 +1,567 @@
+//! Plans: the YAML task format, its validation, rendering one task to the
+//! Markdown a builder receives, and storing a plan in the repository.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::git;
+
+const DEFAULT_MAX_TASKS: i64 = 8;
+const MAX_RENDERED: usize = 6144;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub version: u32,
+    #[serde(default, deserialize_with = "opt_text")]
+    pub goal: Option<String>,
+    #[serde(default, deserialize_with = "opt_text")]
+    pub planned_at: Option<String>,
+    #[serde(deserialize_with = "seq")]
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    #[serde(deserialize_with = "text")]
+    pub key: String,
+    #[serde(deserialize_with = "text")]
+    pub title: String,
+    #[serde(deserialize_with = "text")]
+    pub why: String,
+    #[serde(deserialize_with = "strings")]
+    pub change: Vec<String>,
+    #[serde(deserialize_with = "strings")]
+    pub limits: Vec<String>,
+    #[serde(deserialize_with = "strings")]
+    pub done_when: Vec<String>,
+    #[serde(deserialize_with = "strings")]
+    pub paths: Vec<String>,
+    #[serde(default, deserialize_with = "strings")]
+    pub needs: Vec<String>,
+    #[serde(default, deserialize_with = "seq")]
+    pub backlog: Vec<u32>,
+}
+
+// Strict YAML types: a value that is present must be a string or a list as
+// the field says. `null`, a bare key, a number or a boolean is refused, where
+// the default readers would convert it or treat it as empty.
+
+struct StrictText;
+
+impl serde::de::Visitor<'_> for StrictText {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_str<E>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+}
+
+struct Text(String);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Text, D::Error> {
+        d.deserialize_any(StrictText).map(Text)
+    }
+}
+
+fn text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    d.deserialize_any(StrictText)
+}
+
+fn opt_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    text(d).map(Some)
+}
+
+struct StrictSeq<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for StrictSeq<T> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Vec<T>, A::Error> {
+        let mut v = Vec::new();
+        while let Some(x) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(v)
+    }
+}
+
+fn seq<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    d.deserialize_any(StrictSeq(std::marker::PhantomData))
+}
+
+fn strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(seq::<D, Text>(d)?.into_iter().map(|t| t.0).collect())
+}
+
+/// `max_tasks` for the repository containing `repo`: the config file's, or 8.
+pub fn max_tasks(repo: &Path) -> Result<i64> {
+    Ok(crate::config::load(repo)?.map_or(DEFAULT_MAX_TASKS, |c| c.work.max_tasks))
+}
+
+/// Parse and validate a plan. `name` is the file name used in messages.
+pub fn parse(bytes: &[u8], name: &str, max_tasks: i64) -> Result<Plan> {
+    let plan: Plan = serde_yaml_ng::from_slice(bytes).map_err(|e| anyhow!("{name}: {e}"))?;
+    validate(&plan, max_tasks).map_err(|e| anyhow!("{name}: {e}"))?;
+    Ok(plan)
+}
+
+fn list(items: &[String]) -> bool {
+    !items.is_empty() && !items.iter().any(|s| s.is_empty())
+}
+
+fn validate(plan: &Plan, max_tasks: i64) -> Result<()> {
+    if plan.version != 1 {
+        bail!("version must be 1");
+    }
+    if plan.goal.as_deref().is_some_and(|g| g != "goal.md") {
+        bail!("goal must be exactly goal.md");
+    }
+    if plan.tasks.is_empty() {
+        bail!("tasks must not be empty");
+    }
+    if plan.tasks.len() as i64 > max_tasks {
+        bail!("{} tasks, at most {max_tasks} allowed", plan.tasks.len());
+    }
+    let mut index = HashMap::new();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        let ok = (1..=32).contains(&t.key.len())
+            && t.key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            bail!(
+                "task {}: key {:?} must match [a-z0-9-]{{1,32}}",
+                i + 1,
+                t.key
+            );
+        }
+        if index.insert(t.key.as_str(), i).is_some() {
+            bail!("task {}: duplicate key", t.key);
+        }
+    }
+    for t in &plan.tasks {
+        let k = &t.key;
+        if t.title.is_empty() || t.title.contains(['\n', '\r']) || t.title.len() > 72 {
+            bail!("task {k}: title must be one non-empty line of at most 72 bytes");
+        }
+        if t.why.is_empty() {
+            bail!("task {k}: why must not be empty");
+        }
+        for (field, items) in [
+            ("change", &t.change),
+            ("limits", &t.limits),
+            ("done_when", &t.done_when),
+            ("paths", &t.paths),
+        ] {
+            if !list(items) {
+                bail!("task {k}: {field} must be a non-empty list of non-empty strings");
+            }
+        }
+        for p in &t.paths {
+            if p.starts_with('/') || p.split('/').any(|c| c.is_empty() || c == ".." || c == ".") {
+                bail!(
+                    "task {k}: paths: {p:?} must be relative, with no `.`, `..` or empty component"
+                );
+            }
+        }
+        for (i, n) in t.needs.iter().enumerate() {
+            if n == k {
+                bail!("task {k}: needs: a task cannot need itself");
+            }
+            if !index.contains_key(n.as_str()) {
+                bail!("task {k}: needs: {n:?} is not a task in the plan");
+            }
+            if t.needs[..i].contains(n) {
+                bail!("task {k}: needs: {n:?} is listed twice");
+            }
+        }
+        for (i, b) in t.backlog.iter().enumerate() {
+            if *b == 0 || t.backlog[..i].contains(b) {
+                bail!("task {k}: backlog: {b} must be positive and listed once");
+            }
+        }
+        if render(t).len() > MAX_RENDERED {
+            bail!("task {k}: rendered task is over {MAX_RENDERED} bytes");
+        }
+    }
+    // Depth-first search; 1 = on the current path, 2 = finished.
+    let mut state = vec![0u8; plan.tasks.len()];
+    for start in 0..plan.tasks.len() {
+        let mut stack = vec![(start, 0)];
+        while let Some((i, next)) = stack.pop() {
+            if next == 0 {
+                match state[i] {
+                    2 => continue,
+                    1 => bail!("needs: there is a cycle through task {}", plan.tasks[i].key),
+                    _ => state[i] = 1,
+                }
+            }
+            match plan.tasks[i].needs.get(next) {
+                Some(n) => {
+                    stack.push((i, next + 1));
+                    stack.push((index[n.as_str()], 0));
+                }
+                None => state[i] = 2,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The lowercase hex SHA-1 that `git hash-object --stdin` gives the task
+/// serialised as JSON. It depends only on the task's fields, not on `render`.
+/// It is hashed in a SHA-1 context (`git::hash_bytes_sha1`), so a repository
+/// that uses another object format gives the same value.
+pub fn task_hash(t: &Task) -> Result<String> {
+    git::hash_bytes_sha1(serde_json::to_string(t)?.as_bytes())
+}
+
+/// The Markdown a builder receives for one task.
+pub fn render(t: &Task) -> String {
+    let mut out = format!("# {}\n\n{}\n", t.title, t.why.trim_end());
+    section(&mut out, "Change", &t.change);
+    section(&mut out, "Limits", &t.limits);
+    section(&mut out, "Done when", &t.done_when);
+    section(&mut out, "Files this task expects to touch", &t.paths);
+    out
+}
+
+fn section(out: &mut String, heading: &str, items: &[String]) {
+    out.push_str(&format!("\n## {heading}\n\n"));
+    for item in items {
+        out.push_str(&format!("- {item}\n"));
+    }
+}
+
+/// One line per task, for `hm plan check`.
+pub fn summary(plan: &Plan) -> String {
+    let mut out = String::new();
+    for t in &plan.tasks {
+        out.push_str(&format!("{}  {}", t.key, t.title));
+        if !t.needs.is_empty() {
+            out.push_str(&format!("  needs: {}", t.needs.join(", ")));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Validate the plan file at `file`, without writing anything.
+pub fn check(file: &Path, repo: &Path) -> Result<Plan> {
+    let bytes = fs::read(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+    parse(&bytes, &file.display().to_string(), max_tasks(repo)?)
+}
+
+/// Where the plans of `repo` are kept: `hm/plans` in its common Git directory.
+fn plans_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(git::common_dir(repo)?.join("hm").join("plans"))
+}
+
+/// Validate and store the plan under `hm/plans/p<n>` in the repository's
+/// common Git directory; returns `p<n>`.
+pub fn import(file: &Path, repo: &Path) -> Result<String> {
+    let bytes = fs::read(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+    let plan = parse(&bytes, &file.display().to_string(), max_tasks(repo)?)?;
+    let goal = plan.goal.as_ref().map(|g| file.with_file_name(g));
+    if let Some(g) = &goal
+        && !g.is_file()
+    {
+        bail!("{}: goal file not found", g.display());
+    }
+    let plans = plans_dir(repo)?;
+    crate::private::create_dir_all(&plans)?;
+    if let Some(hm_dir) = plans.parent() {
+        fs::set_permissions(hm_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    for n in 1u64.. {
+        let dir = plans.join(format!("p{n}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                let copied = fs::write(dir.join("plan.yaml"), &bytes).and_then(|()| match &goal {
+                    Some(g) => fs::copy(g, dir.join("goal.md")).map(|_| ()),
+                    None => Ok(()),
+                });
+                if let Err(e) = copied {
+                    let _ = fs::remove_dir_all(&dir);
+                    bail!("{}: {e}", dir.display());
+                }
+                return Ok(format!("p{n}"));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => bail!("{}: {e}", dir.display()),
+        }
+    }
+    unreachable!()
+}
+
+/// Load and validate a stored plan by id, for later steps.
+pub fn load_stored(id: &str, repo: &Path) -> Result<Plan> {
+    Ok(load_stored_bytes(id, repo)?.0)
+}
+
+/// Like `load_stored`, also returning the bytes of `plan.yaml` that were
+/// validated, so a caller can hash exactly those.
+pub fn load_stored_bytes(id: &str, repo: &Path) -> Result<(Plan, Vec<u8>)> {
+    let stored = read_stored(id, repo)?;
+    Ok((stored.plan?, stored.bytes))
+}
+
+/// The bytes of a stored `plan.yaml` and the outcome of validating them.
+pub struct Stored {
+    pub bytes: Vec<u8>,
+    pub plan: Result<Plan>,
+}
+
+/// Read a stored plan once. An unknown id or an unreadable file is an error;
+/// a plan that does not validate is reported in `plan`, so a caller that
+/// only needs the bytes can still use them.
+pub fn read_stored(id: &str, repo: &Path) -> Result<Stored> {
+    let digits = id.strip_prefix('p').unwrap_or("");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("{id:?} is not a plan id");
+    }
+    let path = plans_dir(repo)?.join(id).join("plan.yaml");
+    let bytes = fs::read(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let plan = parse(&bytes, &path.display().to_string(), max_tasks(repo)?);
+    Ok(Stored { bytes, plan })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_hash_is_the_sha1_blob_hash_of_the_json() {
+        // Git's SHA-1 values for two blobs, whatever the checkout's format.
+        assert_eq!(
+            git::hash_bytes_sha1(b"").unwrap(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            git::hash_bytes_sha1(b"hello\n").unwrap(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+        let p = parse(EXAMPLE.as_bytes(), "t", 10).unwrap();
+        let json = serde_json::to_string(&p.tasks[0]).unwrap();
+        assert_eq!(
+            task_hash(&p.tasks[0]).unwrap(),
+            git::hash_bytes_sha1(json.as_bytes()).unwrap()
+        );
+    }
+
+    #[test]
+    fn task_hash_follows_the_fields() {
+        let hash = |y: &str| {
+            let p = parse(y.as_bytes(), "t", 10).unwrap();
+            task_hash(&p.tasks[0]).unwrap()
+        };
+        let base = EXAMPLE;
+        let h = hash(base);
+        assert_eq!(h, hash(base));
+        assert_eq!(h.len(), 40);
+        assert!(
+            h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_ne!(h, hash(&base.replace("Report thread", "Show thread")));
+        assert_ne!(
+            h,
+            hash(&base.replace("builds one report", "builds two reports"))
+        );
+        assert_ne!(
+            h,
+            hash(&base.replace("hm/src/osc7501.rs\n    needs", "hm/src/other.rs\n    needs"))
+        );
+    }
+
+    const EXAMPLE: &str = "\
+version: 1
+goal: goal.md
+planned_at: 13bc091
+tasks:
+  - key: osc7501
+    title: Report thread status to the terminal with OSC 7501
+    why: |
+      Herdr Core shows what a program is doing only when the program prints
+      an OSC 7501 report. hm prints none.
+    change:
+      - Add hm/src/osc7501.rs with a pure function that builds one report.
+    limits:
+      - No new dependency.
+    done_when:
+      - sh hm/gate.sh passes.
+    paths:
+      - hm/src/osc7501.rs
+    needs: []
+    backlog: [6]
+";
+
+    const TITLE: &str = "title: Report thread status to the terminal with OSC 7501";
+    const WHY: &str = "why: |\n      Herdr Core shows what a program is doing only when the program prints\n      an OSC 7501 report. hm prints none.\n";
+    const DONE: &str = "done_when:\n      - sh hm/gate.sh passes.\n";
+    const PATHS: &str = "paths:\n      - hm/src/osc7501.rs\n";
+    const CHANGE: &str =
+        "change:\n      - Add hm/src/osc7501.rs with a pure function that builds one report.\n";
+
+    fn err(text: &str) -> String {
+        format!("{:#}", parse(text.as_bytes(), "p.yaml", 8).unwrap_err())
+    }
+
+    fn task(key: &str, extra: &str) -> String {
+        format!(
+            "  - key: {key}\n    title: T\n    why: w\n    change: [c]\n    limits: [l]\n    done_when: [d]\n    paths: [a/b]\n{extra}"
+        )
+    }
+
+    fn plan(tasks: &[String]) -> String {
+        format!("version: 1\ntasks:\n{}", tasks.concat())
+    }
+
+    /// The example with one piece of text replaced.
+    fn with(from: &str, to: &str) -> String {
+        assert!(EXAMPLE.contains(from), "{from}");
+        EXAMPLE.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn example_loads_and_renders() {
+        let p = parse(EXAMPLE.as_bytes(), "p.yaml", 8).unwrap();
+        assert_eq!(p.tasks[0].backlog, [6]);
+        assert!(summary(&p).starts_with("osc7501  Report thread"));
+        assert_eq!(
+            render(&p.tasks[0]),
+            "# Report thread status to the terminal with OSC 7501\n\n\
+             Herdr Core shows what a program is doing only when the program prints\n\
+             an OSC 7501 report. hm prints none.\n\n\
+             ## Change\n\n- Add hm/src/osc7501.rs with a pure function that builds one report.\n\n\
+             ## Limits\n\n- No new dependency.\n\n\
+             ## Done when\n\n- sh hm/gate.sh passes.\n\n\
+             ## Files this task expects to touch\n\n- hm/src/osc7501.rs\n"
+        );
+    }
+
+    #[test]
+    fn rules_are_reported() {
+        let long_key = format!("key: {}", "a".repeat(33));
+        let long_title = format!("title: {}", "x".repeat(73));
+        let cases = [
+            (with("version: 1", "version: 2"), "version"),
+            (with("goal.md", "other.md"), "goal"),
+            (with("version: 1\n", "version: 1\nextra: 1\n"), "extra"),
+            (with("limits:", "bogus:"), "bogus"),
+            ("version: 1\ntasks: []\n".to_string(), "tasks"),
+            ("version: 1\n".to_string(), "tasks"),
+            (with(DONE, "done_when: []\n"), "done_when"),
+            (with(PATHS, "paths: []\n"), "paths"),
+            (with("title: Report", "title: 5 #"), "string"),
+            (with(TITLE, "title: false"), "string"),
+            (with(CHANGE, "change: [123]\n"), "string"),
+            (with(CHANGE, "change:\n"), "list"),
+            (with("goal: goal.md", "goal: null"), "string"),
+            (with("goal: goal.md", "goal:"), "string"),
+            (with("planned_at: 13bc091", "planned_at: ~"), "string"),
+            (with("needs: []", "needs:"), "list"),
+            (with("needs: []", "needs: x"), "list"),
+            (with("backlog: [6]", "backlog:"), "list"),
+            (with("key: osc7501", "key: Bad_Key"), "key"),
+            (with("key: osc7501", "key: ''"), "key"),
+            (with("key: osc7501", &long_key), "key"),
+            (plan(&[task("a", ""), task("a", "")]), "duplicate"),
+            (with(TITLE, "title: ''"), "title"),
+            (with(TITLE, "title: \"a\\nb\""), "title"),
+            (with(TITLE, &long_title), "title"),
+            (with(WHY, "why: ''\n"), "why"),
+            (with("      - No new dependency.", "      - ''"), "limits"),
+            (with(CHANGE, "change: []\n"), "change"),
+            (
+                with("      - hm/src/osc7501.rs\n", "      - ../x\n"),
+                "paths",
+            ),
+            (with("      - hm/src/osc7501.rs\n", "      - /x\n"), "paths"),
+            (
+                with("      - hm/src/osc7501.rs\n", "      - ./src\n"),
+                "paths",
+            ),
+            (
+                with("      - hm/src/osc7501.rs\n", "      - a//b\n"),
+                "paths",
+            ),
+            (plan(&[task("a", "    needs: [a]\n")]), "itself"),
+            (plan(&[task("a", "    needs: [zz]\n")]), "not a task"),
+            (
+                plan(&[task("a", ""), task("b", "    needs: [a, a]\n")]),
+                "twice",
+            ),
+            (with("backlog: [6]", "backlog: [0]"), "backlog"),
+            (with("backlog: [6]", "backlog: [6, 6]"), "backlog"),
+            (with("backlog: [6]", "backlog: [-1]"), "p.yaml"),
+        ];
+        for (text, want) in cases {
+            let e = err(&text);
+            assert!(e.contains("p.yaml") && e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn omitted_optionals_and_whitespace_items_are_accepted() {
+        let text = "version: 1\ntasks:\n  - key: a\n    title: T\n    why: w\n    change: [c]\n    limits: [' ']\n    done_when: [d]\n    paths: [a]\n";
+        parse(text.as_bytes(), "p", 8).unwrap();
+    }
+
+    #[test]
+    fn ninth_task_is_refused_without_config() {
+        let keys: Vec<String> = (0..9).map(|i| task(&format!("t{i}"), "")).collect();
+        let max = max_tasks(Path::new("/nonexistent-hm-plan-test")).unwrap();
+        assert_eq!(max, 8);
+        assert!(parse(plan(&keys[..8]).as_bytes(), "p", max).is_ok());
+        assert!(parse(plan(&keys).as_bytes(), "p", max).is_err());
+    }
+
+    #[test]
+    fn max_tasks_is_applied() {
+        let text = plan(&[task("a", ""), task("b", "")]);
+        assert!(parse(text.as_bytes(), "p", 2).is_ok());
+        assert!(parse(text.as_bytes(), "p", 1).is_err());
+    }
+
+    #[test]
+    fn cycle_is_reported() {
+        let text = plan(&[
+            task("a", "    needs: [c]\n"),
+            task("b", "    needs: [a]\n"),
+            task("c", "    needs: [b]\n"),
+        ]);
+        assert!(err(&text).contains("cycle"));
+        let ok = plan(&[
+            task("a", ""),
+            task("b", "    needs: [a]\n"),
+            task("c", "    needs: [a, b]\n"),
+        ]);
+        assert!(parse(ok.as_bytes(), "p", 8).is_ok());
+    }
+
+    #[test]
+    fn rendered_size_limit() {
+        let mut p = parse(EXAMPLE.as_bytes(), "p", 8).unwrap();
+        let base = render(&p.tasks[0]).len() - p.tasks[0].why.trim_end().len();
+        p.tasks[0].why = "x".repeat(MAX_RENDERED - base);
+        assert_eq!(render(&p.tasks[0]).len(), MAX_RENDERED);
+        validate(&p, 8).unwrap();
+        p.tasks[0].why.push('x');
+        assert_eq!(render(&p.tasks[0]).len(), MAX_RENDERED + 1);
+        assert!(validate(&p, 8).is_err());
+    }
+}

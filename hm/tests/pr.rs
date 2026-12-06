@@ -1,0 +1,587 @@
+//! `hm pr` against a local bare remote and a fake `gh`.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::*;
+use hm::engine::FILED_BY_BUILDER;
+use hm::model::*;
+use hm::store::Store;
+
+const ID: &str = "t1";
+const URL: &str = "https://example.test/pull/1";
+const VIEWED: &str = "https://example.test/pull/7";
+const SECRET_OUTSIDE: &str = "OUTSIDE-SECRET-VULN";
+const SECRET_BUILDER: &str = "BUILDER-SECRET-VULN";
+
+fn sh(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+struct Fixture {
+    tmp: TempDir,
+    repo: PathBuf,
+    remote: PathBuf,
+    run_dir: PathBuf,
+    gh: PathBuf,
+    approved: String,
+    later: String,
+}
+
+impl Fixture {
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.0.join(name)
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.path("calls")).unwrap_or_default()
+    }
+
+    /// `hm pr` with `--repo org/repo`: the bare remote is a local path.
+    fn hm(&self, extra: &[&str]) -> Output {
+        let mut args = vec!["--repo", "org/repo"];
+        args.extend(extra);
+        self.hm_no_repo(&args)
+    }
+
+    fn hm_no_repo(&self, extra: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_hm"))
+            .arg("pr")
+            .arg("--run-dir")
+            .arg(&self.run_dir)
+            .args(extra)
+            .env("HM_GH", &self.gh)
+            .output()
+            .unwrap()
+    }
+
+    fn remote_branches(&self) -> String {
+        sh(
+            &self.remote,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    }
+}
+
+/// A repository with an approved commit and a later one, a bare remote, and
+/// a thread in `run.db` that finished in `phase`.
+fn fixture(approve: bool) -> Fixture {
+    fixture_with(approve, "The summary of the change.")
+}
+
+fn fixture_with(approve: bool, summary: &str) -> Fixture {
+    let tmp = TempDir::new("pr");
+    let repo = tmp.0.join("repo");
+    let remote = tmp.0.join("remote.git");
+    let run_dir = tmp.0.join("run");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    sh(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "1").unwrap();
+    sh(&repo, &["add", "."]);
+    sh(&repo, &["commit", "-q", "-m", "approved"]);
+    let approved = sh(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("a.txt"), "2").unwrap();
+    sh(&repo, &["commit", "-q", "-am", "later"]);
+    let later = sh(&repo, &["rev-parse", "HEAD"]);
+    sh(&tmp.0, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    sh(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+
+    // The worktree never exists: the push must not need it.
+    let cfg = serde_json::json!({
+        "id": ID, "repo": repo, "worktree": run_dir.join("worktree"),
+        "branch": "hm/t1", "base_commit": approved, "task": "# Add the thing\n\nDo it.",
+        "gate": "sh /Users/alice/gate.sh",
+    });
+    std::fs::write(run_dir.join("run.json"), cfg.to_string()).unwrap();
+
+    let mut store = Store::open(run_dir.join("run.db")).unwrap();
+    let task = store.create_thread(&config(), 0).unwrap();
+    let g = store.claim(TID, task, "w", 1, LEASE).unwrap().unwrap();
+    let mut req = request("b1", task, g, &approved);
+    req.body = summary.to_string();
+    let new_findings = vec![NewFinding {
+        key: "bf".into(),
+        summary: SECRET_BUILDER.into(),
+        severity: "serious".into(),
+        filed_by: FILED_BY_BUILDER.to_string(),
+    }];
+    store
+        .submit_with_findings(TID, &req, 2, true, &new_findings)
+        .unwrap()
+        .unwrap();
+    store.gate_result(TID, 1, true, "ok", 3).unwrap().unwrap();
+    if approve {
+        let rr = store.outstanding(TID).unwrap().unwrap().id;
+        let g = store.claim(TID, rr, "r", 4, LEASE).unwrap().unwrap();
+        let mut ok = approval("rev1", rr, g, &approved);
+        ok.body = serde_json::json!({
+            "verdict": "approved", "commit": approved, "approach_sound": true,
+            "summary": "fine",
+            "issues": [
+                { "id": "n1", "severity": "minor", "scope": "task", "summary": "rename x" },
+                { "id": "o1", "severity": "blocking", "scope": "outside",
+                  "summary": SECRET_OUTSIDE },
+            ],
+        })
+        .to_string();
+        let outside = vec![NewFinding {
+            key: "o1".into(),
+            summary: SECRET_OUTSIDE.into(),
+            severity: "blocking".into(),
+            filed_by: "reviewer".into(),
+        }];
+        store
+            .submit_with_findings(TID, &ok, 5, true, &outside)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.thread(TID).unwrap().phase, Phase::Approved);
+    }
+    drop(store);
+
+    // The fake gh: logs each call's arguments, keeps the title and body, and
+    // pretends a pull request exists when the file `exists` is present.
+    let gh = tmp.0.join("gh");
+    let script = r#"#!/bin/sh
+d=$(dirname "$0")
+{ printf 'cwd=%s\n' "$(pwd)"; printf '%s\n' "$@"; echo ---; } >> "$d/calls"
+if [ "$1 $2" = "pr create" ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in --body-file) cp "$2" "$d/body";; --title) printf '%s' "$2" > "$d/title";; esac
+    shift
+  done
+  if [ -f "$d/exists" ]; then
+    echo 'a pull request for branch "hm/t1" into branch "main" already exists:' >&2
+    if [ -s "$d/exists" ]; then cat "$d/exists" >&2; fi
+    exit 1
+  fi
+  echo "https://example.test/pull/1"
+elif [ "$1 $2" = "pr view" ]; then
+  echo '{"url":"https://example.test/pull/7"}'
+else
+  exit 9
+fi
+"#;
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    Fixture {
+        tmp,
+        repo,
+        remote,
+        run_dir,
+        gh,
+        approved,
+        later,
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn pushes_the_approved_commit_records_and_prints_the_url() {
+    let f = fixture(true);
+    let out = f.hm(&["--base", "main", "--draft"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), URL);
+
+    // Exactly the approved commit, not the later one, and nothing else.
+    assert_eq!(
+        f.remote_branches(),
+        format!("refs/heads/hm/t1 {}", f.approved)
+    );
+    assert_ne!(f.approved, f.later);
+
+    let calls = f.calls();
+    assert!(
+        calls.starts_with(&format!(
+            "cwd={}",
+            std::fs::canonicalize(&f.repo).unwrap().display()
+        )),
+        "{calls}"
+    );
+    for want in [
+        "pr\ncreate",
+        "--head\nhm/t1",
+        "--title\nAdd the thing",
+        "--base\nmain",
+        "--draft",
+    ] {
+        assert!(calls.contains(want), "{want} not in {calls}");
+    }
+
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    let pr = store.pull_request(ID).unwrap().unwrap();
+    assert_eq!(
+        (
+            pr.url.as_str(),
+            pr.remote.as_str(),
+            pr.branch.as_str(),
+            pr.commit.as_str()
+        ),
+        (URL, "origin", "hm/t1", f.approved.as_str())
+    );
+
+    // The body carries the task, the change, the checks and the task notes,
+    // and nothing filed outside the task.
+    let body = std::fs::read_to_string(f.path("body")).unwrap();
+    assert!(body.contains("## Task") && body.contains("Do it."));
+    assert!(body.contains("The summary of the change."));
+    assert!(body.contains("approved in round 1 of 2"));
+    assert!(body.contains("- [minor] rename x"));
+    for secret in [SECRET_OUTSIDE, SECRET_BUILDER] {
+        assert!(!body.contains(secret), "{body}");
+    }
+    assert!(!body.to_lowercase().contains("backlog"), "{body}");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["status", "--run-dir"])
+        .arg(&f.run_dir)
+        .output()
+        .unwrap();
+    assert!(stdout(&status).contains(URL), "{status:?}");
+}
+
+#[test]
+fn without_base_or_draft_gh_gets_neither() {
+    let f = fixture(true);
+    assert!(f.hm(&[]).status.success());
+    let calls = f.calls();
+    assert!(
+        !calls.contains("--base") && !calls.contains("--draft"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_second_run_prints_the_url_without_pushing_or_calling_gh() {
+    let f = fixture(true);
+    assert!(f.hm(&[]).status.success());
+    let calls = f.calls();
+    // Make a push impossible: a second push would now fail.
+    sh(&f.repo, &["remote", "set-url", "origin", "/nonexistent"]);
+    let again = f.hm(&[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(stdout(&again), URL);
+    assert_eq!(f.calls(), calls);
+}
+
+#[test]
+fn an_unapproved_thread_is_refused_and_pushes_nothing() {
+    let f = fixture(false);
+    let out = f.hm(&[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not approved"), "{err}");
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    assert!(store.pull_request(ID).unwrap().is_none());
+}
+
+#[test]
+fn an_existing_pull_request_is_found_with_gh_pr_view() {
+    let f = fixture(true);
+    std::fs::write(f.path("exists"), "").unwrap();
+    let out = f.hm(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), VIEWED);
+    assert!(
+        f.calls().contains("pr\nview\nhm/t1\n--json\nurl"),
+        "{}",
+        f.calls()
+    );
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    assert_eq!(store.pull_request(ID).unwrap().unwrap().url, VIEWED);
+}
+
+fn want_for() -> String {
+    "--repo\norg/repo\n".to_string()
+}
+
+#[test]
+fn no_tag_rides_along_even_with_follow_tags_configured() {
+    let f = fixture(true);
+    sh(&f.repo, &["config", "tag.gpgSign", "false"]);
+    sh(&f.repo, &["tag", "-a", "-m", "release", "v1", &f.approved]);
+    sh(&f.repo, &["config", "push.followTags", "true"]);
+    assert!(f.hm(&[]).status.success());
+    assert_eq!(
+        f.remote_branches(),
+        format!("refs/heads/hm/t1 {}", f.approved)
+    );
+}
+
+#[test]
+fn gh_gets_the_repo_given_unchanged_for_create_and_view() {
+    let f = fixture(true);
+    assert!(f.hm(&[]).status.success());
+    assert_eq!(f.calls().matches(&want_for()).count(), 1, "{}", f.calls());
+
+    let g = fixture(true);
+    std::fs::write(g.path("exists"), "").unwrap();
+    assert!(g.hm(&[]).status.success());
+    assert_eq!(g.calls().matches(&want_for()).count(), 2, "{}", g.calls());
+}
+
+#[test]
+fn an_alias_another_host_or_a_local_path_needs_repo() {
+    for url in [
+        "git@github-work:org/repo.git",
+        "https://tok-SECRET@ghe.example/org/repo.git",
+        "https://example.org?tok-SECRET@github.com/org/repo",
+        "SET-LATER-LOCAL-PATH",
+    ] {
+        let f = fixture(true);
+        let url = if url.starts_with("SET") {
+            f.remote.to_str().unwrap()
+        } else {
+            url
+        };
+        sh(&f.repo, &["remote", "set-url", "origin", url]);
+        let out = f.hm_no_repo(&[]);
+        assert!(!out.status.success(), "{url}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--repo") && !err.contains("tok-SECRET"),
+            "{err}"
+        );
+        assert_eq!(f.remote_branches(), "", "{url}");
+        assert_eq!(f.calls(), "", "{url}");
+        let store = Store::open(f.run_dir.join("run.db")).unwrap();
+        assert!(store.pull_request(ID).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_plain_github_ssh_remote_gives_gh_the_derived_repo() {
+    let f = fixture(true);
+    let transport = f.path("transport");
+    std::fs::write(
+        &transport,
+        format!(
+            "#!/bin/sh\nexec git receive-pack '{}'\n",
+            f.remote.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&transport, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sh(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@github.com/org/repo",
+        ],
+    );
+    sh(
+        &f.repo,
+        &["config", "core.sshCommand", transport.to_str().unwrap()],
+    );
+    let out = f.hm_no_repo(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        f.remote_branches(),
+        format!("refs/heads/hm/t1 {}", f.approved)
+    );
+    assert_eq!(f.calls().matches(&want_for()).count(), 1, "{}", f.calls());
+}
+
+#[test]
+fn dry_run_is_only_for_pr() {
+    let f = fixture(true);
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["status", "--dry-run", "--run-dir"])
+        .arg(&f.run_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only for `hm pr`"));
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["backlog", "close", "--id", "1", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only for `hm pr`"));
+}
+
+#[test]
+fn dry_run_prints_the_text_and_does_nothing_else() {
+    let f = fixture_with(true, "Described the change.");
+    let out = f.hm_no_repo(&["--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert_eq!(text.lines().next(), Some("Title: Add the thing"), "{text}");
+    assert!(text.contains("## Task") && text.contains("Described the change."));
+    assert!(!text.contains("sh /Users/alice/gate.sh") && !text.contains("/Users/alice"));
+    assert!(text.contains(&format!("The gate passed on `{}`.", f.approved)));
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    assert!(store.pull_request(ID).unwrap().is_none());
+
+    let g = fixture(false);
+    let out = g.hm_no_repo(&["--dry-run"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not approved"));
+}
+
+#[test]
+fn inherited_git_environment_cannot_redirect_the_push() {
+    let f = fixture(true);
+    let other = f.path("other");
+    sh(
+        &f.tmp.0,
+        &[
+            "clone",
+            "-q",
+            f.repo.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .arg("pr")
+        .arg("--run-dir")
+        .arg(&f.run_dir)
+        .args(["--repo", "org/repo"])
+        .env("HM_GH", &f.gh)
+        .env("GIT_DIR", other.join(".git"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        f.remote_branches(),
+        format!("refs/heads/hm/t1 {}", f.approved)
+    );
+    // The clone's own origin is the repository; nothing arrived there.
+    assert_eq!(sh(&f.repo, &["branch", "--list", "hm/t1"]), "");
+}
+
+#[test]
+fn recovery_requires_the_viewed_pull_request_to_be_the_one_gh_named() {
+    // The diagnostic names the pull request that blocks this one.
+    let f = fixture(true);
+    std::fs::write(f.path("exists"), format!("{VIEWED}\n")).unwrap();
+    let out = f.hm(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), VIEWED);
+
+    // The view finds a different pull request (another base): not recorded.
+    let g = fixture(true);
+    std::fs::write(g.path("exists"), "https://example.test/pull/99\n").unwrap();
+    let out = g.hm(&[]);
+    assert!(!out.status.success());
+    let store = Store::open(g.run_dir.join("run.db")).unwrap();
+    assert!(store.pull_request(ID).unwrap().is_none());
+}
+
+#[test]
+fn the_body_file_is_removed_and_existing_files_are_left_alone() {
+    let f = fixture(true);
+    std::fs::write(f.run_dir.join("pr-body.md"), "mine").unwrap();
+    assert!(f.hm(&[]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(f.run_dir.join("pr-body.md")).unwrap(),
+        "mine"
+    );
+    let left = std::fs::read_dir(&f.run_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pr-body-"))
+        .count();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn an_unconfigured_remote_is_refused_before_anything_is_pushed() {
+    let f = fixture(true);
+    // A path that git push would accept as a destination.
+    let out = f.hm(&["--remote", f.remote.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn a_remote_with_two_push_urls_is_refused_and_nothing_is_pushed() {
+    for extra in [&[][..], &["--repo", "org/repo"][..]] {
+        let f = fixture(true);
+        let second = f.path("second.git");
+        sh(
+            &f.tmp.0,
+            &["init", "-q", "--bare", second.to_str().unwrap()],
+        );
+        sh(
+            &f.repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                f.remote.to_str().unwrap(),
+            ],
+        );
+        sh(
+            &f.repo,
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "--push",
+                "origin",
+                second.to_str().unwrap(),
+            ],
+        );
+        let out = f.hm_no_repo(extra);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("origin") && err.contains("single push URL"),
+            "{err}"
+        );
+        assert_eq!(f.remote_branches(), "");
+        assert_eq!(sh(&second, &["for-each-ref"]), "");
+        assert_eq!(f.calls(), "");
+        let store = Store::open(f.run_dir.join("run.db")).unwrap();
+        assert!(store.pull_request(ID).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_failing_push_records_nothing_and_does_not_call_gh() {
+    let f = fixture(true);
+    sh(&f.repo, &["remote", "set-url", "origin", "/nonexistent"]);
+    let out = f.hm(&[]);
+    assert!(!out.status.success());
+    assert_eq!(f.calls(), "");
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    assert!(store.pull_request(ID).unwrap().is_none());
+}
+
+#[test]
+fn a_thread_without_a_work_database_creates_none() {
+    let f = fixture(true);
+    let out = f.hm(&["--base", "main"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), URL);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!f.repo.join(".git/hm/work.db").exists());
+}

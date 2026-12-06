@@ -1,0 +1,21 @@
+version: 1
+gate: sh hm/gate.sh
+allow:
+- cargo build
+- cargo test
+- cargo clippy
+- cargo fmt
+thread:
+  rounds: 3
+  deadline_mins: 120
+  turn_mins: 25
+  reviewer_model: gpt-6.2-astra
+work:
+  max_parallel: 4
+  max_starts: 2
+  max_tasks: 8
+
+publish:
+  repo: johnlanda/hm
+  remote: origin
+  branch: main

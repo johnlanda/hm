@@ -1,0 +1,725 @@
+//! The publish destination recorded by `hm run`, its use by `hm pr` and
+//! `hm clean`, and `hm plan approve` with `approval::verify`. Through the
+//! binary with scripted agents, local bare repositories and a fake `gh`.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::TempDir;
+use hm::approval;
+use hm::store::Store;
+use hm::work;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+struct Setup {
+    root: TempDir,
+    repo: PathBuf,
+    path: String,
+}
+
+impl Setup {
+    /// A repository with signing off, scripted agents, a bare repository
+    /// `remote.git` as `origin`, and a second one, `other.git`.
+    fn new() -> Setup {
+        let root = TempDir::new("publish");
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        for name in ["remote.git", "other.git"] {
+            git(
+                &root.0,
+                &["init", "-q", "--bare", root.0.join(name).to_str().unwrap()],
+            );
+        }
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                root.0.join("remote.git").to_str().unwrap(),
+            ],
+        );
+        let bin = root.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin.join("claude"),
+            "echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
+             printf '{\"session_id\":\"s1\",\"structured_output\":{\"summary\":\"done\"}}'\n",
+        );
+        script(
+            &bin.join("codex"),
+            "while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+             c=$(git rev-parse HEAD)\n\
+             printf '{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}' \
+             \"$c\" > \"$out\"\n",
+        );
+        // Logs its arguments; `pr create` prints a URL, anything else a state.
+        script(
+            &root.0.join("gh"),
+            "d=$(dirname \"$0\")\n{ printf '%s\\n' \"$@\"; echo ---; } >> \"$d/calls\"\n\
+             if [ \"$1 $2\" = \"pr create\" ]; then echo https://example.test/pull/1\n\
+             else [ -f \"$d/head\" ] || git rev-parse --verify -q refs/heads/hm/t1 > \"$d/head\"\n\
+             echo \"{\\\"state\\\":\\\"MERGED\\\",\\\"headRefOid\\\":\\\"$(cat \"$d/head\")\\\"}\"; fi\n",
+        );
+        std::fs::write(root.0.join("task.md"), "# Do it\n\nDo the thing.").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Setup { root, repo, path }
+    }
+
+    fn p(&self, name: &str) -> PathBuf {
+        self.root.0.join(name)
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.p("run")
+    }
+
+    fn hm(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+        cmd.env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HM_OSC7501")
+            .env("PATH", &self.path)
+            .env("HM_GH", self.p("gh"))
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .args(args);
+        cmd
+    }
+
+    /// Write `.hm/config.yaml` with `hm init`, publishing to `org/repo`.
+    fn init(&self, extra: &[&str]) {
+        let o = self
+            .hm(&["init", "--gate", "true", "--repo"])
+            .arg(&self.repo)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    fn init_publish(&self) {
+        self.init(&["--publish-repo", "org/repo"]);
+    }
+
+    fn run(&self) -> Output {
+        self.hm(&["run", "--id", "t1", "--repo"])
+            .arg(&self.repo)
+            .arg("--task")
+            .arg(self.p("task.md"))
+            .arg("--run-dir")
+            .arg(self.run_dir())
+            .output()
+            .unwrap()
+    }
+
+    fn pr(&self, extra: &[&str]) -> Output {
+        self.hm(&["pr", "--run-dir"])
+            .arg(self.run_dir())
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    fn clean(&self, extra: &[&str]) -> Output {
+        self.hm(&["clean", "--run-dir"])
+            .arg(self.run_dir())
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.p("calls")).unwrap_or_default()
+    }
+
+    fn refs(&self, bare: &str) -> String {
+        git(&self.p(bare), &["for-each-ref", "--format=%(refname)"])
+    }
+
+    fn repoint(&self) {
+        git(
+            &self.repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                self.p("other.git").to_str().unwrap(),
+            ],
+        );
+    }
+
+    fn run_json(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.run_dir().join("run.json")).unwrap()).unwrap()
+    }
+
+    /// An approved thread t1 with the destination recorded.
+    fn approved_thread(&self) {
+        self.init_publish();
+        let o = self.run();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    fn cleaned(&self) -> bool {
+        Store::open(self.run_dir().join("run.db"))
+            .unwrap()
+            .cleaned("t1")
+            .unwrap()
+            .is_some()
+    }
+
+    fn branch_exists(&self) -> bool {
+        !git(&self.repo, &["branch", "--list", "hm/t1"]).is_empty()
+    }
+
+    fn plan_import(&self) -> String {
+        let task = |key: &str| {
+            format!(
+                "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+                 limits: [l]\n    done_when: [d]\n    paths: [a/b]\n"
+            )
+        };
+        std::fs::write(
+            self.p("plan.yaml"),
+            format!("version: 1\ntasks:\n{}{}", task("a"), task("b")),
+        )
+        .unwrap();
+        let o = self
+            .hm(&["plan", "import", "plan.yaml", "--repo"])
+            .arg(&self.repo)
+            .current_dir(&self.root.0)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        out(&o).trim().to_string()
+    }
+
+    fn approve(&self, id: &str) -> Output {
+        self.hm(&["plan", "approve", id, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap()
+    }
+
+    fn verify(&self, id: &str) -> anyhow::Result<approval::Approval> {
+        approval::verify(&self.repo, id)
+    }
+
+    fn stored_plan(&self, id: &str) -> PathBuf {
+        std::fs::canonicalize(self.repo.join(".git/hm/plans"))
+            .unwrap()
+            .join(id)
+            .join("plan.yaml")
+    }
+
+    fn work_db(&self) -> PathBuf {
+        self.repo.join(".git/hm/work.db")
+    }
+}
+
+#[test]
+fn run_records_the_resolved_destination() {
+    let s = Setup::new();
+    s.approved_thread();
+    let remote = s.p("remote.git");
+    assert_eq!(
+        s.run_json()["publish"],
+        serde_json::json!({
+            "remote": "origin",
+            "push_url": remote.to_str().unwrap(),
+            "repo": "org/repo",
+            "branch": "main",
+        })
+    );
+}
+
+#[test]
+fn run_without_publish_records_none() {
+    let s = Setup::new();
+    s.init(&[]);
+    let o = s.run();
+    assert!(o.status.success(), "{o:?}");
+    assert!(s.run_json().get("publish").is_none());
+}
+
+#[test]
+fn run_with_an_unknown_remote_creates_nothing() {
+    let s = Setup::new();
+    s.init(&["--publish-repo", "org/repo", "--remote", "nope"]);
+    let o = s.run();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("nope"), "{}", err(&o));
+    assert!(!s.branch_exists());
+    assert!(!s.run_dir().join("run.json").exists());
+}
+
+#[test]
+fn run_with_two_push_urls_creates_nothing() {
+    let s = Setup::new();
+    s.init_publish();
+    for bare in ["remote.git", "other.git"] {
+        git(
+            &s.repo,
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "--push",
+                "origin",
+                s.p(bare).to_str().unwrap(),
+            ],
+        );
+    }
+    let o = s.run();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("more than one"), "{}", err(&o));
+    assert!(!s.branch_exists());
+    assert!(!s.run_dir().join("run.json").exists());
+}
+
+#[test]
+fn pr_pushes_to_the_recorded_address_and_names_repo_and_base() {
+    let s = Setup::new();
+    s.approved_thread();
+    let dry = s.pr(&["--dry-run"]);
+    assert!(dry.status.success(), "{dry:?}");
+    for want in ["org/repo", "main", s.p("remote.git").to_str().unwrap()] {
+        assert!(out(&dry).contains(want), "{want} not in {}", out(&dry));
+    }
+    assert_eq!(s.refs("remote.git"), "");
+
+    let o = s.pr(&[]);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert_eq!(s.refs("remote.git"), "refs/heads/hm/t1");
+    let calls = s.calls();
+    for want in ["--repo\norg/repo", "--base\nmain"] {
+        assert!(calls.contains(want), "{want} not in {calls}");
+    }
+}
+
+#[test]
+fn pr_refuses_when_the_remote_name_was_repointed() {
+    let s = Setup::new();
+    s.approved_thread();
+    s.repoint();
+    let o = s.pr(&[]);
+    assert!(!o.status.success());
+    let e = err(&o);
+    assert!(
+        e.contains(s.p("other.git").to_str().unwrap())
+            && e.contains(s.p("remote.git").to_str().unwrap()),
+        "{e}"
+    );
+    assert_eq!(s.refs("other.git"), "");
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn a_second_push_url_added_later_is_shown_in_the_refusal() {
+    for clean in [false, true] {
+        let s = Setup::new();
+        s.approved_thread();
+        if clean {
+            assert!(s.pr(&[]).status.success());
+        }
+        // The first explicit push URL replaces the fetch URL as the push
+        // address; the second makes two.
+        for bare in ["remote.git", "other.git"] {
+            git(
+                &s.repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "--add",
+                    "--push",
+                    "origin",
+                    s.p(bare).to_str().unwrap(),
+                ],
+            );
+        }
+        let listed = git(&s.repo, &["remote", "get-url", "--push", "--all", "origin"]);
+        assert_eq!(listed.lines().count(), 2, "{listed}");
+        let o = if clean { s.clean(&[]) } else { s.pr(&[]) };
+        assert!(!o.status.success());
+        let e = err(&o);
+        assert!(
+            e.contains(s.p("other.git").to_str().unwrap())
+                && e.contains(s.p("remote.git").to_str().unwrap()),
+            "{e}"
+        );
+        assert_eq!(s.refs("other.git"), "");
+        assert_eq!(s.refs("remote.git").is_empty(), !clean);
+    }
+}
+
+#[test]
+fn a_removed_remote_still_shows_the_recorded_address() {
+    for clean in [false, true] {
+        let s = Setup::new();
+        s.approved_thread();
+        if clean {
+            assert!(s.pr(&[]).status.success());
+        }
+        git(&s.repo, &["remote", "rename", "origin", "elsewhere"]);
+        let o = if clean { s.clean(&[]) } else { s.pr(&[]) };
+        assert!(!o.status.success());
+        assert!(
+            err(&o).contains(s.p("remote.git").to_str().unwrap()),
+            "{}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
+fn pr_refuses_remote_repo_and_base_on_such_a_thread() {
+    let s = Setup::new();
+    s.approved_thread();
+    for args in [
+        ["--remote", "origin"],
+        ["--repo", "a/b"],
+        ["--base", "main"],
+    ] {
+        let o = s.pr(&args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(err(&o).contains(args[0]), "{}", err(&o));
+    }
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn clean_after_a_repoint_is_not_recorded_and_keep_remote_finishes() {
+    let s = Setup::new();
+    s.approved_thread();
+    assert!(s.pr(&[]).status.success());
+    s.repoint();
+    // Something on the new address that a delete would remove.
+    git(
+        &s.repo,
+        &["push", "-q", s.p("other.git").to_str().unwrap(), "hm/t1"],
+    );
+    let before = s.refs("other.git");
+
+    let o = s.clean(&[]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("--keep-remote"), "{}", err(&o));
+    assert!(!s.cleaned());
+    assert_eq!(s.refs("other.git"), before);
+    assert_eq!(s.refs("remote.git"), "refs/heads/hm/t1");
+
+    let o = s.clean(&["--keep-remote"]);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert!(s.cleaned());
+    assert_eq!(s.refs("other.git"), before);
+}
+
+#[test]
+fn clean_deletes_at_the_recorded_address() {
+    let s = Setup::new();
+    s.approved_thread();
+    assert!(s.pr(&[]).status.success());
+    let o = s.clean(&[]);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert_eq!(s.refs("remote.git"), "");
+    assert!(s.cleaned());
+}
+
+/// Fetch address A (`remote.git`) differs from push address B (`other.git`).
+fn split_addresses() -> Setup {
+    let s = Setup::new();
+    git(
+        &s.repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            s.p("other.git").to_str().unwrap(),
+        ],
+    );
+    s.approved_thread();
+    s
+}
+
+#[test]
+fn run_records_the_push_address_when_it_differs_from_the_fetch_address() {
+    let s = split_addresses();
+    assert_eq!(
+        s.run_json()["publish"]["push_url"],
+        s.p("other.git").to_str().unwrap()
+    );
+}
+
+#[test]
+fn pr_pushes_to_the_push_address_not_the_fetch_address() {
+    let s = split_addresses();
+    let o = s.pr(&[]);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert_eq!(s.refs("other.git"), "refs/heads/hm/t1");
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(
+        git(&s.p("other.git"), &["rev-parse", "refs/heads/hm/t1"]),
+        git(&s.repo, &["rev-parse", "hm/t1"])
+    );
+}
+
+#[test]
+fn clean_deletes_from_the_push_address_not_the_fetch_address() {
+    let s = split_addresses();
+    assert!(s.pr(&[]).status.success());
+    let o = s.clean(&[]);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert_eq!(s.refs("other.git"), "");
+    assert!(s.cleaned());
+    assert!(!out(&o).contains("was already gone"), "{}", out(&o));
+    assert!(!err(&o).contains("was already gone"), "{}", err(&o));
+}
+
+#[test]
+fn approve_then_verify_and_each_change_is_named() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let o = s.approve(&id);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    let printed = out(&o);
+    for want in [
+        id.as_str(),
+        "2 tasks",
+        "origin",
+        s.p("remote.git").to_str().unwrap(),
+        "org/repo",
+        "main",
+    ] {
+        assert!(printed.contains(want), "{want} not in {printed}");
+    }
+    let approved = s.verify(&id).unwrap();
+    assert_eq!(approved.plan_id, id);
+    assert_eq!(approved.destination.repo, "org/repo");
+
+    // The stored plan is edited.
+    let plan = s.stored_plan(&id);
+    let original = std::fs::read_to_string(&plan).unwrap();
+    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    let e = format!("{:#}", s.verify(&id).unwrap_err());
+    assert!(e.contains("plan file"), "{e}");
+    assert!(
+        !e.contains("configuration") && !e.contains("destination"),
+        "{e}"
+    );
+    assert!(s.approve(&id).status.success());
+    s.verify(&id).unwrap();
+
+    // The gate in the configuration changes.
+    let cfg = s.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("gate: 'true'") || text.contains("gate: true"),
+        "{text}"
+    );
+    std::fs::write(
+        &cfg,
+        text.replace("gate: 'true'", "gate: 'false'")
+            .replace("gate: true", "gate: false"),
+    )
+    .unwrap();
+    let e = format!("{:#}", s.verify(&id).unwrap_err());
+    assert!(e.contains("configuration"), "{e}");
+    assert!(
+        !e.contains("plan file") && !e.contains("destination"),
+        "{e}"
+    );
+    assert!(s.approve(&id).status.success());
+    s.verify(&id).unwrap();
+
+    // The remote is re-pointed.
+    s.repoint();
+    let e = format!("{:#}", s.verify(&id).unwrap_err());
+    assert!(e.contains("destination"), "{e}");
+    assert!(e.contains(s.p("other.git").to_str().unwrap()), "{e}");
+    assert!(
+        !e.contains("plan file") && !e.contains("configuration"),
+        "{e}"
+    );
+    assert!(s.approve(&id).status.success());
+    s.verify(&id).unwrap();
+}
+
+#[test]
+fn verify_names_the_configuration_when_a_lowered_task_limit_invalidates_the_plan() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import(); // two tasks
+    assert!(s.approve(&id).status.success());
+    s.verify(&id).unwrap();
+
+    let cfg = s.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("max_tasks: 8"), "{text}");
+    std::fs::write(&cfg, text.replace("max_tasks: 8", "max_tasks: 1")).unwrap();
+    let e = format!("{:#}", s.verify(&id).unwrap_err());
+    assert!(e.contains("the configuration differs"), "{e}");
+    assert!(e.contains("2 tasks, at most 1 allowed"), "{e}");
+    assert!(!e.contains("plan file differs"), "{e}");
+}
+
+#[test]
+fn verify_of_a_plan_never_approved_says_so() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let e = format!("{:#}", s.verify(&id).unwrap_err());
+    assert!(e.contains("never approved"), "{e}");
+}
+
+#[test]
+fn approve_without_publish_records_nothing() {
+    let s = Setup::new();
+    s.init(&[]);
+    let id = s.plan_import();
+    let o = s.approve(&id);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("publish"), "{}", err(&o));
+    assert!(!s.work_db().exists());
+}
+
+#[test]
+fn approve_of_an_unknown_plan_records_nothing() {
+    let s = Setup::new();
+    s.init_publish();
+    s.plan_import();
+    for id in ["p9", "nonsense"] {
+        let o = s.approve(id);
+        assert!(!o.status.success(), "{id}");
+    }
+    assert!(!s.work_db().exists());
+}
+
+#[test]
+fn approve_refuses_when_a_started_task_was_edited_or_removed() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    assert!(s.approve(&id).status.success());
+    let first = s.verify(&id).unwrap();
+
+    // Start task a under that approval.
+    let loaded = hm::plan::load_stored(&id, &s.repo).unwrap();
+    let text = hm::plan::render(&loaded.tasks[0]);
+    let mut conn = approval::open(&s.repo).unwrap();
+    work::ensure_tasks(&mut conn, &id, &loaded).unwrap();
+    let runs = s.p("runs");
+    work::record_attempt(
+        &mut conn,
+        &work::NewAttempt {
+            plan_id: &id,
+            key: "a",
+            approval_id: first.id,
+            run_root: &runs,
+            start_commit: "abc",
+            task_text: &text,
+            task_hash: &hm::plan::task_hash(&loaded.tasks[0]).unwrap(),
+            config_json: "{}",
+            publish_json: "{}",
+            max_starts: 2,
+        },
+    )
+    .unwrap();
+    let approvals = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(approvals(&conn), 1);
+
+    let plan = s.stored_plan(&id);
+    let original = std::fs::read_to_string(&plan).unwrap();
+
+    // Edited: refused, and the previous approval stands.
+    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    let o = s.approve(&id);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(err(&o).contains("has changed"), "{}", err(&o));
+    assert_eq!(approvals(&conn), 1);
+    assert_eq!(
+        approval::latest(&s.repo, &id).unwrap().unwrap().id,
+        first.id
+    );
+
+    // Removed: refused the same way.
+    let a_at = original.find("  - key: a").unwrap();
+    let b_at = original.find("  - key: b").unwrap();
+    std::fs::write(&plan, format!("{}{}", &original[..a_at], &original[b_at..])).unwrap();
+    let o = s.approve(&id);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(err(&o).contains("not in the plan"), "{}", err(&o));
+    assert_eq!(approvals(&conn), 1);
+    assert_eq!(
+        approval::latest(&s.repo, &id).unwrap().unwrap().id,
+        first.id
+    );
+
+    // Unchanged again: approved.
+    std::fs::write(&plan, original).unwrap();
+    assert!(s.approve(&id).status.success());
+    assert_eq!(approvals(&conn), 2);
+
+    // A stored text unlike a fresh render, with a matching hash: unchanged.
+    conn.execute("UPDATE attempts SET task_text = 'an older rendering'", [])
+        .unwrap();
+    assert!(s.approve(&id).status.success());
+    assert_eq!(approvals(&conn), 3);
+
+    // No stored hash (recorded before the column): unchanged, even if edited.
+    conn.execute("UPDATE attempts SET task_hash = NULL", [])
+        .unwrap();
+    let original = std::fs::read_to_string(&plan).unwrap();
+    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    assert!(s.approve(&id).status.success());
+    assert_eq!(approvals(&conn), 4);
+}

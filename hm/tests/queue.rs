@@ -1,0 +1,728 @@
+//! `hm queue`, `hm cancel` and `hm plan render` through the binary, on a work
+//! database that holds a task in each state.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::TempDir;
+use hm::model::{Kind, Phase, Reply, ThreadConfig};
+use hm::store::Store;
+use hm::work::{self, NewAttempt, Outcome};
+use hm::{approval, plan};
+use serde_json::{Value, json};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A plan of tasks, each `(key, needs)`; a task's path is `p<key>`.
+fn plan_text(tasks: &[(&str, &[&str])]) -> String {
+    let mut out = String::from("version: 1\ntasks:\n");
+    for (key, needs) in tasks {
+        out.push_str(&format!(
+            "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [p{key}]\n    needs: [{}]\n",
+            needs.join(", ")
+        ));
+    }
+    out
+}
+
+struct Fx {
+    root: TempDir,
+    repo: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let root = TempDir::new("queue");
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(repo.join(".hm")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        git(&repo, &["remote", "add", "origin", "/nowhere/remote.git"]);
+        std::fs::write(
+            repo.join(".hm/config.yaml"),
+            "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 12\n\
+             publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+        )
+        .unwrap();
+        Fx { root, repo }
+    }
+
+    fn runs(&self) -> PathBuf {
+        self.root.0.join("runs")
+    }
+
+    fn hm(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+        cmd.env("LC_ALL", "C")
+            .args(args)
+            .arg("--repo")
+            .arg(&self.repo);
+        cmd
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.hm(args).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// Store a plan; returns its id.
+    fn import(&self, text: &str) -> String {
+        let file = self.root.0.join("plan.yaml");
+        std::fs::write(&file, text).unwrap();
+        self.ok(&["plan", "import", file.to_str().unwrap()])
+            .trim()
+            .to_string()
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        approval::open(&self.repo).unwrap()
+    }
+
+    fn set(&self, plan: &str, key: &str, state: &str, reason: Option<&str>, url: Option<&str>) {
+        self.db()
+            .execute(
+                "UPDATE tasks SET state = ?3, reason = ?4, pr_url = ?5
+                 WHERE plan_id = ?1 AND key = ?2",
+                rusqlite::params![plan, key, state, reason, url],
+            )
+            .unwrap();
+    }
+
+    fn state(&self, plan: &str, key: &str) -> (String, Option<String>) {
+        self.db()
+            .query_row(
+                "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
+                [plan, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn record(&self, plan_id: &str, key: &str) {
+        let plan = plan::load_stored(plan_id, &self.repo).unwrap();
+        let approval = approval::latest(&self.repo, plan_id).unwrap().unwrap();
+        let task = plan.tasks.iter().find(|t| t.key == key).unwrap();
+        let mut conn = self.db();
+        work::record_attempt(
+            &mut conn,
+            &NewAttempt {
+                plan_id,
+                key,
+                approval_id: approval.id,
+                run_root: &self.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_json: "{}",
+                publish_json: "{}",
+                max_starts: 2,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A run database for thread `p1-c-1` that was reviewed in two rounds.
+    fn reviewed_thread(&self) {
+        let dir = self.runs().join("p1-c-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.join("run.db")).unwrap();
+        let task = store
+            .create_thread(
+                &ThreadConfig {
+                    id: "p1-c-1".into(),
+                    builder: "builder".into(),
+                    reviewer: "reviewer".into(),
+                    task: "t".into(),
+                    deadline: 1 << 40,
+                    max_rounds: 2,
+                    max_gate_fails: 2,
+                    max_claims: 2,
+                },
+                0,
+            )
+            .unwrap();
+        let issue = |id: &str, severity: &str, scope: Option<&str>| {
+            let mut v = json!({"id": id, "severity": severity, "summary": "s"});
+            if let Some(scope) = scope {
+                v["scope"] = json!(scope);
+            }
+            v
+        };
+        // Round 1: two blocking issues in the task (one with no scope, which
+        // counts as the task), a minor one, and a blocking one outside it.
+        // Round 2: one blocking issue.
+        let verdicts = [
+            vec![
+                issue("i1", "blocking", Some("task")),
+                issue("i2", "blocking", None),
+                issue("i3", "minor", Some("task")),
+                issue("i4", "blocking", Some("outside")),
+            ],
+            vec![
+                issue("i1", "blocking", Some("task")),
+                issue("i5", "minor", Some("task")),
+            ],
+        ];
+        // The store's own steps: round 1 goes back to the builder as
+        // feedback; round 2 is the cap, so its verdict is the stall's notice.
+        let tid = "p1-c-1";
+        let reply =
+            |from: &str, re: i64, gen_: i64, kind: Kind, commit: &str, body: String| Reply {
+                from: from.into(),
+                in_reply_to: re,
+                claim_gen: gen_,
+                kind,
+                commit: commit.into(),
+                body,
+            };
+        let step = |store: &mut Store, msg: i64, r: &dyn Fn(i64) -> Reply| {
+            let g = store.claim(tid, msg, "worker", 1, 100).unwrap().unwrap();
+            assert_eq!(store.submit(tid, &r(g), 1, true).unwrap(), Ok(()));
+        };
+        step(&mut store, task, &|g| {
+            reply("builder", task, g, Kind::ReviewRequest, "c1", "b".into())
+        });
+        for (n, issues) in verdicts.iter().enumerate() {
+            let commit = format!("c{}", n + 1);
+            assert_eq!(
+                store
+                    .gate_result(tid, n as i64 + 1, true, "out", 1)
+                    .unwrap(),
+                Ok(())
+            );
+            let rr = store.outstanding(tid).unwrap().unwrap().id;
+            let body = json!({"verdict": "feedback", "commit": commit, "approach_sound": true,
+                              "issues": issues, "summary": "s"})
+            .to_string();
+            step(&mut store, rr, &|g| {
+                reply(
+                    "reviewer",
+                    rr,
+                    g,
+                    Kind::ReviewFeedback,
+                    &commit,
+                    body.clone(),
+                )
+            });
+            if n == 0 {
+                let fb = store.outstanding(tid).unwrap().unwrap().id;
+                step(&mut store, fb, &|g| {
+                    reply("builder", fb, g, Kind::ReviewRequest, "c2", "b".into())
+                });
+            }
+        }
+        assert_eq!(store.thread(tid).unwrap().phase, Phase::Stalled);
+    }
+
+    /// Three plans: p1, approved, with a task in each state; p2, stored but
+    /// not approved; p3, approved and edited since.
+    fn scenario(&self) {
+        let keys = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let needs: [&[&str]; 9] = [&[], &[], &[], &["c"], &[], &["e"], &[], &[], &[]];
+        let tasks: Vec<(&str, &[&str])> = keys.into_iter().zip(needs).collect();
+        let p1 = self.import(&plan_text(&tasks));
+        assert_eq!(p1, "p1");
+        self.import(&plan_text(&[("x", &[]), ("y", &["x"])]));
+        let p3 = self.import(&plan_text(&[("k", &[])]));
+        self.ok(&["plan", "approve", "p1"]);
+        self.ok(&["plan", "approve", &p3]);
+        let mut conn = self.db();
+        // p2 was only imported: it has no rows, and still shows.
+        for id in [&p1, &p3] {
+            let plan = plan::load_stored(id, &self.repo).unwrap();
+            work::ensure_tasks(&mut conn, id, &plan).unwrap();
+        }
+        drop(conn);
+        self.record("p1", "c");
+        self.record("p1", "h");
+        work::finish_attempt(&mut self.db(), "p1-c-1", Outcome::Stalled, None).unwrap();
+        self.reviewed_thread();
+        self.set(
+            "p1",
+            "a",
+            "merged",
+            None,
+            Some("https://github.com/org/repo/pull/1"),
+        );
+        self.set(
+            "p1",
+            "b",
+            "pr_open",
+            None,
+            Some("https://github.com/org/repo/pull/2"),
+        );
+        self.set("p1", "g", "cancelled", None, None);
+        self.set("p1", "i", "approved", None, None);
+        let stored = self.repo.join(".git/hm/plans/p3/plan.yaml");
+        let mut text = std::fs::read_to_string(&stored).unwrap();
+        text.push_str("# edited\n");
+        std::fs::write(stored, text).unwrap();
+    }
+}
+
+const QUEUE: &str = "\
+p1  approved
+  a  merged  https://github.com/org/repo/pull/1
+  b  pr_open  https://github.com/org/repo/pull/2
+  c  needs_person  stalled  blocking per round: 2, 1
+  d  planned
+  e  planned
+  f  planned
+  g  cancelled
+  h  running
+  i  approved
+p2  not approved
+  x  planned
+  y  planned
+p3  CHANGED since it was approved: it will not run
+  k  planned
+";
+
+#[test]
+fn queue_shows_every_task_and_marks_plans_that_do_not_run() {
+    let fx = Fx::new();
+    fx.scenario();
+    assert_eq!(fx.ok(&["queue"]), QUEUE);
+}
+
+#[test]
+fn queue_json_has_exactly_the_fields_and_the_expected_values() {
+    let fx = Fx::new();
+    fx.scenario();
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&v), ["plans", "version"]);
+    assert_eq!(v["version"], 1);
+    let plans = v["plans"].as_array().unwrap();
+    let ids: Vec<_> = plans.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["p1", "p2", "p3"]);
+    let approvals: Vec<_> = plans
+        .iter()
+        .map(|p| p["approval"].as_str().unwrap())
+        .collect();
+    assert_eq!(approvals, ["approved", "not_approved", "changed"]);
+    for p in plans {
+        assert_eq!(keys(p), ["approval", "id", "tasks"]);
+        for t in p["tasks"].as_array().unwrap() {
+            assert_eq!(
+                keys(t),
+                [
+                    "blocking_per_round",
+                    "cleaned",
+                    "key",
+                    "pr_url",
+                    "run_dir",
+                    "state",
+                    "thread",
+                    "title",
+                    "waits_on"
+                ]
+            );
+        }
+    }
+    let tasks = plans[0]["tasks"].as_array().unwrap();
+    let run_dir = |t: &str| {
+        std::path::absolute(fx.runs())
+            .unwrap()
+            .join(t)
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(
+        tasks[2],
+        json!({"key": "c", "title": "Title of c", "state": "needs_person",
+               "waits_on": "stalled", "pr_url": null, "thread": "p1-c-1",
+               "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null})
+    );
+    assert_eq!(
+        tasks[0],
+        json!({"key": "a", "title": "Title of a", "state": "merged",
+               "waits_on": "https://github.com/org/repo/pull/1",
+               "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
+               "run_dir": null, "blocking_per_round": null, "cleaned": null})
+    );
+    // A running task has a thread and a folder but no verdicts to count.
+    assert_eq!(tasks[7]["thread"], "p1-h-1");
+    assert_eq!(tasks[7]["run_dir"], run_dir("p1-h-1"));
+    assert_eq!(tasks[7]["blocking_per_round"], Value::Null);
+    assert_eq!(tasks[3]["waits_on"], Value::Null);
+    assert_eq!(tasks[4]["waits_on"], Value::Null);
+}
+
+/// The `cleaned` field of task `key` of p1.
+fn cleaned_of(fx: &Fx, key: &str) -> Value {
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    tasks.iter().find(|t| t["key"] == key).unwrap()["cleaned"].clone()
+}
+
+/// Record thread `p1-c-1` as cleaned in its run database.
+fn clean_c(fx: &Fx) {
+    let mut store = Store::open(fx.runs().join("p1-c-1/run.db")).unwrap();
+    store.record_cleaned("p1-c-1", 5).unwrap();
+}
+
+#[test]
+fn a_merged_task_reports_whether_its_thread_was_cleaned() {
+    let fx = Fx::new();
+    fx.scenario();
+    fx.set("p1", "c", "merged", None, None);
+    assert_eq!(cleaned_of(&fx, "c"), json!(false));
+    clean_c(&fx);
+    assert_eq!(cleaned_of(&fx, "c"), json!(true));
+}
+
+#[test]
+fn a_merged_task_whose_run_folder_is_gone_reports_null() {
+    let fx = Fx::new();
+    fx.scenario();
+    // Thread p1-h-1 has no run folder.
+    fx.set("p1", "h", "merged", None, None);
+    assert_eq!(cleaned_of(&fx, "h"), Value::Null);
+}
+
+#[test]
+fn only_a_merged_task_reports_cleaned() {
+    let fx = Fx::new();
+    fx.scenario();
+    clean_c(&fx);
+    fx.set("p1", "c", "approved", None, None);
+    assert_eq!(cleaned_of(&fx, "c"), Value::Null);
+    // A planned task has no attempt.
+    assert_eq!(cleaned_of(&fx, "d"), Value::Null);
+}
+
+#[test]
+fn queue_with_no_work_database_says_so_and_creates_nothing() {
+    let fx = Fx::new();
+    assert_eq!(fx.ok(&["queue"]), "No plans.\n");
+    assert!(!fx.repo.join(".git/hm/work.db").exists());
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    assert_eq!(v, json!({"version": 1, "plans": []}));
+}
+
+#[test]
+fn cancel_of_a_running_task_is_refused() {
+    let fx = Fx::new();
+    fx.scenario();
+    let o = fx.hm(&["cancel", "p1", "h"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("running"),
+        "{o:?}"
+    );
+    assert_eq!(fx.state("p1", "h").0, "running");
+    let o = fx.hm(&["cancel", "p1", "nope"]).output().unwrap();
+    assert!(!o.status.success());
+}
+
+#[test]
+fn cancel_of_a_planned_task_marks_its_dependents() {
+    let fx = Fx::new();
+    fx.scenario();
+    assert_eq!(
+        fx.ok(&["cancel", "p1", "e"]),
+        "Cancelled e of p1 (it was planned).\n\
+         f now needs a person: needs e, which was cancelled\n"
+    );
+    assert_eq!(fx.state("p1", "e"), ("cancelled".into(), None));
+    assert_eq!(
+        fx.state("p1", "f"),
+        (
+            "needs_person".into(),
+            Some("needs e, which was cancelled".into())
+        )
+    );
+    let queue = fx.ok(&["queue"]);
+    assert!(queue.contains("  e  cancelled\n"), "{queue}");
+    assert!(
+        queue.contains("  f  needs_person  needs e, which was cancelled\n"),
+        "{queue}"
+    );
+}
+
+/// What the unit test of `plan::render` expects for the same task.
+const RENDERED: &str = "# Report thread status to the terminal with OSC 7501\n\n\
+     Herdr Core shows what a program is doing only when the program prints\n\
+     an OSC 7501 report. hm prints none.\n\n\
+     ## Change\n\n- Add hm/src/osc7501.rs with a pure function that builds one report.\n\n\
+     ## Limits\n\n- No new dependency.\n\n\
+     ## Done when\n\n- sh hm/gate.sh passes.\n\n\
+     ## Files this task expects to touch\n\n- hm/src/osc7501.rs\n";
+
+#[test]
+fn plan_render_prints_the_text_a_builder_receives() {
+    let fx = Fx::new();
+    let text = "\
+version: 1
+tasks:
+  - key: osc7501
+    title: Report thread status to the terminal with OSC 7501
+    why: |
+      Herdr Core shows what a program is doing only when the program prints
+      an OSC 7501 report. hm prints none.
+    change:
+      - Add hm/src/osc7501.rs with a pure function that builds one report.
+    limits:
+      - No new dependency.
+    done_when:
+      - sh hm/gate.sh passes.
+    paths:
+      - hm/src/osc7501.rs
+    needs: []
+";
+    let id = fx.import(text);
+    assert_eq!(fx.ok(&["plan", "render", &id, "osc7501"]), RENDERED);
+    let file = fx.root.0.join("plan.yaml");
+    let by_file = fx.ok(&["plan", "render", file.to_str().unwrap(), "osc7501"]);
+    assert_eq!(by_file, RENDERED);
+    let o = fx.hm(&["plan", "render", &id, "nope"]).output().unwrap();
+    assert!(!o.status.success());
+}
+
+/// A plan stored with `hm plan import` and nothing else.
+fn imported(fx: &Fx, tasks: &[(&str, &[&str])]) -> String {
+    fx.import(&plan_text(tasks))
+}
+
+#[test]
+fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    assert_eq!(
+        fx.ok(&["queue"]),
+        format!("{id}  not approved\n  a  planned\n  b  planned\n")
+    );
+    assert_eq!(
+        fx.ok(&["cancel", &id, "a"]),
+        "Cancelled a of p1 (it was planned).\nb now needs a person: needs a, which was cancelled\n"
+    );
+    assert_eq!(fx.state(&id, "a").0, "cancelled");
+}
+
+#[test]
+fn a_moved_or_removed_publish_remote_changes_the_approval() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    assert_eq!(fx.ok(&["queue"]), "p1  approved\n  a  planned\n");
+    git(
+        &fx.repo,
+        &["remote", "set-url", "origin", "/elsewhere/remote.git"],
+    );
+    assert!(fx.ok(&["queue"]).starts_with("p1  CHANGED"));
+    git(
+        &fx.repo,
+        &["remote", "set-url", "origin", "/nowhere/remote.git"],
+    );
+    assert!(fx.ok(&["queue"]).starts_with("p1  approved"));
+    git(&fx.repo, &["remote", "remove", "origin"]);
+    assert!(fx.ok(&["queue"]).starts_with("p1  CHANGED"));
+}
+
+#[test]
+fn only_the_current_tasks_of_a_reapproved_plan_are_queued() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    fx.ok(&["cancel", &id, "b"]);
+    let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
+    std::fs::write(&stored, plan_text(&[("a", &[])])).unwrap();
+    fx.ok(&["plan", "approve", &id]);
+    // The cancelled row of `b` is not in the plan now: listed after its tasks.
+    assert_eq!(
+        fx.ok(&["queue"]),
+        "p1  approved\n  a  planned\n  b  cancelled\n"
+    );
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["title"], "Title of a");
+    assert_eq!(tasks[1]["title"], Value::Null);
+}
+
+#[test]
+fn a_plan_that_does_not_load_is_listed_from_the_database_and_cannot_be_cancelled() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("b", &[]), ("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.repo.join(".hm/config.yaml"),
+        "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 1\n\
+         publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+    )
+    .unwrap();
+    // In key order, with no titles and the load error on the first line.
+    let text = fx.ok(&["queue"]);
+    assert!(text.starts_with("p1  the plan does not load: "), "{text}");
+    assert!(text.ends_with("\n  a  planned\n  b  planned\n"), "{text}");
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    assert_eq!(v["plans"][0]["approval"], "changed");
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t["title"].is_null()));
+    assert_eq!(tasks[0]["key"], "a");
+    let o = fx.hm(&["cancel", &id, "a"]).output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(fx.state(&id, "a").0, "planned");
+}
+
+#[test]
+fn a_plan_that_does_not_load_is_changed_even_if_never_approved() {
+    let fx = Fx::new();
+    imported(&fx, &[("a", &[]), ("b", &[])]);
+    std::fs::write(
+        fx.repo.join(".hm/config.yaml"),
+        "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 1\n\
+         publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    assert_eq!(v["plans"][0]["approval"], "changed");
+    // The text does not claim an approval that never happened.
+    let text = fx.ok(&["queue"]);
+    assert!(text.starts_with("p1  the plan does not load: "), "{text}");
+    assert!(!text.contains("approved"), "{text}");
+}
+
+#[test]
+fn what_a_task_waits_on_does_not_depend_on_the_plan() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
+    std::fs::write(&stored, plan_text(&[("a", &[]), ("b", &["a"])])).unwrap();
+    assert!(fx.ok(&["queue"]).ends_with("  a  planned\n  b  planned\n"));
+}
+
+#[test]
+fn queue_reads_a_database_in_a_folder_that_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    work::ensure_tasks(&mut fx.db(), &id, &plan).unwrap();
+    // A state only the database knows.
+    fx.set(&id, "a", "cancelled", None, None);
+    let dir = fx.repo.join(".git/hm");
+    let set = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(0o555);
+    let o = fx.hm(&["queue"]).output().unwrap();
+    set(0o755);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8(o.stdout)
+            .unwrap()
+            .contains("  a  cancelled\n")
+    );
+}
+
+#[test]
+fn a_database_from_before_the_task_tables_still_lists_plans() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+         plan_hash TEXT NOT NULL, config_hash TEXT NOT NULL, destination TEXT NOT NULL,
+         approved_at INTEGER NOT NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        fx.ok(&["queue"]),
+        format!("{id}  not approved\n  a  planned\n")
+    );
+}
+
+#[test]
+fn json_belongs_to_queue_alone() {
+    let fx = Fx::new();
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["pr", "--run-dir", "/nonexistent", "--json"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--json"),
+        "{o:?}"
+    );
+    let o = fx.hm(&["cancel", "p1", "a", "--json"]).output().unwrap();
+    assert!(!o.status.success());
+}
+
+#[test]
+fn plan_render_takes_a_file_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fx::new();
+    let file = fx
+        .root
+        .0
+        .join(std::ffi::OsStr::from_bytes(b"plan-\xff.yaml"));
+    // Some file systems (APFS) refuse such a name; there is nothing to test.
+    if std::fs::write(&file, plan_text(&[("a", &[])])).is_err() {
+        return;
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["plan", "render"])
+        .arg(&file)
+        .arg("a")
+        .arg("--repo")
+        .arg(&fx.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("# Title of a\n"));
+}
+
+#[test]
+fn a_renamed_task_is_listed_twice() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    work::ensure_tasks(&mut fx.db(), &id, &plan).unwrap();
+    fx.record(&id, "a");
+    let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
+    std::fs::write(&stored, plan_text(&[("renamed", &[])])).unwrap();
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    let find = |k: &str| tasks.iter().find(|t| t["key"] == k).unwrap();
+    let keys: Vec<_> = tasks.iter().map(|t| t["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["renamed", "a"]);
+    assert_eq!(find("renamed")["state"], "planned");
+    assert_eq!(find("renamed")["title"], "Title of renamed");
+    assert_eq!(find("a")["title"], Value::Null);
+    assert_eq!(find("a")["state"], "running");
+    assert_eq!(find("a")["thread"], "p1-a-1");
+    assert!(find("a")["run_dir"].is_string());
+}

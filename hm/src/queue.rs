@@ -1,0 +1,460 @@
+//! `hm queue`, `hm cancel` and `hm plan render`: what a person sees of the
+//! plans and tasks in the work database, and the one change a person makes.
+//!
+//! `gather` only reads: the work database is opened read-only, and the only
+//! other source is the stored plan. It runs no `gh` command. A plan's approval
+//! is whatever `approval::verify` says.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::{Value, json};
+
+use crate::model::Kind;
+use crate::notes::task_issues;
+use crate::plan;
+use crate::work::{self, TaskRow};
+use crate::{approval, git};
+
+/// Whether a plan's newest approval still verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    Approved,
+    NotApproved,
+    Changed,
+}
+
+impl Approval {
+    pub fn name(self) -> &'static str {
+        match self {
+            Approval::Approved => "approved",
+            Approval::NotApproved => "not_approved",
+            Approval::Changed => "changed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTask {
+    pub key: String,
+    /// The plan's title; `None` for a task the plan does not list.
+    pub title: Option<String>,
+    pub state: String,
+    pub waits_on: Option<String>,
+    pub pr_url: Option<String>,
+    pub thread: Option<String>,
+    pub run_dir: Option<String>,
+    pub blocking_per_round: Option<Vec<u32>>,
+    /// For a merged task with an attempt: whether its thread was cleaned;
+    /// `None` for any other task or when that cannot be read.
+    pub cleaned: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPlan {
+    pub id: String,
+    pub approval: Approval,
+    /// Why the stored plan does not load; shown in the text form only.
+    pub load_error: Option<String>,
+    pub tasks: Vec<QueuedTask>,
+}
+
+/// A database opened without writing to it. SQLite may create `-wal` and
+/// `-shm` files beside a database in WAL mode; when that is refused (a folder
+/// that cannot be written) and no `-wal` file exists, so that the main file
+/// holds everything, the file is read as immutable instead.
+fn open_read_only(path: &Path) -> Result<Connection> {
+    let first = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| {
+        c.busy_timeout(Duration::from_secs(10))?;
+        c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(c)
+    });
+    let err = match first {
+        Ok(c) => return Ok(c),
+        Err(e) => e,
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let uri = path
+        .to_str()
+        .filter(|_| !Path::new(&wal).exists())
+        .map(|p| {
+            let p = p
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            format!("file:{p}?immutable=1")
+        });
+    let Some(uri) = uri else {
+        return Err(err).with_context(|| format!("open database {}", path.display()));
+    };
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .with_context(|| format!("open database {}", path.display()))
+}
+
+/// Whether the run database records the thread as cleaned; `None` when it
+/// cannot be read.
+fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
+    let db = dir.join("run.db");
+    if !db.is_file() {
+        return None;
+    }
+    let conn = open_read_only(&db).ok()?;
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cleaned WHERE thread_id = ?1)",
+        params![thread],
+        |r| r.get::<_, bool>(0),
+    )
+    .ok()
+}
+
+/// The number of blocking task-scope issues in each review round of a thread,
+/// from the verdicts in its run database; `None` when they cannot be read. A
+/// round that sent feedback to the builder is a `review.feedback` message; the
+/// round that reached the cap is the verdict carried by the stall's `notice`.
+fn blocking_per_round(dir: &Path, thread: &str) -> Option<Vec<u32>> {
+    let db = dir.join("run.db");
+    if !db.is_file() {
+        return None;
+    }
+    let conn = open_read_only(&db).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT body FROM messages WHERE thread_id = ?1
+               AND (kind = ?2 OR (kind = ?3 AND reason = ?4)) ORDER BY id",
+        )
+        .ok()?;
+    let bodies = stmt
+        .query_map(
+            params![
+                thread,
+                Kind::ReviewFeedback.as_str(),
+                Kind::Notice.as_str(),
+                crate::model::Reason::ReviewIssues.as_str()
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(
+        bodies
+            .iter()
+            .map(|b| {
+                task_issues(b)
+                    .iter()
+                    .filter(|i| i.severity == "blocking")
+                    .count() as u32
+            })
+            .collect(),
+    )
+}
+
+fn is_plan_id(s: &str) -> bool {
+    s.strip_prefix('p')
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A task row with its pull request URL.
+type TaskRecord = (TaskRow, Option<String>);
+
+/// Everything read from the work database, in one read transaction.
+#[derive(Default)]
+struct Snapshot {
+    /// Plans with rows or an approval.
+    plan_ids: Vec<String>,
+    approved: Vec<String>,
+    /// The rows of each plan, in key order.
+    rows: HashMap<String, Vec<TaskRecord>>,
+    /// The newest attempt of each task: thread, run folder, outcome.
+    last: HashMap<(String, String), (String, PathBuf, Option<String>)>,
+}
+
+fn snapshot(db: &Path) -> Result<Snapshot> {
+    let mut s = Snapshot::default();
+    if !db.is_file() {
+        return Ok(s);
+    }
+    let conn = open_read_only(db)?;
+    conn.execute_batch("BEGIN")?;
+    // A database made by an older `hm plan approve` has only `approvals`.
+    let has = |table: &str| {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(()),
+        )
+        .is_ok()
+    };
+    if has("tasks") {
+        let mut stmt = conn.prepare(
+            "SELECT plan_id, key, state, reason, pr_url, merge_commit FROM tasks ORDER BY key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                TaskRow {
+                    key: r.get(1)?,
+                    state: r.get(2)?,
+                    reason: r.get(3)?,
+                    merge_commit: r.get(5)?,
+                },
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (plan_id, task, url) = row?;
+            s.plan_ids.push(plan_id.clone());
+            s.rows.entry(plan_id).or_default().push((task, url));
+        }
+    }
+    if has("approvals") {
+        let mut stmt = conn.prepare("SELECT DISTINCT plan_id FROM approvals")?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let id = id?;
+            s.plan_ids.push(id.clone());
+            s.approved.push(id);
+        }
+    }
+    if has("attempts") {
+        let mut stmt = conn.prepare(
+            "SELECT plan_id, key, thread_id, run_dir, outcome FROM attempts ORDER BY number, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (plan_id, key, thread, dir, outcome) = row?;
+            let dir = PathBuf::from(OsString::from_vec(dir));
+            s.last.insert((plan_id, key), (thread, dir, outcome));
+        }
+    }
+    Ok(s)
+}
+
+/// Every plan that is stored or has rows in the work database, in plan order.
+/// Reads only.
+pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+    let common = git::common_dir(repo)?;
+    let snap = snapshot(&common.join("hm").join("work.db"))?;
+    let mut ids = snap.plan_ids.clone();
+    if let Ok(dir) = fs::read_dir(common.join("hm").join("plans")) {
+        ids.extend(
+            dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| is_plan_id(n)),
+        );
+    }
+    ids.sort_by_key(|id| {
+        let n = id.strip_prefix('p').and_then(|d| d.parse::<u64>().ok());
+        (n.unwrap_or(u64::MAX), id.clone())
+    });
+    ids.dedup();
+    let mut out = Vec::new();
+    for id in ids {
+        let loaded = plan::load_stored(&id, repo);
+        let approval = if loaded.is_err() {
+            Approval::Changed
+        } else if !snap.approved.contains(&id) {
+            Approval::NotApproved
+        } else if approval::verify(repo, &id).is_ok() {
+            Approval::Approved
+        } else {
+            Approval::Changed
+        };
+        let mut db_rows = snap.rows.get(&id).cloned().unwrap_or_default();
+        // The plan's tasks in its order (one with no row yet is `planned`, as
+        // the supervisor will make it), then the rows it does not list.
+        let mut listed: Vec<(Option<String>, TaskRecord)> = Vec::new();
+        if let Ok(p) = &loaded {
+            for t in &p.tasks {
+                let record = match db_rows.iter().position(|(r, _)| r.key == t.key) {
+                    Some(i) => db_rows.remove(i),
+                    None => (
+                        TaskRow {
+                            key: t.key.clone(),
+                            state: "planned".to_string(),
+                            reason: None,
+                            merge_commit: None,
+                        },
+                        None,
+                    ),
+                };
+                listed.push((Some(t.title.clone()), record));
+            }
+        }
+        listed.extend(db_rows.into_iter().map(|r| (None, r)));
+
+        let tasks = listed
+            .into_iter()
+            .map(|(title, (row, pr_url))| {
+                let waits_on = row.reason.clone().or_else(|| pr_url.clone());
+                let attempt = snap.last.get(&(id.clone(), row.key.clone()));
+                let dir = attempt.map(|(thread, recorded, _)| {
+                    let moved = run_root.map(|r| r.join(thread));
+                    match moved {
+                        Some(m)
+                            if !recorded.join("run.db").is_file() && m.join("run.db").is_file() =>
+                        {
+                            m
+                        }
+                        _ => recorded.clone(),
+                    }
+                });
+                let blocking = match (attempt, &dir) {
+                    (Some((thread, _, Some(o))), Some(dir)) if o == "stalled" => {
+                        blocking_per_round(dir, thread)
+                    }
+                    _ => None,
+                };
+                let cleaned = match (attempt, &dir) {
+                    (Some((thread, _, _)), Some(dir)) if row.state == "merged" => {
+                        thread_cleaned(dir, thread)
+                    }
+                    _ => None,
+                };
+                QueuedTask {
+                    key: row.key,
+                    title,
+                    state: row.state,
+                    waits_on,
+                    pr_url,
+                    thread: attempt.map(|(t, _, _)| t.clone()),
+                    run_dir: dir.map(|d| d.to_string_lossy().into_owned()),
+                    blocking_per_round: blocking,
+                    cleaned,
+                }
+            })
+            .collect();
+        out.push(QueuedPlan {
+            approval,
+            load_error: loaded.err().map(|e| format!("{e:#}")),
+            id,
+            tasks,
+        });
+    }
+    Ok(out)
+}
+
+/// The JSON `hm queue --json` prints.
+pub fn to_json(plans: &[QueuedPlan]) -> Value {
+    json!({
+        "version": 1,
+        "plans": plans.iter().map(|p| json!({
+            "id": p.id,
+            "approval": p.approval.name(),
+            "tasks": p.tasks.iter().map(|t| json!({
+                "key": t.key,
+                "title": t.title,
+                "state": t.state,
+                "waits_on": t.waits_on,
+                "pr_url": t.pr_url,
+                "thread": t.thread,
+                "run_dir": t.run_dir,
+                "blocking_per_round": t.blocking_per_round,
+                "cleaned": t.cleaned,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The text `hm queue` prints, from the same data as the JSON.
+pub fn to_text(plans: &[QueuedPlan]) -> String {
+    if plans.is_empty() {
+        return "No plans.\n".to_string();
+    }
+    let mut out = String::new();
+    for p in plans {
+        let fact = match p.approval {
+            Approval::Approved => "approved",
+            Approval::NotApproved => "not approved",
+            Approval::Changed => "CHANGED since it was approved: it will not run",
+        };
+        // A plan that does not load says why, and nothing about approval.
+        match &p.load_error {
+            Some(e) => out.push_str(&format!(
+                "{}  the plan does not load: {}\n",
+                p.id,
+                crate::notes::one_line(e)
+            )),
+            None => out.push_str(&format!("{}  {fact}\n", p.id)),
+        }
+        for t in &p.tasks {
+            out.push_str(&format!("  {}  {}", t.key, t.state));
+            if let Some(w) = &t.waits_on {
+                out.push_str(&format!("  {}", crate::notes::one_line(w)));
+            }
+            match &t.blocking_per_round {
+                Some(rounds) if rounds.is_empty() => out.push_str("  no review rounds"),
+                Some(rounds) => {
+                    let list: Vec<String> = rounds.iter().map(u32::to_string).collect();
+                    out.push_str(&format!("  blocking per round: {}", list.join(", ")));
+                }
+                None => {}
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Cancel a task that is not running and say what changed. The stored plan
+/// must load.
+pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+    let plan = plan::load_stored(plan_id, repo)?;
+    if !plan.tasks.iter().any(|t| t.key == key) {
+        bail!("{plan_id} has no task {key}");
+    }
+    let mut conn = approval::open(repo)?;
+    // A plan that has not been run has no rows yet.
+    work::ensure_tasks(&mut conn, plan_id, &plan)?;
+    // What changed is reported by the cancelling transaction itself.
+    let done = work::cancel(&mut conn, plan_id, key, &plan)?;
+    let mut out = format!("Cancelled {key} of {plan_id} (it was {}).\n", done.was);
+    for k in &done.moved {
+        out.push_str(&format!(
+            "{k} now needs a person: needs {key}, which was cancelled\n"
+        ));
+    }
+    Ok(out)
+}
+
+/// The Markdown of task `key` of a stored plan (`p<n>`) or of a plan file.
+pub fn render_task(plan_arg: &Path, key: &str, repo: &Path) -> Result<String> {
+    let plan = if plan_arg.to_str().is_some_and(is_plan_id) {
+        plan::load_stored(&plan_arg.to_string_lossy(), repo)?
+    } else {
+        plan::check(plan_arg, repo)?
+    };
+    let task = plan
+        .tasks
+        .iter()
+        .find(|t| t.key == key)
+        .ok_or_else(|| anyhow!("{} has no task {key}", plan_arg.display()))?;
+    Ok(plan::render(task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_queue_text() {
+        assert_eq!(to_text(&[]), "No plans.\n");
+        assert_eq!(to_json(&[]), json!({"version": 1, "plans": []}));
+    }
+}

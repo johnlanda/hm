@@ -1,0 +1,1078 @@
+//! The work database's task and attempt tables: what a supervisor decides
+//! about a plan, each decision one transaction or one pure function. Nothing
+//! here starts a process, runs Git or fetches.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::engine::system_clock;
+use crate::plan::{self, Plan};
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tasks (
+    plan_id      TEXT NOT NULL,
+    key          TEXT NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN
+        ('planned','running','approved','pr_open','merged','needs_person','cancelled')),
+    reason       TEXT,
+    pr_url       TEXT,
+    merge_commit TEXT,
+    PRIMARY KEY (plan_id, key)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id         TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    number          INTEGER NOT NULL,
+    thread_id       TEXT NOT NULL UNIQUE,
+    run_dir         BLOB NOT NULL,
+    start_commit    TEXT NOT NULL,
+    task_text       TEXT NOT NULL,
+    config_json     TEXT NOT NULL,
+    publish_json    TEXT NOT NULL,
+    approval_id     INTEGER NOT NULL,
+    outcome         TEXT CHECK (outcome IN ('approved','stalled')),
+    approved_commit TEXT,
+    created_at      INTEGER NOT NULL,
+    task_hash       TEXT,
+    UNIQUE (plan_id, key, number)
+);
+";
+
+/// Add `attempts.task_hash` to a database created before it existed.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    fn missing(conn: &Connection) -> Result<bool> {
+        let has: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('attempts') WHERE name = 'task_hash'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(has == 0)
+    }
+    if missing(conn)? {
+        // Looked at again under the write lock: another process may have
+        // added the column since.
+        let tx = immediate(conn)?;
+        if missing(&tx)? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN task_hash TEXT")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Approved,
+    Stalled,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Outcome::Approved => "approved",
+            Outcome::Stalled => "stalled",
+        }
+    }
+}
+
+/// What `record_attempt` stores besides what it derives.
+pub struct NewAttempt<'a> {
+    pub plan_id: &'a str,
+    pub key: &'a str,
+    pub approval_id: i64,
+    pub run_root: &'a Path,
+    pub start_commit: &'a str,
+    pub task_text: &'a str,
+    pub task_hash: &'a str,
+    pub config_json: &'a str,
+    pub publish_json: &'a str,
+    pub max_starts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub plan_id: String,
+    pub key: String,
+    pub number: i64,
+    pub thread_id: String,
+    pub run_dir: PathBuf,
+    pub start_commit: String,
+    pub task_text: String,
+    /// Null for an attempt recorded before the column existed.
+    pub task_hash: Option<String>,
+    pub config_json: String,
+    pub publish_json: String,
+    pub approval_id: i64,
+}
+
+/// A task's stored state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub key: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub merge_commit: Option<String>,
+}
+
+pub fn thread_id(plan_id: &str, key: &str, number: i64) -> String {
+    format!("{plan_id}-{key}-{number}")
+}
+
+fn immediate(conn: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+fn task_state(tx: &Transaction, plan_id: &str, key: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT state FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![plan_id, key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Insert a `planned` row for each task of `plan` that has none.
+pub fn ensure_tasks(conn: &mut Connection, plan_id: &str, plan: &Plan) -> Result<()> {
+    let tx = immediate(conn)?;
+    for t in &plan.tasks {
+        tx.execute(
+            "INSERT OR IGNORE INTO tasks (plan_id, key, state) VALUES (?1, ?2, 'planned')",
+            params![plan_id, t.key],
+        )?;
+    }
+    Ok(tx.commit()?)
+}
+
+/// The stored rows of a plan, in the order of `plan`'s tasks. One query, so
+/// the rows are from one moment, never from between two transactions.
+pub fn task_rows(conn: &Connection, plan_id: &str, plan: &Plan) -> Result<Vec<TaskRow>> {
+    let mut stmt =
+        conn.prepare("SELECT key, state, reason, merge_commit FROM tasks WHERE plan_id = ?1")?;
+    let mut stored = stmt
+        .query_map(params![plan_id], |r| {
+            Ok(TaskRow {
+                key: r.get(0)?,
+                state: r.get(1)?,
+                reason: r.get(2)?,
+                merge_commit: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for t in &plan.tasks {
+        if let Some(i) = stored.iter().position(|r| r.key == t.key) {
+            out.push(stored.swap_remove(i));
+        }
+    }
+    Ok(out)
+}
+
+/// The thread id the next attempt of a task will have.
+pub fn next_thread_id(conn: &Connection, plan_id: &str, key: &str) -> Result<String> {
+    let used: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?;
+    Ok(thread_id(plan_id, key, used + 1))
+}
+
+/// Send a planned task to `needs_person` with `reason`, or change nothing.
+/// `approval_id` is the approval the reason was worked out under; a newer
+/// approval refuses the change, as it does `record_attempt`.
+pub fn needs_person(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    approval_id: i64,
+    reason: &str,
+) -> Result<()> {
+    let tx = immediate(conn)?;
+    let newest: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+        params![plan_id],
+        |r| r.get(0),
+    )?;
+    if newest != Some(approval_id) {
+        bail!("approval {approval_id} is not the newest approval of {plan_id}");
+    }
+    match task_state(&tx, plan_id, key)?.as_deref() {
+        Some("planned") => {}
+        Some(s) => bail!("task {key} is {s}, not planned"),
+        None => bail!("{plan_id} has no task {key}"),
+    }
+    tx.execute(
+        "UPDATE tasks SET state = 'needs_person', reason = ?3 WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key, reason],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// End an open attempt that could not be run: its outcome is `stalled` and
+/// its task goes to `needs_person` with `reason`. An attempt that already
+/// has an outcome is left as it is.
+pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Result<()> {
+    let tx = immediate(conn)?;
+    let row: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT plan_id, key, outcome FROM attempts WHERE thread_id = ?1",
+            params![thread],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((plan_id, key, done)) = row else {
+        bail!("no attempt {thread}");
+    };
+    if done.is_some() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE attempts SET outcome = 'stalled', approved_commit = NULL WHERE thread_id = ?1",
+        params![thread],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET state = 'needs_person', reason = ?3 WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key, reason],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// Record a started attempt and set its task to running, or change nothing.
+pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> {
+    let tx = immediate(conn)?;
+    let newest: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+        params![a.plan_id],
+        |r| r.get(0),
+    )?;
+    if newest != Some(a.approval_id) {
+        bail!(
+            "approval {} is not the newest approval of {}",
+            a.approval_id,
+            a.plan_id
+        );
+    }
+    match task_state(&tx, a.plan_id, a.key)?.as_deref() {
+        Some("planned") => {}
+        Some(s) => bail!("task {} is {s}, not planned", a.key),
+        None => bail!("{} has no task {}", a.plan_id, a.key),
+    }
+    let used: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2",
+        params![a.plan_id, a.key],
+        |r| r.get(0),
+    )?;
+    if used >= a.max_starts {
+        bail!("task {} has used its {} starts", a.key, a.max_starts);
+    }
+    let number = used + 1;
+    let thread = thread_id(a.plan_id, a.key, number);
+    // Absolute, so that reading the database from another directory finds
+    // the same run; stored as bytes so that no path is altered.
+    let run_dir = std::path::absolute(a.run_root)?.join(&thread);
+    tx.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+             task_text, config_json, publish_json, approval_id, created_at, task_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            a.plan_id,
+            a.key,
+            number,
+            thread,
+            run_dir.as_os_str().as_bytes(),
+            a.start_commit,
+            a.task_text,
+            a.config_json,
+            a.publish_json,
+            a.approval_id,
+            system_clock(),
+            a.task_hash
+        ],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET state = 'running', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![a.plan_id, a.key],
+    )?;
+    tx.commit()?;
+    Ok(Attempt {
+        plan_id: a.plan_id.to_string(),
+        key: a.key.to_string(),
+        number,
+        thread_id: thread,
+        run_dir,
+        start_commit: a.start_commit.to_string(),
+        task_text: a.task_text.to_string(),
+        task_hash: Some(a.task_hash.to_string()),
+        config_json: a.config_json.to_string(),
+        publish_json: a.publish_json.to_string(),
+        approval_id: a.approval_id,
+    })
+}
+
+/// Record a thread's outcome and move its task. Repeating the same call is
+/// fine; a different outcome for a finished attempt is refused.
+pub fn finish_attempt(
+    conn: &mut Connection,
+    thread: &str,
+    outcome: Outcome,
+    approved_commit: Option<&str>,
+) -> Result<()> {
+    if (outcome == Outcome::Approved) != approved_commit.is_some() {
+        bail!("an approved attempt has an approved commit and a stalled one has none");
+    }
+    let tx = immediate(conn)?;
+    type Row = (String, String, Option<String>, Option<String>);
+    let row: Option<Row> = tx
+        .query_row(
+            "SELECT plan_id, key, outcome, approved_commit FROM attempts WHERE thread_id = ?1",
+            params![thread],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((plan_id, key, done, commit)) = row else {
+        bail!("no attempt {thread}");
+    };
+    if let Some(done) = done {
+        if done == outcome.name() && commit.as_deref() == approved_commit {
+            return Ok(());
+        }
+        bail!("attempt {thread} already finished as {done}");
+    }
+    tx.execute(
+        "UPDATE attempts SET outcome = ?2, approved_commit = ?3 WHERE thread_id = ?1",
+        params![thread, outcome.name(), approved_commit],
+    )?;
+    let (state, reason) = match outcome {
+        Outcome::Approved => ("approved", None),
+        Outcome::Stalled => ("needs_person", Some("stalled")),
+    };
+    tx.execute(
+        "UPDATE tasks SET state = ?3, reason = ?4 WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key, state, reason],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// Every attempt in the database with no outcome, whatever its plan.
+pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
+    let mut stmt = conn.prepare(
+        "SELECT plan_id, key, number, thread_id, run_dir, start_commit, task_text,
+                config_json, publish_json, approval_id, task_hash FROM attempts
+         WHERE outcome IS NULL ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Attempt {
+            plan_id: r.get(0)?,
+            key: r.get(1)?,
+            number: r.get(2)?,
+            thread_id: r.get(3)?,
+            run_dir: PathBuf::from(OsString::from_vec(r.get(4)?)),
+            start_commit: r.get(5)?,
+            task_text: r.get(6)?,
+            config_json: r.get(7)?,
+            publish_json: r.get(8)?,
+            approval_id: r.get(9)?,
+            task_hash: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A task that has an approved attempt and is at or past `approved`, with what
+/// is recorded about its pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    pub plan_id: String,
+    pub key: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub pr_url: Option<String>,
+    pub merge_commit: Option<String>,
+    pub thread_id: String,
+    pub run_dir: PathBuf,
+    pub approved_commit: String,
+    pub publish_json: String,
+}
+
+/// Every task of every plan in `approved`, `pr_open`, `merged` or
+/// `needs_person` with the newest approved attempt it has; a task without one
+/// is left out.
+pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
+                a.thread_id, a.run_dir, a.approved_commit, a.publish_json
+         FROM tasks t JOIN attempts a
+           ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
+          AND a.approved_commit IS NOT NULL
+          AND a.number = (SELECT MAX(b.number) FROM attempts b
+                          WHERE b.plan_id = t.plan_id AND b.key = t.key
+                            AND b.outcome = 'approved')
+         WHERE t.state IN ('approved', 'pr_open', 'merged', 'needs_person')
+         ORDER BY t.plan_id, t.key",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Observed {
+            plan_id: r.get(0)?,
+            key: r.get(1)?,
+            state: r.get(2)?,
+            reason: r.get(3)?,
+            pr_url: r.get(4)?,
+            merge_commit: r.get(5)?,
+            thread_id: r.get(6)?,
+            run_dir: PathBuf::from(OsString::from_vec(r.get(7)?)),
+            approved_commit: r.get(8)?,
+            publish_json: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The task whose newest approved attempt ran in `run_dir` and that is still
+/// `approved`: its plan id and key. Paths are compared after
+/// `std::fs::canonicalize`; one that cannot be canonicalised matches nothing.
+pub fn approved_task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<(String, String)>> {
+    let Ok(want) = std::fs::canonicalize(run_dir) else {
+        return Ok(None);
+    };
+    Ok(observable(conn)?
+        .into_iter()
+        .find(|o| {
+            o.state == "approved" && std::fs::canonicalize(&o.run_dir).ok().as_ref() == Some(&want)
+        })
+        .map(|o| (o.plan_id, o.key)))
+}
+
+/// What was seen of a task's pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observation {
+    PrOpen,
+    Merged { commit: String },
+    NeedsPerson { reason: String },
+}
+
+/// Store the pull request's URL on a task and move it as `seen`. Only a task
+/// in `approved`, `pr_open`, `merged` or `needs_person` moves; a merge commit
+/// is kept only while the task is `merged`.
+pub fn observed(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    url: &str,
+    seen: &Observation,
+) -> Result<()> {
+    let tx = immediate(conn)?;
+    match task_state(&tx, plan_id, key)?.as_deref() {
+        Some("approved" | "pr_open" | "merged" | "needs_person") => {}
+        Some(s) => bail!("task {key} is {s}, which has no pull request to observe"),
+        None => bail!("{plan_id} has no task {key}"),
+    }
+    let (state, reason, commit) = match seen {
+        Observation::PrOpen => ("pr_open", None, None),
+        Observation::Merged { commit } => ("merged", None, Some(commit.as_str())),
+        Observation::NeedsPerson { reason } => ("needs_person", Some(reason.as_str()), None),
+    };
+    tx.execute(
+        "UPDATE tasks SET state = ?3, reason = ?4, pr_url = ?5, merge_commit = ?6
+         WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key, state, reason, url, commit],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// Move a task from `approved` to `pr_open` with `url`, in one immediate
+/// transaction. Returns false, changing nothing, when the task is in any
+/// other state or does not exist.
+pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET state = 'pr_open', reason = NULL, pr_url = ?3, merge_commit = NULL
+         WHERE plan_id = ?1 AND key = ?2 AND state = 'approved'",
+        params![plan_id, key, url],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Cancel a task that is not running; planned tasks that need it go to
+/// `needs_person`. `plan` supplies the `needs` lists.
+pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str, plan: &Plan) -> Result<Cancelled> {
+    let tx = immediate(conn)?;
+    let was = match task_state(&tx, plan_id, key)?.as_deref() {
+        None => bail!("{plan_id} has no task {key}"),
+        Some("running") => bail!("task {key} is running; it cannot be cancelled"),
+        Some(s) => s.to_string(),
+    };
+    let mut moved = Vec::new();
+    tx.execute(
+        "UPDATE tasks SET state = 'cancelled', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+    )?;
+    let reason = format!("needs {key}, which was cancelled");
+    for t in plan
+        .tasks
+        .iter()
+        .filter(|t| t.needs.iter().any(|n| n == key))
+    {
+        let changed = tx.execute(
+            "UPDATE tasks SET state = 'needs_person', reason = ?3
+             WHERE plan_id = ?1 AND key = ?2 AND state = 'planned'",
+            params![plan_id, t.key, reason],
+        )?;
+        if changed > 0 {
+            moved.push(t.key.clone());
+        }
+    }
+    tx.commit()?;
+    Ok(Cancelled { was, moved })
+}
+
+/// What one `cancel` changed: the state the task was in, and the planned
+/// tasks that needed it and now need a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancelled {
+    pub was: String,
+    pub moved: Vec<String>,
+}
+
+/// Refuse when a task that has an attempt is gone from `plan`, or when the
+/// `task_hash` of its plan task differs from the one stored with the attempt
+/// (any field changed, including `needs` and `backlog`, whatever the render
+/// says). An attempt with a null `task_hash` (recorded before the column
+/// existed) counts as unchanged.
+pub(crate) fn check_attempts_unchanged(
+    conn: &Connection,
+    plan_id: &str,
+    plan: &Plan,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare("SELECT key, thread_id, task_hash FROM attempts WHERE plan_id = ?1 ORDER BY id")?;
+    let rows = stmt.query_map(params![plan_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (key, thread, stored) = row?;
+        let task = plan
+            .tasks
+            .iter()
+            .find(|t| t.key == key)
+            .ok_or_else(|| anyhow!("task {key} has attempt {thread} but is not in the plan"))?;
+        if let Some(stored) = stored
+            && stored != plan::task_hash(task)?
+        {
+            bail!("task {key} has changed since attempt {thread} started it");
+        }
+    }
+    Ok(())
+}
+
+/// True when some path of `a` equals, contains or lies under some path of `b`,
+/// comparing components split on `/` and nothing else.
+pub fn overlaps(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            let (x, y): (Vec<_>, Vec<_>) = (x.split('/').collect(), y.split('/').collect());
+            x.starts_with(&y) || y.starts_with(&x)
+        })
+    })
+}
+
+/// The task to start next, and why each other planned task is waiting.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub key: Option<String>,
+    pub waiting: Vec<(String, String)>,
+}
+
+pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>]) -> Ready {
+    let state = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.state.as_str());
+    let mut chosen: Option<String> = None;
+    let mut waiting = Vec::new();
+    for t in plan
+        .tasks
+        .iter()
+        .filter(|t| state(&t.key) == Some("planned"))
+    {
+        let reason = if let Some(n) = t.needs.iter().find(|n| state(n) != Some("merged")) {
+            Some(format!(
+                "needs {n}, which is {}",
+                state(n).unwrap_or("unknown")
+            ))
+        } else if open_paths.iter().any(|p| overlaps(&t.paths, p)) {
+            Some("its paths overlap an open attempt".to_string())
+        } else {
+            chosen
+                .as_ref()
+                .map(|c| format!("ready, but {c} goes first"))
+        };
+        match reason {
+            Some(r) => waiting.push((t.key.clone(), r)),
+            None => chosen = Some(t.key.clone()),
+        }
+    }
+    Ready {
+        key: chosen,
+        waiting,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "CREATE TABLE approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn plan_of(spec: &[(&str, &[&str], &[&str])]) -> Plan {
+        let mut y = String::from("version: 1\ntasks:\n");
+        for (k, paths, needs) in spec {
+            y.push_str(&format!(
+                "- key: {k}\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [{}]\n  needs: [{}]\n",
+                paths.join(", "),
+                needs.join(", ")
+            ));
+        }
+        plan::parse(y.as_bytes(), "t", 10).unwrap()
+    }
+
+    fn approve(c: &Connection, plan: &str) -> i64 {
+        c.execute("INSERT INTO approvals (plan_id) VALUES (?1)", params![plan])
+            .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn new(key: &str, approval_id: i64, max: i64) -> NewAttempt<'_> {
+        NewAttempt {
+            plan_id: "p3",
+            key,
+            approval_id,
+            run_root: Path::new("/runs"),
+            start_commit: "abc",
+            task_text: "text",
+            task_hash: "hash",
+            config_json: "{}",
+            publish_json: "{}",
+            max_starts: max,
+        }
+    }
+
+    fn state(c: &Connection, key: &str) -> (String, Option<String>) {
+        c.query_row(
+            "SELECT state, reason FROM tasks WHERE plan_id = 'p3' AND key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn attempts(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn setup() -> (Connection, Plan, i64) {
+        let mut c = conn();
+        let plan = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &["a"])]);
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        let id = approve(&c, "p3");
+        (c, plan, id)
+    }
+
+    fn pr_row(
+        c: &Connection,
+        key: &str,
+    ) -> (String, Option<String>, Option<String>, Option<String>) {
+        c.query_row(
+            "SELECT state, reason, pr_url, merge_commit FROM tasks WHERE plan_id = 'p3' AND key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn record_pr_open_moves_an_approved_task() {
+        let (mut c, _, _) = setup();
+        c.execute("UPDATE tasks SET state = 'approved' WHERE key = 'a'", [])
+            .unwrap();
+        assert!(record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
+        let (s, reason, url, commit) = pr_row(&c, "a");
+        assert_eq!(s, "pr_open");
+        assert_eq!((reason, commit), (None, None));
+        assert_eq!(url.as_deref(), Some("https://x/pr/1"));
+    }
+
+    #[test]
+    fn record_pr_open_leaves_a_merged_task_alone() {
+        let (mut c, _, _) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'merged', pr_url = 'old', merge_commit = 'abc123' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        assert!(!record_pr_open(&mut c, "p3", "a", "new").unwrap());
+        assert_eq!(
+            pr_row(&c, "a"),
+            (
+                "merged".into(),
+                None,
+                Some("old".into()),
+                Some("abc123".into())
+            )
+        );
+    }
+
+    #[test]
+    fn record_pr_open_leaves_a_needs_person_task_alone() {
+        let (mut c, _, _) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', reason = 'why', pr_url = 'old' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        assert!(!record_pr_open(&mut c, "p3", "a", "new").unwrap());
+        assert_eq!(
+            pr_row(&c, "a"),
+            (
+                "needs_person".into(),
+                Some("why".into()),
+                Some("old".into()),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn record_pr_open_ignores_unknown_tasks() {
+        let (mut c, _, _) = setup();
+        assert!(!record_pr_open(&mut c, "p3", "nope", "u").unwrap());
+        assert!(!record_pr_open(&mut c, "other", "a", "u").unwrap());
+    }
+
+    #[test]
+    fn thread_ids_are_derived() {
+        assert_eq!(thread_id("p3", "osc7501", 1), "p3-osc7501-1");
+    }
+
+    #[test]
+    fn record_attempt_succeeds_and_runs_the_task() {
+        let (mut c, plan, id) = setup();
+        assert_eq!(task_rows(&c, "p3", &plan).unwrap().len(), 2);
+        let a = record_attempt(&mut c, &new("a", id, 2)).unwrap();
+        assert_eq!((a.thread_id.as_str(), a.number), ("p3-a-1", 1));
+        assert_eq!(a.run_dir, Path::new("/runs/p3-a-1"));
+        assert_eq!(state(&c, "a").0, "running");
+        assert_eq!(open_attempts(&c).unwrap(), vec![a.clone()]);
+        // Everything needed to start the child comes back from the database.
+        assert_eq!(
+            (
+                a.start_commit.as_str(),
+                a.config_json.as_str(),
+                a.approval_id
+            ),
+            ("abc", "{}", id)
+        );
+        assert_eq!(a.publish_json, "{}");
+    }
+
+    #[test]
+    fn run_directory_is_absolute_and_lossless() {
+        let (mut c, _, id) = setup();
+        let mut n = new("a", id, 2);
+        n.run_root = Path::new("runs");
+        let a = record_attempt(&mut c, &n).unwrap();
+        assert!(a.run_dir.is_absolute(), "{:?}", a.run_dir);
+        assert!(a.run_dir.ends_with("runs/p3-a-1"));
+        assert_eq!(open_attempts(&c).unwrap()[0].run_dir, a.run_dir);
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/r\xffoot"));
+        let mut n = new("b", id, 2);
+        c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'b'", [])
+            .unwrap();
+        n.run_root = odd;
+        let b = record_attempt(&mut c, &n).unwrap();
+        let back = open_attempts(&c).unwrap().pop().unwrap();
+        assert_eq!(back.run_dir, b.run_dir);
+        assert_eq!(back.run_dir.as_os_str().as_bytes(), b"/r\xffoot/p3-b-1");
+    }
+
+    /// Every row of both tables, for before-and-after comparison.
+    fn dump(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT quote(plan_id)||quote(key)||quote(state)||quote(reason) FROM tasks ORDER BY 1",
+            "SELECT quote(id)||quote(plan_id)||quote(key)||quote(number)||quote(thread_id)
+                 ||quote(run_dir)||quote(outcome)||quote(approved_commit) FROM attempts ORDER BY 1",
+        ] {
+            let mut s = c.prepare(sql).unwrap();
+            let rows = s.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            out.extend(rows.map(Result::unwrap));
+        }
+        out
+    }
+
+    #[test]
+    fn record_attempt_refusals_change_nothing() {
+        let (mut c, _, id) = setup();
+        let newer = approve(&c, "p3");
+        let refused = |c: &mut Connection, a: NewAttempt| {
+            let before = dump(c);
+            assert!(record_attempt(c, &a).is_err());
+            assert_eq!(dump(c), before);
+        };
+        // stale approval, approval of another plan, unknown task, no starts
+        refused(&mut c, new("a", id, 2));
+        let other = approve(&c, "p4");
+        refused(&mut c, new("a", other, 2));
+        refused(&mut c, new("zz", newer, 2));
+        refused(&mut c, new("a", newer, 0));
+        assert_eq!(attempts(&c), 0);
+        assert_eq!(state(&c, "a").0, "planned");
+        // not planned
+        record_attempt(&mut c, &new("a", newer, 2)).unwrap();
+        refused(&mut c, new("a", newer, 2));
+        // starts used up, though the task is planned again
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'a'", [])
+            .unwrap();
+        refused(&mut c, new("a", newer, 1));
+        assert_eq!(
+            record_attempt(&mut c, &new("a", newer, 2)).unwrap().number,
+            2
+        );
+    }
+
+    #[test]
+    fn only_one_of_two_concurrent_records_for_a_task_succeeds() {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join(format!("hm-work-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("work.db");
+        let open = |db: &Path| {
+            let c = Connection::open(db).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS approvals
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT);",
+            )
+            .unwrap();
+            c
+        };
+        let mut c = open(&db);
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        let id = approve(&c, "p3");
+        let gate = Arc::new(Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (db, gate) = (db.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut c = open(&db);
+                    gate.wait();
+                    record_attempt(&mut c, &new("a", id, 5)).is_ok()
+                })
+            })
+            .collect();
+        let won = runs.into_iter().map(|h| h.join().unwrap());
+        assert_eq!(won.filter(|ok| *ok).count(), 1);
+        assert_eq!(attempts(&c), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finish_attempt_both_outcomes_and_repeats() {
+        let (mut c, _, id) = setup();
+        record_attempt(&mut c, &new("a", id, 2)).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1")).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1")).unwrap();
+        assert_eq!(state(&c, "a"), ("approved".into(), None));
+        assert!(finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).is_err());
+        assert!(open_attempts(&c).unwrap().is_empty());
+        c.execute("UPDATE tasks SET state = 'merged' WHERE key = 'a'", [])
+            .unwrap();
+        record_attempt(&mut c, &new("b", id, 2)).unwrap();
+        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None).unwrap();
+        assert_eq!(
+            state(&c, "b"),
+            ("needs_person".into(), Some("stalled".into()))
+        );
+        assert!(finish_attempt(&mut c, "nope", Outcome::Stalled, None).is_err());
+    }
+
+    #[test]
+    fn rows_carry_reason_and_merge_commit_in_plan_order() {
+        let (mut c, plan, id) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'merged', merge_commit = 'm1' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        // A newer approval refuses a reason worked out under the old one.
+        let newer = approve(&c, "p3");
+        assert!(needs_person(&mut c, "p3", "b", id, "stale").is_err());
+        needs_person(&mut c, "p3", "b", newer, "because").unwrap();
+        let rows = task_rows(&c, "p3", &plan).unwrap();
+        assert_eq!(rows[0].merge_commit.as_deref(), Some("m1"));
+        assert_eq!(
+            (rows[1].key.as_str(), rows[1].reason.as_deref()),
+            ("b", Some("because"))
+        );
+        // Only a planned task moves.
+        assert!(needs_person(&mut c, "p3", "b", newer, "again").is_err());
+        assert!(needs_person(&mut c, "p3", "zz", newer, "x").is_err());
+        assert_eq!(attempts(&c), 0);
+    }
+
+    #[test]
+    fn next_thread_id_counts_attempts_and_abandon_ends_one() {
+        let (mut c, _, id) = setup();
+        assert_eq!(next_thread_id(&c, "p3", "a").unwrap(), "p3-a-1");
+        record_attempt(&mut c, &new("a", id, 2)).unwrap();
+        assert_eq!(next_thread_id(&c, "p3", "a").unwrap(), "p3-a-2");
+        abandon_attempt(&mut c, "p3-a-1", "could not be started").unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            ("needs_person".into(), Some("could not be started".into()))
+        );
+        assert!(open_attempts(&c).unwrap().is_empty());
+        // Repeating changes nothing.
+        abandon_attempt(&mut c, "p3-a-1", "other").unwrap();
+        assert_eq!(state(&c, "a").1.as_deref(), Some("could not be started"));
+        assert!(abandon_attempt(&mut c, "nope", "x").is_err());
+    }
+
+    #[test]
+    fn cancel_refused_while_running_and_blocks_dependents() {
+        let (mut c, plan, id) = setup();
+        record_attempt(&mut c, &new("a", id, 2)).unwrap();
+        assert!(cancel(&mut c, "p3", "a", &plan).is_err());
+        assert_eq!(state(&c, "a").0, "running");
+        assert_eq!(state(&c, "b").0, "planned");
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        cancel(&mut c, "p3", "a", &plan).unwrap();
+        assert_eq!(state(&c, "a").0, "cancelled");
+        assert_eq!(
+            state(&c, "b"),
+            (
+                "needs_person".into(),
+                Some("needs a, which was cancelled".into())
+            )
+        );
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn overlap_rules() {
+        assert!(overlaps(&s(&["a/b.rs"]), &s(&["a/b.rs"])));
+        assert!(overlaps(&s(&["a"]), &s(&["a/b.rs"])));
+        assert!(overlaps(&s(&["a/b.rs"]), &s(&["a"])));
+        assert!(!overlaps(&s(&["a/b.rs"]), &s(&["a/c.rs"])));
+        assert!(!overlaps(&s(&["a/b"]), &s(&["a/bc"])));
+        assert!(!overlaps(&s(&[]), &s(&["a"])));
+    }
+
+    fn row(k: &str, st: &str) -> TaskRow {
+        TaskRow {
+            key: k.into(),
+            state: st.into(),
+            reason: None,
+            merge_commit: None,
+        }
+    }
+
+    #[test]
+    fn next_ready_picks_in_order_with_reasons() {
+        let plan = plan_of(&[
+            ("a", &["x"], &[]),
+            ("b", &["y"], &["a"]),
+            ("c", &["z"], &[]),
+            ("d", &["x/f"], &[]),
+            ("e", &["w"], &[]),
+        ]);
+        let rows = [
+            row("a", "running"),
+            row("b", "planned"),
+            row("c", "planned"),
+            row("d", "planned"),
+            row("e", "planned"),
+        ];
+        let r = next_ready(&plan, &rows, &[s(&["x"])]);
+        assert_eq!(r.key.as_deref(), Some("c"));
+        let why = |k: &str| r.waiting.iter().find(|w| w.0 == k).unwrap().1.clone();
+        assert_eq!(why("b"), "needs a, which is running");
+        assert_eq!(why("d"), "its paths overlap an open attempt");
+        assert_eq!(why("e"), "ready, but c goes first");
+        assert_eq!(r.waiting.len(), 3);
+        let rows = [row("a", "merged"), row("b", "planned")];
+        assert_eq!(next_ready(&plan, &rows, &[]).key.as_deref(), Some("b"));
+        let rows = [row("a", "planned")];
+        assert!(next_ready(&plan, &rows, &[s(&["x"])]).key.is_none());
+    }
+
+    #[test]
+    fn plan_changes_are_refused_for_tasks_with_attempts() {
+        let (mut c, plan, id) = setup();
+        let hash = plan::task_hash(&plan.tasks[0]).unwrap();
+        let mut n = new("a", id, 2);
+        // A stored text unlike any fresh render does not matter; the hash does.
+        n.task_text = "an older rendering";
+        n.task_hash = &hash;
+        record_attempt(&mut c, &n).unwrap();
+        check_attempts_unchanged(&c, "p3", &plan).unwrap();
+        let edited = plan_of(&[("a", &["other"], &[]), ("b", &["y"], &["a"])]);
+        let err = check_attempts_unchanged(&c, "p3", &edited)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has changed"), "{err}");
+        let gone = plan_of(&[("b", &["y"], &[])]);
+        let err = check_attempts_unchanged(&c, "p3", &gone)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not in the plan"), "{err}");
+        check_attempts_unchanged(&c, "other", &gone).unwrap();
+        // A null hash (an attempt from before the column) counts as unchanged.
+        c.execute("UPDATE attempts SET task_hash = NULL", [])
+            .unwrap();
+        check_attempts_unchanged(&c, "p3", &edited).unwrap();
+        assert_eq!(open_attempts(&c).unwrap()[0].task_hash, None);
+    }
+
+    #[test]
+    fn migrate_adds_the_column_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL);
+             INSERT INTO attempts (plan_id, key) VALUES ('p', 'k');",
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let row: (String, Option<String>) = c
+            .query_row("SELECT key, task_hash FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("k".to_string(), None));
+    }
+}

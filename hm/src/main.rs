@@ -1,0 +1,1323 @@
+//! `hm`: run one builder/reviewer thread to a durable approval or a stall.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use hm::agents::{ClaudeBuilder, CodexReviewer, ShellGate, parse_allow, write_support_files};
+use hm::engine::{Engine, EngineConfig, system_clock};
+use hm::lock::RunLock;
+use hm::model::*;
+use hm::notes::{backlog_pointer, filed_findings, filed_section, open_issues, open_notes_section};
+use hm::store::Store;
+use hm::{git, invariants};
+
+const USAGE: &str = "\
+hm: a gated builder/reviewer loop (Phase 1)
+
+USAGE
+  hm init --gate <command> [--allow <prefixes>] [--repo <path>]
+          [--publish-repo <owner/name>] [--remote <name>] [--branch <name>]
+      Write <repo>/.hm/config.yaml (defaults written out) and print its
+      path. Refuses if the file exists. Runs no Git and commits nothing.
+
+  hm herdr install [--force] [--mods-dir <dir>]
+      Copy the Herdr panel built into this binary to <mods dir>/hm (default
+      ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
+      replace a different panel unless --force is given.
+
+  hm plan check  <file> [--repo <path>]
+  hm plan import <file> [--repo <path>]
+      Validate a plan file (check prints one line per task); import also
+      stores it as hm/plans/p<n> in the repository's common Git directory
+      and prints p<n>.
+  hm plan approve <id> [--repo <path>]
+      Record a person's approval of stored plan <id>: its hash, the hash of
+      the configuration (which must have publish) and the resolved publish
+      destination, which is printed with the number of tasks.
+
+  hm plan render <plan id or file> <key> [--repo <path>] [--run-root <path>]
+      Print the Markdown a builder receives for one task of a stored plan
+      (p<n>) or of a plan file. --run-root is accepted and not used.
+  hm queue [--repo <path>] [--run-root <path>] [--json]
+      Show every plan with rows in the work database and each task's state
+      and what it waits on, reading only: no Git or gh command is run. A plan
+      that is not approved, or whose approval no longer verifies, says so on
+      its first line. A task whose last attempt stalled also shows the
+      blocking issues of each review round. --run-root is where to look for
+      a run folder that is no longer where the attempt recorded it. --json
+      prints one JSON object instead.
+  hm cancel <plan id> <key> [--repo <path>]
+      Cancel a task that is not running; the planned tasks that need it go
+      to needs_person. Prints what changed.
+
+  hm work <plan id> [--repo <path>] [--run-root <path>]
+      Supervise the approved plan: start its tasks as threads, up to the
+      configuration's work.max_parallel for the repository, until every task
+      has been started and finished as far as it can without a person. Takes
+      an exclusive lock, so one `hm work` per repository. Waits for threads
+      left running by an earlier `hm work`. Prints each task with its state
+      and reason, and exits 0. --run-root (default ~/.hm-runs/<hash of the
+      repository's Git directory>) holds one run
+      folder per thread. HM_WORK_POLL_SECS (default 30) is how often run
+      locks that are waited on are looked at again.
+
+  hm run --repo <path> --task <file> [--gate <command>] [options]
+      Start a thread: create its worktree and branch, then run a Claude
+      builder and a read-only Codex reviewer until approval or a stall.
+      If <repo>/.hm/config.yaml exists, --gate is optional and the gate,
+      allow list, rounds, deadline and turn limit come from it (an option
+      given here wins); the defaults below then become the file's.
+        --id <name>            thread name (default: t-<timestamp>)
+        --base <ref>           commit to branch from (default: HEAD)
+        --rounds <n>           review rounds allowed (default: 3)
+        --gate-failures <n>    consecutive gate failures allowed (default: 5)
+        --claims <n>           claims allowed per message (default: 3)
+        --deadline-mins <n>    minutes until the thread stalls (default: 60)
+        --turn-mins <n>        minutes allowed per turn or gate (default: 15)
+        --allow <prefixes>     extra commands the builder may run, comma-separated
+                               (for example \"cargo,sh gate.sh\"; none by default)
+        --model <name>         builder model (default: sonnet)
+        --reviewer-model <name>  reviewer model (default: the file's
+                               thread.reviewer_model, else Codex's own)
+        --run-dir <path>       where run state lives (default: ~/.hm-runs/<id>)
+        --config <file>        read the configuration from this file instead of
+                               <repo>/.hm/config.yaml
+        --push-url <url>       record this address as the publish push URL
+                               instead of resolving the remote's name
+
+  hm resume --run-dir <path>   Continue a thread after a crash or restart,
+                               first completing a setup that stopped part way.
+  hm status --run-dir <path>   Show where the thread stands.
+  hm notice --run-dir <path> [--ack]
+                               Read the final notice; --ack marks it read.
+  hm pr     --run-dir <path> [--remote <name>] [--base <branch>] [--draft]
+            [--repo <owner>/<name>] [--dry-run]
+                               Push an approved thread's commit to branch
+                               hm/<id> on the remote (default origin) and open
+                               a pull request with `gh`. Repeatable. Without
+                               --repo the remote must be on github.com (not
+                               so for a thread with a recorded destination).
+                               --dry-run prints the title and body only (and
+                               the destination, for a thread that has one).
+                               A thread started with publish in the
+                               configuration is pushed to the address recorded
+                               at its start; --remote, --repo and --base are
+                               then refused.
+  hm clean  --run-dir <path> [--keep-remote]
+                               After the pull request is merged, remove the
+                               thread's worktree, local branch hm/<id> and
+                               remote branch hm/<id> (--keep-remote keeps it).
+  hm log    --run-dir <path>   Print the event log as JSON lines.
+  hm check  --run-dir <path>   Check the stored state against the invariants.
+
+  hm backlog list  [--repo <path>] [--all]
+      List open backlog entries (--all adds closed ones): serious first,
+      then oldest first. The backlog is one per Git repository, shared by
+      all its worktrees, and is never committed.
+  hm backlog show  --id <n> [--repo <path>]
+      Show every field of one entry.
+  hm backlog add   --title <text> [--detail <text>]
+                   [--severity serious|minor] [--repo <path>]
+      File an entry as a person (default severity: minor); prints its id.
+  hm backlog close --id <n> [--dismiss] [--note <text>] [--repo <path>]
+      Mark an entry done, or dismissed with --dismiss.
+  --repo defaults to the current directory.
+
+EXIT CODES
+  0 approved, 2 stalled, 1 error
+";
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+fn main() -> ExitCode {
+    // Exit quietly when the reader of our output goes away (`hm log | head`),
+    // instead of panicking on a closed pipe. 13 is SIGPIPE; 0 is SIG_DFL.
+    unsafe {
+        signal(13, 0);
+    }
+    match real_main() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("hm: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn real_main() -> Result<ExitCode> {
+    // Not `std::env::args()`, which panics on a byte that is not UTF-8.
+    let mut args = std::env::args_os().skip(1);
+    let Some(command) = args.next() else {
+        print!("{USAGE}");
+        return Ok(ExitCode::from(1));
+    };
+    let command = command
+        .into_string()
+        .map_err(|c| anyhow!("unknown command {c:?}; try `hm help`"))?;
+    if command == "backlog" {
+        let sub = args
+            .next()
+            .ok_or_else(|| anyhow!("backlog needs list, show, add or close; try `hm help`"))?
+            .into_string()
+            .map_err(|s| anyhow!("unknown backlog command {s:?}; try `hm help`"))?;
+        let (opts, raw) = parse_os_options(args)?;
+        if opts.contains_key("dry-run") {
+            bail!("--dry-run is only for `hm pr`");
+        }
+        if opts.contains_key("keep-remote") {
+            bail!("--keep-remote is only for `hm clean`");
+        }
+        // Only the repository path may carry bytes that are not UTF-8.
+        require_utf8(&raw, &["repo"])?;
+        let repo = raw.get("repo").map(PathBuf::from);
+        return backlog(&sub, &opts, repo.unwrap_or_else(|| PathBuf::from(".")));
+    }
+    if command == "herdr" {
+        let usage = "usage: hm herdr install [--force] [--mods-dir <dir>]";
+        if args.next().is_none_or(|s| s != "install") {
+            bail!(usage);
+        }
+        let (mut force, mut mods_dir) = (false, None);
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--force") => force = true,
+                Some("--mods-dir") => {
+                    mods_dir = Some(PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?));
+                }
+                _ => bail!(usage),
+            }
+        }
+        let dir = match mods_dir {
+            Some(d) => d,
+            None => home()?.join(".config/herdr-app/mods"),
+        };
+        return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
+    }
+    if command == "plan" {
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve <id> or \
+             hm plan render <id or file> <key>; try `hm help`";
+        let sub = args.next().and_then(|s| s.into_string().ok());
+        let file = args.next().map(PathBuf::from);
+        let (Some(sub), Some(file)) = (sub, file) else {
+            bail!(PLAN_USAGE);
+        };
+        let sub = sub.as_str();
+        if !matches!(sub, "check" | "import" | "approve" | "render") {
+            bail!(PLAN_USAGE);
+        }
+        let key = if sub == "render" {
+            Some(
+                args.next()
+                    .and_then(|s| s.into_string().ok())
+                    .ok_or_else(|| anyhow!(PLAN_USAGE))?,
+            )
+        } else {
+            None
+        };
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo", "run-root"])?;
+        let allowed: &[&str] = if sub == "render" {
+            &["repo", "run-root"]
+        } else {
+            &["repo"]
+        };
+        if let Some(name) = opts.keys().find(|n| !allowed.contains(&n.as_str())) {
+            bail!("--{name} is not an option of `hm plan {sub}`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        if let Some(key) = key {
+            print!("{}", hm::queue::render_task(&file, &key, &repo)?);
+        } else if sub == "check" {
+            print!("{}", hm::plan::summary(&hm::plan::check(&file, &repo)?));
+        } else {
+            if sub == "import" {
+                println!("{}", hm::plan::import(&file, &repo)?);
+            } else {
+                let id = file
+                    .to_str()
+                    .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+                let done = hm::approval::approve(&repo, id)?;
+                println!(
+                    "Approved plan {id}: {} task{}\n{}",
+                    done.tasks,
+                    if done.tasks == 1 { "" } else { "s" },
+                    done.approval.destination.describe()
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "queue" {
+        // `--json` takes no value and belongs to this command alone.
+        let mut json = false;
+        let rest: Vec<OsString> = args
+            .filter(|a| {
+                let is_json = a == "--json";
+                json |= is_json;
+                !is_json
+            })
+            .collect();
+        let (opts, raw) = parse_os_options(rest.into_iter())?;
+        require_utf8(&raw, &["repo", "run-root"])?;
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+        {
+            bail!("--{name} is not an option of `hm queue`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let run_root = raw.get("run-root").map(PathBuf::from);
+        let plans = hm::queue::gather(&repo, run_root.as_deref())?;
+        if json {
+            println!("{}", hm::queue::to_json(&plans));
+        } else {
+            print!("{}", hm::queue::to_text(&plans));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "cancel" {
+        const CANCEL_USAGE: &str = "usage: hm cancel <plan id> <key> [--repo <dir>]";
+        let mut word = || args.next().and_then(|s| s.into_string().ok());
+        let (Some(plan_id), Some(key)) = (word(), word()) else {
+            bail!(CANCEL_USAGE);
+        };
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm cancel`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        print!("{}", hm::queue::cancel(&repo, &plan_id, &key)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "work" {
+        let plan_id = args
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .ok_or_else(|| anyhow!("usage: hm work <plan id> [--repo <dir>] [--run-root <dir>]"))?;
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo", "run-root"])?;
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+        {
+            bail!("--{name} is not an option of `hm work`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let run_root = raw.get("run-root").map(PathBuf::from);
+        return hm::supervisor::run(&plan_id, &repo, run_root.as_deref());
+    }
+    if command == "init" {
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        for name in opts.keys() {
+            if !matches!(
+                name.as_str(),
+                "gate" | "allow" | "repo" | "publish-repo" | "remote" | "branch"
+            ) {
+                bail!("--{name} is not an option of `hm init`");
+            }
+        }
+        let repo = raw.get("repo").map(PathBuf::from);
+        return init(&opts, repo.unwrap_or_else(|| PathBuf::from(".")));
+    }
+    if command == "run" || command == "resume" {
+        // Created as soon as the command is known, so any error after this,
+        // option parsing included, is reported.
+        let mut herdr = hm::herdr::Reporter::from_env();
+        let mut osc = hm::osc7501::Osc::from_env();
+        let result = (|| {
+            let args: Vec<OsString> = args.collect();
+            // So any error from here on, option errors included, is titled
+            // with the thread it was for.
+            if command == "run"
+                && let Some(id) = early_id(&args)
+            {
+                osc.set_thread(id);
+            }
+            let (opts, raw) = parse_os_options(args.into_iter())?;
+            require_utf8(&raw, &[])?;
+            if opts.contains_key("dry-run") {
+                bail!("--dry-run is only for `hm pr`");
+            }
+            if opts.contains_key("keep-remote") {
+                bail!("--keep-remote is only for `hm clean`");
+            }
+            if command == "run" {
+                run(&opts, &mut herdr, &mut osc)
+            } else {
+                resume(&opts, &mut herdr, &mut osc)
+            }
+        })();
+        if result.is_err() {
+            herdr.stopped();
+            osc.stopped();
+        }
+        return result;
+    }
+    let (opts, raw) = parse_os_options(args)?;
+    require_utf8(&raw, &[])?;
+    if command != "pr" && opts.contains_key("dry-run") {
+        bail!("--dry-run is only for `hm pr`");
+    }
+    if command != "clean" && opts.contains_key("keep-remote") {
+        bail!("--keep-remote is only for `hm clean`");
+    }
+    match command.as_str() {
+        "status" => status(&opts),
+        "notice" => notice(&opts),
+        "pr" => pr(&opts),
+        "clean" => clean(&opts),
+        "log" => {
+            let (store, cfg) = open_run(&opts)?;
+            print!("{}", store.export_jsonl(str_field(&cfg, "id")?)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => {
+            let (store, cfg) = open_run(&opts)?;
+            let bad = invariants::check(&store, str_field(&cfg, "id")?)?;
+            if bad.is_empty() {
+                println!("All invariants hold.");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                bad.iter().for_each(|line| println!("VIOLATED {line}"));
+                Ok(ExitCode::from(1))
+            }
+        }
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        other => bail!("unknown command {other:?}; try `hm help`"),
+    }
+}
+
+type Options = BTreeMap<String, String>;
+
+/// The same options with their exact bytes, for values that are paths.
+type RawOptions = BTreeMap<String, OsString>;
+
+#[cfg(test)]
+fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
+    Ok(parse_os_options(args.map(OsString::from))?.0)
+}
+
+/// Parse `--name value` pairs and the value-less flags. `Options` holds each
+/// value as text (lossy for bytes that are not UTF-8); `RawOptions` holds it
+/// exactly.
+fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
+    let mut opts = Options::new();
+    let mut raw = RawOptions::new();
+    while let Some(arg) = args.next() {
+        let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
+            bail!("unexpected argument {arg:?}");
+        };
+        if matches!(
+            name,
+            "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+        ) {
+            opts.insert(name.to_string(), "true".to_string());
+            raw.insert(name.to_string(), OsString::from("true"));
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| anyhow!("--{name} needs a value"))?;
+        // A later --allow would silently replace an earlier one before it
+        // was validated, so a repeat is an error.
+        if name == "allow" && opts.contains_key(name) {
+            bail!("--allow may be given only once; join the prefixes with commas");
+        }
+        opts.insert(name.to_string(), value.to_string_lossy().into_owned());
+        raw.insert(name.to_string(), value);
+    }
+    Ok((opts, raw))
+}
+
+/// The value of the last `--id` that `parse_os_options` would read, if the
+/// argument is valid UTF-8. Reads the arguments the way the parser does, but
+/// does not fail: a later bad option leaves the id found so far.
+fn early_id(args: &[OsString]) -> Option<&str> {
+    let mut id = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
+            break;
+        };
+        if matches!(
+            name,
+            "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+        ) {
+            i += 1;
+            continue;
+        }
+        if name == "id" {
+            id = args.get(i + 1).and_then(|v| v.to_str());
+        }
+        i += 2;
+    }
+    id
+}
+
+/// Every value except those named in `paths` must be valid UTF-8.
+fn require_utf8(raw: &RawOptions, paths: &[&str]) -> Result<()> {
+    for (name, value) in raw {
+        if !paths.contains(&name.as_str()) && value.to_str().is_none() {
+            bail!("--{name} is not valid UTF-8");
+        }
+    }
+    Ok(())
+}
+
+fn required<'a>(opts: &'a Options, name: &str) -> Result<&'a str> {
+    opts.get(name)
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("--{name} is required"))
+}
+
+fn number(opts: &Options, name: &str, default: i64) -> Result<i64> {
+    match opts.get(name) {
+        Some(text) => text
+            .parse()
+            .with_context(|| format!("--{name} must be a number")),
+        None => Ok(default),
+    }
+}
+
+fn str_field<'a>(cfg: &'a Value, name: &str) -> Result<&'a str> {
+    cfg.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("run.json has no {name}"))
+}
+
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME is not set"))
+}
+
+fn open_run(opts: &Options) -> Result<(Store, Value)> {
+    open_run_dir(Path::new(required(opts, "run-dir")?))
+}
+
+fn open_run_dir(run_dir: &Path) -> Result<(Store, Value)> {
+    let text = fs::read_to_string(run_dir.join("run.json"))
+        .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
+    Ok((
+        Store::open(run_dir.join("run.db"))?,
+        serde_json::from_str(&text)?,
+    ))
+}
+
+fn run(
+    opts: &Options,
+    herdr: &mut hm::herdr::Reporter,
+    osc: &mut hm::osc7501::Osc,
+) -> Result<ExitCode> {
+    let now = system_clock();
+    // Everything that can be refused is checked first, so a bad item or a bad
+    // configuration file creates nothing.
+    const RUN_OPTIONS: [&str; 16] = [
+        "config",
+        "push-url",
+        "repo",
+        "task",
+        "gate",
+        "id",
+        "base",
+        "rounds",
+        "gate-failures",
+        "claims",
+        "deadline-mins",
+        "turn-mins",
+        "allow",
+        "model",
+        "reviewer-model",
+        "run-dir",
+    ];
+    if let Some(name) = opts.keys().find(|n| !RUN_OPTIONS.contains(&n.as_str())) {
+        bail!("--{name} is not an option of `hm run`; try `hm help`");
+    }
+    let cli_allow = opts.get("allow").map(|a| parse_allow(a)).transpose()?;
+    let repo = fs::canonicalize(required(opts, "repo")?).context("--repo")?;
+    let file = match opts.get("config") {
+        Some(path) => Some(hm::config::load_file(Path::new(path)).context("--config")?),
+        None => hm::config::load(&repo)?,
+    };
+    if opts
+        .get("reviewer-model")
+        .is_some_and(|m| m.trim().is_empty())
+    {
+        bail!("--reviewer-model is empty");
+    }
+    let reviewer_model = opts
+        .get("reviewer-model")
+        .cloned()
+        .or_else(|| file.as_ref().and_then(|c| c.thread.reviewer_model.clone()));
+    // Resolved once, here, with the other checks: the thread is published to
+    // this address whatever the remote's name says later. `--push-url` names
+    // the address itself, as a supervisor does for the one it approved.
+    let publish = match (
+        file.as_ref().and_then(|c| c.publish.as_ref()),
+        opts.get("push-url"),
+    ) {
+        (Some(p), Some(url)) => Some(hm::approval::at_push_url(p, url.clone())?),
+        (Some(p), None) => Some(hm::approval::resolve(&repo, p)?),
+        (None, Some(_)) => bail!("--push-url needs a publish section in the configuration"),
+        (None, None) => None,
+    };
+    let allow = match (cli_allow, &file) {
+        (Some(list), _) => list,
+        (None, Some(c)) => c.allow.clone(),
+        (None, None) => Vec::new(),
+    };
+    // Without a file, the defaults are the ones the command has always had.
+    let (rounds, deadline_mins, turn_mins) = match &file {
+        Some(c) => (c.thread.rounds, c.thread.deadline_mins, c.thread.turn_mins),
+        None => (3, 60, 15),
+    };
+    let id = opts
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| format!("t-{now}"));
+    if opts.get("run-dir").is_none()
+        && (id.is_empty() || id == "." || id == ".." || id.contains('/'))
+    {
+        bail!("--id {id} cannot name a run folder; use an id without \"/\" or pass --run-dir");
+    }
+    osc.set_thread(&id);
+    let run_dir = match opts.get("run-dir") {
+        Some(path) => PathBuf::from(path),
+        None => home()?.join(".hm-runs").join(&id),
+    };
+    hm::private::create_dir_all(&run_dir)?;
+    let run_dir = fs::canonicalize(&run_dir)?;
+    // Held until the process exits.
+    // Taken before anything that could block (such as reading a FIFO task).
+    let _lock = RunLock::acquire(&run_dir)?;
+    if run_dir.join("run.json").exists() {
+        bail!("{} already holds a run; use `hm resume`", run_dir.display());
+    }
+    let task = fs::read_to_string(required(opts, "task")?).context("--task")?;
+    let gate = match (opts.get("gate"), &file) {
+        (Some(g), _) => g.clone(),
+        (None, Some(c)) => c.gate.clone(),
+        (None, None) => required(opts, "gate")?.to_string(),
+    };
+    if gate.trim().is_empty() {
+        bail!("the gate command is empty");
+    }
+    if opts.get("model").is_some_and(|m| m.trim().is_empty()) {
+        bail!("--model is empty");
+    }
+    // The effective values, after the file and the command line are merged.
+    let positive = |name: &str, default: i64| -> Result<i64> {
+        let n = number(opts, name, default)?;
+        if n < 1 {
+            bail!("--{name} must be at least 1 (got {n})");
+        }
+        Ok(n)
+    };
+    let seconds = |mins: i64, name: &str| {
+        mins.checked_mul(60)
+            .ok_or_else(|| anyhow!("--{name} is too large"))
+    };
+    let turn_secs = seconds(positive("turn-mins", turn_mins)?, "turn-mins")?;
+    let deadline = seconds(positive("deadline-mins", deadline_mins)?, "deadline-mins")?
+        .checked_add(now)
+        .ok_or_else(|| anyhow!("--deadline-mins is too large"))?;
+    // A turn is claimed no later than the deadline and holds its lease for
+    // `turn_secs`, so that expiry must be representable too.
+    if deadline.checked_add(turn_secs).is_none() {
+        bail!("--turn-mins is too large");
+    }
+    let max_rounds = positive("rounds", rounds)?;
+    let max_gate_fails = positive("gate-failures", 5)?;
+    let max_claims = positive("claims", 3)?;
+    let base = opts.get("base").map(String::as_str).unwrap_or("HEAD");
+    let base_commit =
+        git::resolve(&repo, base)?.with_context(|| format!("{base} is not a commit"))?;
+    let worktree = run_dir.join("worktree");
+    let branch = format!("hm/{id}");
+    git::check_branch_name(&repo, &branch)?;
+
+    // Every value is known. Each step from here is one `hm resume` can
+    // repeat or finish if the process stops before the next.
+    let mut cfg = json!({
+        "id": id,
+        "repo": repo,
+        "worktree": worktree,
+        "branch": branch,
+        "base_commit": base_commit,
+        "task": task,
+        "gate": gate,
+        "allow": allow,
+        "model": opts.get("model").cloned().unwrap_or_else(|| "sonnet".to_string()),
+        "builder": "builder",
+        "reviewer": "reviewer",
+        "lease_secs": turn_secs,
+        "deadline": deadline,
+        "rounds": max_rounds,
+        "gate_failures": max_gate_fails,
+        "claims": max_claims,
+    });
+    if let Some(m) = &reviewer_model {
+        cfg["reviewer_model"] = json!(m);
+    }
+    if let Some(dest) = &publish {
+        cfg["publish"] = serde_json::to_value(dest)?;
+    }
+    // Written once and never modified: whole or absent, by renaming a
+    // temporary file into place.
+    let tmp = run_dir.join("run.json.tmp");
+    {
+        // A leftover file or link from an earlier attempt is removed (a link
+        // itself, not its target), then the file is created exclusively.
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", tmp.display())),
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, run_dir.join("run.json"))?;
+
+    git::create_branch(&repo, &branch, &base_commit)?;
+    git::add_worktree(&repo, &worktree, &branch, false)?;
+
+    let mut store = Store::open(run_dir.join("run.db"))?;
+    store.create_thread(&thread_config(&cfg)?, now)?;
+    let line = format!("thread {id} on branch {branch}");
+    osc.step(&line);
+    eprintln!("hm: {line}");
+    let line = format!("run folder {}", run_dir.display());
+    osc.step(&line);
+    eprintln!("hm: {line}");
+    drive(store, &run_dir, &cfg, herdr, osc)
+}
+
+fn init(opts: &Options, repo: PathBuf) -> Result<ExitCode> {
+    use hm::config::{self, Config, Publish};
+
+    let mut cfg = Config::new(required(opts, "gate")?);
+    cfg.allow = parse_allow(opts.get("allow").map(String::as_str).unwrap_or(""))?;
+    match opts.get("publish-repo") {
+        Some(repo) => {
+            cfg.publish = Some(Publish {
+                repo: repo.clone(),
+                remote: opts
+                    .get("remote")
+                    .cloned()
+                    .unwrap_or_else(|| "origin".into()),
+                branch: opts.get("branch").cloned().unwrap_or_else(|| "main".into()),
+            })
+        }
+        None if opts.contains_key("remote") || opts.contains_key("branch") => {
+            bail!("--remote and --branch need --publish-repo")
+        }
+        None => {}
+    }
+    cfg.validate()?;
+    if !repo.is_dir() {
+        bail!("--repo {} is not an existing directory", repo.display());
+    }
+    let path = config::path_in(&repo);
+    if path.symlink_metadata().is_ok() {
+        bail!("{} already exists; nothing was changed", path.display());
+    }
+    let text = cfg.render()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    // `create_new` also refuses a file that appeared since the check above.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    println!("{}", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resume(
+    opts: &Options,
+    herdr: &mut hm::herdr::Reporter,
+    osc: &mut hm::osc7501::Osc,
+) -> Result<ExitCode> {
+    let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
+    // Taken before the store is opened, so a refused resume changes nothing.
+    let _lock = RunLock::acquire(&run_dir)?;
+    // Open through the locked canonical path, not the user's spelling of it.
+    let text = fs::read_to_string(run_dir.join("run.json"))
+        .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
+    let cfg: Value = serde_json::from_str(&text)?;
+    let store = complete_setup(&run_dir, &cfg)?;
+    drive(store, &run_dir, &cfg, herdr, osc)
+}
+
+/// The thread row `hm run` creates, from `run.json`.
+fn thread_config(cfg: &Value) -> Result<ThreadConfig> {
+    let int = |name: &str| {
+        cfg.get(name)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("run.json has no {name}"))
+    };
+    Ok(ThreadConfig {
+        id: str_field(cfg, "id")?.to_string(),
+        builder: str_field(cfg, "builder")?.to_string(),
+        reviewer: str_field(cfg, "reviewer")?.to_string(),
+        task: str_field(cfg, "task")?.to_string(),
+        deadline: int("deadline")?,
+        max_rounds: int("rounds")?,
+        max_gate_fails: int("gate_failures")?,
+        max_claims: int("claims")?,
+    })
+}
+
+/// Finish a setup that stopped part way. The thread row is the mark that
+/// setup finished: if it exists, nothing is checked or repaired. Otherwise
+/// the branch and the worktree are created if missing, after the refusals,
+/// and the row is created last.
+fn complete_setup(run_dir: &Path, cfg: &Value) -> Result<Store> {
+    let id = str_field(cfg, "id")?;
+    let repo = Path::new(str_field(cfg, "repo")?);
+    let worktree = Path::new(str_field(cfg, "worktree")?);
+    let branch = format!("hm/{id}");
+    let branch = branch.as_str();
+    let base_commit = str_field(cfg, "base_commit")?;
+
+    let mut store = Store::open(run_dir.join("run.db"))?;
+    if store.has_thread(id)? {
+        return Ok(store);
+    }
+    if cfg.get("rounds").is_none() {
+        bail!(
+            "thread {id} has no row in run.db and its run.json predates repeatable setup; \
+             it cannot be completed"
+        );
+    }
+    let tip = git::branch_tip(repo, branch)?;
+    if let Some(tip) = &tip
+        && !git::is_ancestor(repo, base_commit, tip)?
+    {
+        bail!(
+            "branch {branch} is at {tip}, which does not descend from the base commit {base_commit}"
+        );
+    }
+    let worktree_exists = worktree.exists();
+    if worktree_exists {
+        match git::worktree_branch(worktree)? {
+            Some(b) if b == branch => {}
+            Some(b) => bail!(
+                "worktree {} is on branch {b}, not {branch}",
+                worktree.display()
+            ),
+            None => bail!(
+                "worktree {} is not on a branch; expected {branch}",
+                worktree.display()
+            ),
+        }
+    }
+
+    if tip.is_none() {
+        git::create_branch(repo, branch, base_commit)?;
+        eprintln!("hm: created branch {branch} at {base_commit}");
+    }
+    if worktree_exists {
+        git::disable_signing(repo, worktree)?;
+    } else {
+        git::add_worktree(repo, worktree, branch, true)?;
+        eprintln!("hm: created worktree {}", worktree.display());
+    }
+    store.create_thread(&thread_config(cfg)?, system_clock())?;
+    eprintln!("hm: created the row for thread {id}");
+    Ok(store)
+}
+
+fn drive(
+    store: Store,
+    run_dir: &Path,
+    cfg: &Value,
+    herdr: &mut hm::herdr::Reporter,
+    osc: &mut hm::osc7501::Osc,
+) -> Result<ExitCode> {
+    let id = str_field(cfg, "id")?.to_string();
+    osc.set_thread(&id);
+    let gate = str_field(cfg, "gate")?.to_string();
+    // Absent in a run.json from before `--allow`.
+    let allow: Vec<String> = match cfg.get("allow") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).context("run.json allow")?,
+    };
+    let support = write_support_files(run_dir, &gate, &allow)?;
+    let mut engine = Engine::new(
+        store,
+        EngineConfig {
+            thread_id: id.clone(),
+            worktree: PathBuf::from(str_field(cfg, "worktree")?),
+            task: str_field(cfg, "task")?.to_string(),
+            base_commit: str_field(cfg, "base_commit")?.to_string(),
+            gate_command: gate.clone(),
+            lease_secs: cfg.get("lease_secs").and_then(Value::as_i64).unwrap_or(900),
+        },
+        Box::new(ClaudeBuilder {
+            model: str_field(cfg, "model")?.to_string(),
+            settings: support.settings.clone(),
+            logs: support.logs.clone(),
+            session_file: run_dir.join("builder.session"),
+            gate_command: gate.clone(),
+            allow,
+        }),
+        Box::new(CodexReviewer {
+            schema: support.schema.clone(),
+            logs: support.logs.clone(),
+            // Absent in a run.json from before `--reviewer-model`.
+            model: cfg
+                .get("reviewer_model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }),
+        Box::new(ShellGate { command: gate }),
+    );
+
+    engine.recover()?;
+    herdr.started(&id);
+    let (phase, detail) = narrate(&mut engine, &id, herdr, osc)?;
+    let summary = print_outcome(&engine.store, cfg);
+    // Last, so the terminal's final status is the outcome, after the summary.
+    // The thread has finished whether or not the summary could be printed.
+    if phase == Phase::Approved {
+        osc.approved(&detail);
+    } else {
+        osc.stalled(&detail);
+    }
+    summary
+}
+
+/// Step the engine to a finished thread, printing and reporting each step.
+/// Returns the final phase with the approved commit or the stall reason.
+fn narrate(
+    engine: &mut Engine,
+    id: &str,
+    herdr: &mut hm::herdr::Reporter,
+    osc: &mut hm::osc7501::Osc,
+) -> Result<(Phase, String)> {
+    let mut seen = 0;
+    loop {
+        let phase = engine.step()?;
+        // Narrate each committed event as it happens.
+        let events = engine.store.events(id)?;
+        for e in &events[seen..] {
+            if let Some(line) = describe(e) {
+                osc.step(&line);
+                eprintln!("hm: {line}");
+                herdr.step(&line);
+            }
+        }
+        seen = events.len();
+        if phase.is_terminal() {
+            let finished = events.iter().rev().find(|e| e.kind == "thread_finished");
+            let text = |name: &str| {
+                finished
+                    .and_then(|e| e.data[name].as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if phase == Phase::Approved {
+                herdr.approved(id, &text("commit"));
+                return Ok((phase, text("commit")));
+            }
+            herdr.stalled(id, &text("reason"));
+            return Ok((phase, text("reason")));
+        }
+    }
+}
+
+fn describe(e: &Event) -> Option<String> {
+    let d = &e.data;
+    let short = |v: &Value| {
+        v.as_str()
+            .map(|s| s.chars().take(10).collect::<String>())
+            .unwrap_or_default()
+    };
+    Some(match e.kind.as_str() {
+        "claimed" => format!(
+            "message {} claimed (attempt {})",
+            d["message"], d["generation"]
+        ),
+        "claim_expired" => format!(
+            "message {} released: {}",
+            d["message"],
+            d["why"].as_str().unwrap_or("")
+        ),
+        "gate_started" => format!("gate {} running on {}", d["gate"], short(&d["commit"])),
+        "gate_passed" => format!("gate {} passed", d["gate"]),
+        "gate_failed" => format!("gate {} failed ({} in a row)", d["gate"], d["consecutive"]),
+        "reply_accepted" => format!(
+            "{} from {} for {}",
+            d["kind"].as_str().unwrap_or(""),
+            d["from"].as_str().unwrap_or(""),
+            short(&d["commit"])
+        ),
+        "reply_rejected" => format!(
+            "refused {} from {}: {}",
+            d["kind"].as_str().unwrap_or(""),
+            d["from"].as_str().unwrap_or(""),
+            d["why"].as_str().unwrap_or("")
+        ),
+        "thread_finished" => format!(
+            "finished: {} ({})",
+            d["phase"].as_str().unwrap_or(""),
+            d["reason"].as_str().unwrap_or("")
+        ),
+        _ => return None,
+    })
+}
+
+fn print_outcome(store: &Store, cfg: &Value) -> Result<ExitCode> {
+    let id = str_field(cfg, "id")?;
+    let t = store.thread(id)?;
+    let notice = store.outstanding(id)?;
+    println!("thread:   {id}");
+    println!("outcome:  {}", t.phase);
+    let issues = open_issues(store, id)?;
+    if t.phase == Phase::Approved {
+        println!("notes:    {}", issues.len());
+    }
+    let filed = filed_findings(store, id)?;
+    if !filed.is_empty() {
+        println!("filed:    {}", filed.len());
+    }
+    if let Some(n) = &notice {
+        println!("reason:   {}", n.reason);
+        println!("commit:   {}", n.commit.as_deref().unwrap_or("none"));
+    }
+    println!("rounds:   {} of {}", t.round, t.max_rounds);
+    println!("branch:   {}", str_field(cfg, "branch")?);
+    println!("worktree: {}", str_field(cfg, "worktree")?);
+    if let Some(n) = &notice
+        && let Some(section) = open_notes_section(t.phase, n.reason, &issues)
+    {
+        println!("\n{section}");
+    }
+    if let Some(section) = filed_section(&filed) {
+        println!("\n{section}");
+        println!("{}", backlog_pointer(str_field(cfg, "repo")?));
+    }
+    if let Some(n) = &notice
+        && !n.body.is_empty()
+    {
+        println!("\n{}", n.body);
+    }
+    Ok(if t.phase == Phase::Approved {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
+fn status(opts: &Options) -> Result<ExitCode> {
+    let (store, cfg) = open_run(opts)?;
+    let id = str_field(&cfg, "id")?;
+    let t = store.thread(id)?;
+    println!("thread:      {id}");
+    println!("phase:       {}", t.phase);
+    println!("holder:      {}", t.holder);
+    println!("round:       {} of {}", t.round, t.max_rounds);
+    println!(
+        "gate fails:  {} of {} in a row",
+        t.gate_fails, t.max_gate_fails
+    );
+    println!(
+        "last commit: {}",
+        t.last_commit.as_deref().unwrap_or("none")
+    );
+    let left = t.deadline - system_clock();
+    if !t.phase.is_terminal() {
+        println!("deadline:    {} minutes left", left / 60);
+    }
+    if t.phase.is_terminal() {
+        println!("notes:       {}", open_issues(&store, id)?.len());
+    }
+    let filed = filed_findings(&store, id)?;
+    if !filed.is_empty() {
+        println!("filed:       {}", filed.len());
+    }
+    if let Some(pr) = store.pull_request(id)? {
+        println!("pull request: {}", pr.url);
+    }
+    if store.cleaned(id)?.is_some() {
+        println!("cleaned:     yes");
+    }
+    if let Some(section) = filed_section(&filed) {
+        println!("\n{section}");
+    }
+    if let Some(m) = store.outstanding(id)? {
+        println!(
+            "waiting on:  message {} ({}) for {}, {}, claimed {} of {} times",
+            m.id, m.kind, m.to, m.status, m.claim_gen, t.max_claims
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pr(opts: &Options) -> Result<ExitCode> {
+    let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
+    // One `hm pr` at a time, and never beside a running engine.
+    let _lock = RunLock::acquire(&run_dir)?;
+    let (mut store, cfg) = open_run_dir(&run_dir)?;
+    let recorded = hm::pr::recorded_destination(&cfg)?;
+    if recorded.is_some() {
+        for name in ["remote", "repo", "base"] {
+            if opts.contains_key(name) {
+                bail!(
+                    "--{name} is refused: this thread's destination was fixed when it started \
+                     (see publish in run.json)"
+                );
+            }
+        }
+    }
+    if opts.contains_key("dry-run") {
+        let text = hm::pr::dry_run(&store, &cfg)?;
+        if let Some(dest) = &recorded {
+            println!("Destination:\n{}\n", dest.describe());
+        }
+        println!("Title: {}\n\n{}", text.title, text.body);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let url = hm::pr::open_pull_request(
+        &mut store,
+        &run_dir,
+        &cfg,
+        &hm::pr::PrOptions {
+            remote: opts.get("remote").map(String::as_str).unwrap_or("origin"),
+            base: opts.get("base").map(String::as_str),
+            draft: opts.contains_key("draft"),
+            repo: opts.get("repo").map(String::as_str),
+        },
+        system_clock(),
+    )?;
+    println!("{url}");
+    match record_pull_request(&cfg, &run_dir, &url) {
+        Ok(Some((plan_id, key))) => println!("hm: {plan_id} {key} is pr_open"),
+        Ok(None) => {}
+        Err(e) => eprintln!("hm: could not record the pull request on its plan task: {e:#}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Record `url` on the plan task of this run folder when there is one and it
+/// is still `approved`; `None` when nothing was recorded.
+fn record_pull_request(cfg: &Value, run_dir: &Path, url: &str) -> Result<Option<(String, String)>> {
+    let repo = Path::new(
+        cfg.get("repo")
+            .and_then(Value::as_str)
+            .context("run.json has no repo")?,
+    );
+    if !hm::approval::db_path(repo)?.exists() {
+        return Ok(None);
+    }
+    let mut conn = hm::approval::open(repo)?;
+    let Some((plan_id, key)) = hm::work::approved_task_of_run(&conn, run_dir)? else {
+        return Ok(None);
+    };
+    if !hm::work::record_pr_open(&mut conn, &plan_id, &key, url)? {
+        return Ok(None);
+    }
+    Ok(Some((plan_id, key)))
+}
+
+fn clean(opts: &Options) -> Result<ExitCode> {
+    let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
+    let _lock = RunLock::acquire(&run_dir)?;
+    let (mut store, cfg) = open_run_dir(&run_dir)?;
+    hm::clean::clean(&mut store, &cfg, opts.contains_key("keep-remote"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn backlog(sub: &str, opts: &Options, repo: PathBuf) -> Result<ExitCode> {
+    use hm::backlog::{Backlog, Closing, Entry, Filer, Filter, NewEntry, Severity};
+
+    fn when(t: i64) -> String {
+        format!("{t} (unix seconds)")
+    }
+    fn id_option(opts: &Options) -> Result<i64> {
+        required(opts, "id")?
+            .parse()
+            .context("--id must be a number")
+    }
+    match sub {
+        "list" => {
+            let all = opts.contains_key("all");
+            let entries =
+                Backlog::open(repo)?.list(if all { Filter::All } else { Filter::Open })?;
+            if entries.is_empty() {
+                println!("The backlog is empty.");
+            }
+            for e in &entries {
+                if all {
+                    println!(
+                        "{} {} {} {} {}",
+                        e.id,
+                        e.status.as_str(),
+                        e.severity.as_str(),
+                        e.filed_by.as_str(),
+                        e.title
+                    );
+                } else {
+                    println!(
+                        "{} {} {} {}",
+                        e.id,
+                        e.severity.as_str(),
+                        e.filed_by.as_str(),
+                        e.title
+                    );
+                }
+            }
+        }
+        "show" => {
+            let id = id_option(opts)?;
+            let Some(e): Option<Entry> = Backlog::open(repo)?.get(id)? else {
+                bail!("there is no backlog entry {id}");
+            };
+            let none = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".to_string());
+            println!("id:         {}", e.id);
+            println!("title:      {}", e.title);
+            println!("status:     {}", e.status.as_str());
+            println!("severity:   {}", e.severity.as_str());
+            println!("filed by:   {}", e.filed_by.as_str());
+            println!("created:    {}", when(e.created));
+            println!("source run: {}", none(&e.source_run));
+            println!("source key: {}", none(&e.source_key));
+            println!("commit:     {}", none(&e.commit));
+            println!(
+                "closed:     {}",
+                e.closed.map(when).unwrap_or_else(|| "no".to_string())
+            );
+            println!("note:       {}", none(&e.note));
+            println!("detail:\n{}", e.detail);
+        }
+        "add" => {
+            let severity = match opts.get("severity") {
+                Some(s) => Severity::parse(s)?,
+                None => Severity::Minor,
+            };
+            let id = Backlog::open(repo)?.file(&NewEntry {
+                title: required(opts, "title")?.to_string(),
+                detail: opts.get("detail").cloned().unwrap_or_default(),
+                severity,
+                filed_by: Filer::Person,
+                source_run: None,
+                source_key: None,
+                commit: None,
+                created: system_clock(),
+            })?;
+            println!("{id}");
+        }
+        "close" => {
+            let id = id_option(opts)?;
+            let how = if opts.contains_key("dismiss") {
+                Closing::Dismissed
+            } else {
+                Closing::Done
+            };
+            Backlog::open(repo)?.close(
+                id,
+                how,
+                opts.get("note").map(String::as_str),
+                system_clock(),
+            )?;
+            println!("Closed entry {id}.");
+        }
+        other => bail!("unknown backlog command {other:?}; try `hm help`"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn notice(opts: &Options) -> Result<ExitCode> {
+    let (mut store, cfg) = open_run(opts)?;
+    let id = str_field(&cfg, "id")?.to_string();
+    let Some(n) = store.outstanding(&id)?.filter(|m| m.kind == Kind::Notice) else {
+        println!("The thread has not finished; there is no notice yet.");
+        return Ok(ExitCode::from(2));
+    };
+    println!(
+        "notice {}: {} ({})",
+        n.id,
+        store.thread(&id)?.phase,
+        n.reason
+    );
+    println!("commit: {}", n.commit.as_deref().unwrap_or("none"));
+    println!("status: {}", n.status);
+    let phase = store.thread(&id)?.phase;
+    if let Some(section) = open_notes_section(phase, n.reason, &open_issues(&store, &id)?) {
+        println!("\n{section}");
+    }
+    let filed = filed_findings(&store, &id)?;
+    if !filed.is_empty() {
+        println!("filed:  {}", filed.len());
+    }
+    if let Some(section) = filed_section(&filed) {
+        println!("\n{section}");
+        println!("{}", backlog_pointer(str_field(&cfg, "repo")?));
+    }
+    if !n.body.is_empty() {
+        println!("\n{}", n.body);
+    }
+    if opts.contains_key("ack") && n.status != MsgStatus::Acked {
+        let now = system_clock();
+        store.expire_claims(&id, now)?;
+        let generation = match store.claim(&id, n.id, ORCH, now, 60)? {
+            Ok(generation) => generation,
+            Err(why) => bail!("could not claim the notice: {why}"),
+        };
+        match store.ack_notice(&id, n.id, generation, now)? {
+            Ok(()) => println!("\nAcknowledged."),
+            Err(why) => bail!("could not acknowledge the notice: {why}"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        parse_options(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn repeated_allow_is_rejected_not_overwritten() {
+        let err = parse(&["--allow", "bad)", "--allow", "cargo"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--allow"), "{err}");
+        assert!(parse(&["--allow", "cargo,sh gate.sh"]).is_ok());
+    }
+
+    #[test]
+    fn flags_take_no_value() {
+        let opts = parse(&["--all", "--repo", "x", "--dismiss", "--note", "n"]).unwrap();
+        assert!(opts.contains_key("all") && opts.contains_key("dismiss"));
+        assert_eq!(opts["repo"], "x");
+        assert_eq!(opts["note"], "n");
+        assert!(parse(&["--repo"]).is_err());
+    }
+}

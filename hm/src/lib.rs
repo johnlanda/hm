@@ -1,0 +1,28 @@
+//! `hm`: the deterministic core of the gated-PR pipeline.
+//!
+//! Phase 1 covers one builder and one reviewer on one thread, ending at a
+//! durable approval or a stall. The protocol is specified and model-checked
+//! in `spec/hm_v2.qnt`.
+
+pub mod agents;
+pub mod approval;
+pub mod backlog;
+pub mod clean;
+pub mod config;
+pub mod engine;
+pub mod filing;
+pub mod git;
+pub mod herdr;
+pub mod invariants;
+pub mod lock;
+pub mod model;
+pub mod notes;
+pub mod osc7501;
+pub mod plan;
+pub mod pr;
+pub mod private;
+pub mod proc;
+pub mod queue;
+pub mod store;
+pub mod supervisor;
+pub mod work;

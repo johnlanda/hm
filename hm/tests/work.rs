@@ -1,0 +1,913 @@
+//! `hm work` through the binary, with scripted agents and a local bare
+//! repository as the remote: the dispatch rules, the one-supervisor lock, and
+//! restarts.
+
+mod common;
+
+use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::TempDir;
+use hm::{approval, work};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A configuration that publishes to `origin`.
+fn config(max_parallel: u32, rounds: u32) -> String {
+    format!(
+        "version: 1\ngate: \"true\"\nthread:\n  rounds: {rounds}\nwork:\n  max_parallel: {max_parallel}\n\
+         publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n"
+    )
+}
+
+/// A plan of tasks, each `(key, paths, needs)`.
+fn plan_text(planned_at: Option<&str>, tasks: &[(&str, &str, &[&str])]) -> String {
+    let mut out = String::from("version: 1\n");
+    if let Some(p) = planned_at {
+        out.push_str(&format!("planned_at: {p}\n"));
+    }
+    out.push_str("tasks:\n");
+    for (key, path, needs) in tasks {
+        out.push_str(&format!(
+            "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [{path}]\n    needs: [{}]\n",
+            needs.join(", ")
+        ));
+    }
+    out
+}
+
+struct Setup {
+    root: TempDir,
+    repo: PathBuf,
+    path: String,
+}
+
+/// A running `hm work`, its output in files.
+struct Work {
+    child: Child,
+    out: PathBuf,
+    err: PathBuf,
+}
+
+struct Finished {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+impl Work {
+    fn finish(mut self) -> Finished {
+        let status = self.child.wait().unwrap();
+        self.read(status.success())
+    }
+
+    fn read(&self, ok: bool) -> Finished {
+        Finished {
+            ok,
+            out: std::fs::read_to_string(&self.out).unwrap_or_default(),
+            err: std::fs::read_to_string(&self.err).unwrap_or_default(),
+        }
+    }
+}
+
+impl Setup {
+    /// A repository pushed to the bare `remote.git` as `origin`, and scripted
+    /// agents. The builder sleeps `sleep` seconds. A thread whose id contains
+    /// `stall` gets a blocking review issue every round. Every builder start
+    /// is logged in `starts`, with the number of threads between their
+    /// builder's start and their review in `counts`.
+    fn new(config_text: &str, sleep: u32, stall: &str) -> Setup {
+        let root = TempDir::new("work");
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let remote = root.0.join("remote.git");
+        git(&root.0, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        std::fs::create_dir_all(repo.join(".hm")).unwrap();
+        std::fs::write(repo.join(".hm/config.yaml"), config_text).unwrap();
+        let bin = root.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let d = root.0.display();
+        script(
+            &bin.join("claude"),
+            &format!(
+                "D={d}\nt=$(basename \"$(dirname \"$PWD\")\")\nmkdir -p \"$D/live\"\n\
+                 : > \"$D/live/$t\"\necho \"$t\" >> \"$D/starts\"\n\
+                 ls \"$D/live\" | wc -l | tr -d ' ' >> \"$D/counts\"\n\
+                 echo \"$(ls \"$D/live\" | tr '\\n' ' ')\" >> \"$D/together\"\n\
+                 [ -f \"$D/hold\" ] && case \"$t\" in *-a-1) while [ -f \"$D/hold\" ]; do sleep 0.1; done;; esac\n\
+                 sleep {sleep}\n\
+                 echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
+                 printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+            ),
+        );
+        script(
+            &bin.join("codex"),
+            &format!(
+                "D={d}\nt=$(basename \"$(dirname \"$PWD\")\")\nrm -f \"$D/live/$t\"\n\
+                 while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+                 c=$(git rev-parse HEAD)\nissues='[]'\n\
+                 case \"$t\" in *{stall}*) issues='[{{\"id\":\"i1\",\"severity\":\"blocking\",\
+                 \"scope\":\"task\",\"summary\":\"bad\"}}]';; esac\n\
+                 printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":%s}}' \
+                 \"$c\" \"$issues\" > \"$out\"\n"
+            ),
+        );
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Setup { root, repo, path }
+    }
+
+    fn p(&self, name: &str) -> PathBuf {
+        self.root.0.join(name)
+    }
+
+    fn runs(&self) -> PathBuf {
+        self.p("runs")
+    }
+
+    fn hm(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+        cmd.env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HM_OSC7501")
+            .env("PATH", &self.path)
+            .env("HM_WORK_POLL_SECS", "1")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .args(args);
+        cmd
+    }
+
+    /// Import and approve a plan; returns its id.
+    fn plan(&self, text: &str) -> String {
+        std::fs::write(self.p("plan.yaml"), text).unwrap();
+        let o = self
+            .hm(&["plan", "import", "plan.yaml", "--repo"])
+            .arg(&self.repo)
+            .current_dir(&self.root.0)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let o = self
+            .hm(&["plan", "approve", &id, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        id
+    }
+
+    fn spawn(&self, id: &str, tag: &str) -> Work {
+        let out = self.p(&format!("{tag}.out"));
+        let err = self.p(&format!("{tag}.err"));
+        let child = self
+            .hm(&["work", id, "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.runs())
+            .stdin(Stdio::null())
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        Work { child, out, err }
+    }
+
+    fn work(&self, id: &str) -> Finished {
+        self.spawn(id, "work").finish()
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.p(name))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// The most threads that were between a builder's start and their
+    /// review at the time a builder started.
+    fn max_running(&self) -> u32 {
+        self.lines("counts")
+            .iter()
+            .map(|l| l.trim().parse().unwrap())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        approval::open(&self.repo).unwrap()
+    }
+
+    /// `(state, reason)` of a task.
+    fn task(&self, plan: &str, key: &str) -> (String, Option<String>) {
+        self.db()
+            .query_row(
+                "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
+                [plan, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn attempts(&self) -> i64 {
+        self.db()
+            .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn open_attempts(&self) -> usize {
+        work::open_attempts(&self.db()).unwrap().len()
+    }
+
+    fn wait_for_starts(&self, n: usize) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while self.lines("starts").len() < n {
+            assert!(Instant::now() < until, "builders did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An attempt recorded for task `key` of plan `id`, with no run folder.
+    fn record(&self, id: &str, key: &str, start: &str) {
+        let plan = hm::plan::load_stored(id, &self.repo).unwrap();
+        let approval = approval::latest(&self.repo, id).unwrap().unwrap();
+        let task = plan.tasks.iter().find(|t| t.key == key).unwrap();
+        let cfg = hm::config::load(&self.repo).unwrap().unwrap();
+        let mut conn = self.db();
+        work::ensure_tasks(&mut conn, id, &plan).unwrap();
+        work::record_attempt(
+            &mut conn,
+            &work::NewAttempt {
+                plan_id: id,
+                key,
+                approval_id: approval.id,
+                run_root: &self.runs(),
+                start_commit: start,
+                task_text: &hm::plan::render(task),
+                task_hash: &hm::plan::task_hash(task).unwrap(),
+                config_json: &cfg.render().unwrap(),
+                publish_json: &serde_json::to_string(&approval.destination).unwrap(),
+                max_starts: 2,
+            },
+        )
+        .unwrap();
+    }
+}
+
+fn kill(mut w: Work) {
+    w.child.kill().unwrap();
+    w.child.wait().unwrap();
+}
+
+fn lines_of(f: &Finished) -> Vec<&str> {
+    f.out.lines().collect()
+}
+
+#[test]
+fn three_independent_tasks_run_two_at_a_time_and_all_are_approved() {
+    let s = Setup::new(&config(2, 3), 1, "NEVER");
+    let id = s.plan(&plan_text(
+        None,
+        &[("a", "pa", &[]), ("b", "pb", &[]), ("c", "pc", &[])],
+    ));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved", "b  approved", "c  approved"]);
+    assert_eq!(s.max_running(), 2, "{:?}", s.lines("counts"));
+    assert_eq!(s.lines("starts").len(), 3);
+    // The recorded address is the one the child was started with.
+    let run_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(s.runs().join(format!("{id}-a-1/run.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        run_json["publish"]["push_url"],
+        s.p("remote.git").to_str().unwrap()
+    );
+    assert_eq!(s.open_attempts(), 0);
+    for k in ["a", "b", "c"] {
+        assert_eq!(s.task(&id, k).0, "approved");
+    }
+    // The inputs the child was started from are in its run folder.
+    let dir = s.runs().join(format!("{id}-a-1"));
+    assert!(
+        std::fs::read_to_string(dir.join("task.md"))
+            .unwrap()
+            .starts_with("# Title of a")
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("config.yaml"))
+            .unwrap()
+            .contains("max_parallel: 2")
+    );
+    assert!(dir.join("supervisor.log").exists());
+}
+
+#[test]
+fn tasks_with_overlapping_paths_do_not_run_together() {
+    let s = Setup::new(&config(4, 3), 1, "NEVER");
+    let id = s.plan(&plan_text(
+        None,
+        &[
+            ("a", "src", &[]),
+            ("b", "src/x.rs", &[]),
+            ("c", "other", &[]),
+        ],
+    ));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved", "b  approved", "c  approved"]);
+    // a and c together, b after a: never three, and b never beside a.
+    assert_eq!(s.max_running(), 2, "{:?}", s.lines("counts"));
+    let starts = s.lines("starts");
+    let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
+    assert!(at("-a-") < at("-b-"));
+    // Each line is the set of threads live when a builder started: a and b
+    // are never in one, which is the conflicting pair.
+    let together = s.lines("together");
+    assert_eq!(together.len(), 3);
+    assert!(
+        together
+            .iter()
+            .all(|l| !(l.contains("-a-") && l.contains("-b-"))),
+        "{together:?}"
+    );
+    assert!(
+        together
+            .iter()
+            .any(|l| l.contains("-a-") && l.contains("-c-"))
+    );
+}
+
+#[test]
+fn a_second_hm_work_exits_at_once() {
+    let s = Setup::new(&config(2, 3), 3, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn(&id, "first");
+    s.wait_for_starts(1);
+    let began = Instant::now();
+    let second = s.work(&id);
+    assert!(!second.ok);
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(second.err.contains("work.lock"), "{}", second.err);
+    assert!(second.err.contains("pid"), "{}", second.err);
+    // The first one is not disturbed.
+    let f = first.finish();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
+fn an_edited_plan_is_refused_before_any_thread_starts() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let stored = std::fs::canonicalize(s.repo.join(".git/hm/plans"))
+        .unwrap()
+        .join(&id)
+        .join("plan.yaml");
+    std::fs::write(
+        &stored,
+        plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]),
+    )
+    .unwrap();
+    let f = s.work(&id);
+    assert!(!f.ok);
+    assert!(f.err.contains("not as approved"), "{}", f.err);
+    assert_eq!(s.attempts(), 0);
+    assert!(s.lines("starts").is_empty());
+    // No run folder was made for a thread.
+    assert_eq!(std::fs::read_dir(s.runs()).map_or(0, |d| d.count()), 0);
+    assert!(git(&s.repo, &["branch", "--list", "hm/*"]).is_empty());
+}
+
+/// Wait until the thread's run folder shows an outcome.
+fn wait_for_outcome(s: &Setup, thread: &str) {
+    let log = s.runs().join(format!("{thread}/supervisor.log"));
+    let until = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("outcome:")) {
+        assert!(Instant::now() < until, "the thread did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn stored_plan(s: &Setup, id: &str) -> PathBuf {
+    std::fs::canonicalize(s.repo.join(".git/hm/plans"))
+        .unwrap()
+        .join(id)
+        .join("plan.yaml")
+}
+
+#[test]
+fn a_plan_that_is_not_approved_at_start_changes_nothing_and_leaves_attempts_open() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn(&id, "first");
+    s.wait_for_starts(1);
+    kill(first);
+    assert_eq!(s.open_attempts(), 1);
+    let edited = plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]);
+    std::fs::write(stored_plan(&s, &id), &edited).unwrap();
+    let f = s.work(&id);
+    assert!(!f.ok);
+    assert!(f.err.contains("approved"), "{}", f.err);
+    // Even once the child has finished, the attempt is not recorded.
+    wait_for_outcome(&s, &format!("{id}-a-1"));
+    let f = s.work(&id);
+    assert!(!f.ok);
+    assert_eq!(s.open_attempts(), 1);
+    assert_eq!(s.attempts(), 1);
+    assert_eq!(s.lines("starts").len(), 1);
+    let o = s
+        .hm(&["plan", "approve", &id, "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.open_attempts(), 0);
+    assert_eq!(s.task(&id, "a").0, "approved");
+    assert_eq!(lines_of(&f), ["a  approved", "b  approved"]);
+}
+
+#[test]
+fn a_plan_edited_after_the_first_dispatch_stops_new_starts_but_outcomes_are_recorded() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    let tasks: &[(&str, &str, &[&str])] = &[("a", "pa", &[]), ("b", "pb", &[]), ("c", "pc", &[])];
+    let id = s.plan(&plan_text(None, tasks));
+    // Thread a stays open until released; b finishes on its own.
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn(&id, "first");
+    s.wait_for_starts(2);
+    let edited = plan_text(None, tasks) + "# edited\n";
+    std::fs::write(stored_plan(&s, &id), edited).unwrap();
+    // b's outcome is recorded, which triggers the failing verification, while
+    // a is still open.
+    let until = Instant::now() + Duration::from_secs(60);
+    while s.task(&id, "b").0 != "approved" {
+        assert!(Instant::now() < until, "b was not recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(w.child.try_wait().unwrap().is_none(), "exited with a open");
+    assert_eq!(s.open_attempts(), 1);
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let f = w.finish();
+    assert!(!f.ok);
+    assert!(f.err.contains("differs from the approved"), "{}", f.err);
+    assert_eq!(s.task(&id, "a").0, "approved");
+    assert_eq!(s.task(&id, "c").0, "planned");
+    assert_eq!(s.open_attempts(), 0);
+    assert_eq!(s.attempts(), 2);
+    assert_eq!(s.lines("starts").len(), 2);
+}
+
+#[test]
+fn a_plan_that_was_never_approved_leaves_no_work_database() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    std::fs::write(s.p("plan.yaml"), plan_text(None, &[("a", "pa", &[])])).unwrap();
+    let o = s
+        .hm(&["plan", "import", "plan.yaml", "--repo"])
+        .arg(&s.repo)
+        .current_dir(&s.root.0)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let db = s.repo.join(".git/hm/work.db");
+    assert!(!db.exists());
+    let f = s.work(&id);
+    assert!(!f.ok);
+    assert!(f.err.contains("never approved"), "{}", f.err);
+    assert!(!db.exists());
+}
+
+#[test]
+fn no_run_folder_is_made_when_the_attempt_is_refused() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    // Both starts the task is allowed are used, and the task is planned.
+    for _ in 0..2 {
+        s.record(&id, "a", &start);
+        let c = s.db();
+        c.execute("UPDATE attempts SET outcome = 'stalled'", [])
+            .unwrap();
+        c.execute("UPDATE tasks SET state = 'planned'", []).unwrap();
+    }
+    // An existing run root with an old time: creating and removing a folder
+    // in it would change that time.
+    std::fs::create_dir_all(s.runs()).unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+    File::open(s.runs()).unwrap().set_modified(old).unwrap();
+    let f = s.work(&id);
+    assert!(!f.ok);
+    assert!(f.err.contains("starts"), "{}", f.err);
+    assert_eq!(
+        std::fs::metadata(s.runs()).unwrap().modified().unwrap(),
+        old
+    );
+    assert!(!s.runs().join(format!("{id}-a-3")).exists());
+    assert!(s.lines("starts").is_empty());
+}
+
+#[test]
+fn a_run_folder_of_another_thread_is_not_adopted() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&id, "a", &start);
+    let dir = s.runs().join(format!("{id}-a-1"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("run.json"),
+        format!(
+            "{{\"id\":\"{id}-a-1\",\"repo\":\"{}\",\"base_commit\":\"{}\"}}",
+            s.p("elsewhere").display(),
+            start
+        ),
+    )
+    .unwrap();
+    let f = s.work(&id);
+    // The task goes to a person and the others continue.
+    assert!(f.ok, "{}", f.err);
+    assert!(f.err.contains("does not belong"), "{}", f.err);
+    assert!(
+        f.out
+            .contains("a  needs_person  run folder cannot be adopted"),
+        "{}",
+        f.out
+    );
+    assert!(f.out.contains("b  approved"), "{}", f.out);
+    assert_eq!(s.lines("starts"), [format!("{id}-b-1")]);
+    assert_eq!(s.open_attempts(), 0);
+}
+
+#[test]
+fn a_running_threads_paths_are_those_it_started_with() {
+    let s = Setup::new(&config(4, 3), 3, "NEVER");
+    let one = s.plan(&plan_text(None, &[("a", "src", &[])]));
+    let first = s.spawn(&one, "first");
+    s.wait_for_starts(1);
+    kill(first);
+    // A second plan, and an edit of the first plan's file.
+    let two = s.plan(&plan_text(None, &[("b", "src/x.rs", &[])]));
+    let stored = std::fs::canonicalize(s.repo.join(".git/hm/plans"))
+        .unwrap()
+        .join(&one)
+        .join("plan.yaml");
+    std::fs::write(&stored, plan_text(None, &[("a", "elsewhere", &[])])).unwrap();
+    let f = s.work(&two);
+    assert!(!f.ok);
+    assert!(f.err.contains("has changed since"), "{}", f.err);
+    assert_eq!(s.lines("starts").len(), 1);
+    // The detached child must finish before the fixture is removed.
+    let log = s.runs().join(format!("{one}-a-1/supervisor.log"));
+    let until = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("outcome:")) {
+        assert!(Instant::now() < until, "the thread did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Plan one's task `a` is started and held open (its supervisor is killed, its
+/// thread goes on), `change` alters what is stored or edited, then `hm work`
+/// on a second plan must pass the check of the open attempt and run `b`.
+fn open_attempt_that_is_not_an_edit(change: impl FnOnce(&Setup, &str)) {
+    let s = Setup::new(&config(4, 3), 0, "NEVER");
+    let one = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    std::fs::write(s.p("hold"), "").unwrap();
+    let first = s.spawn(&one, "first");
+    s.wait_for_starts(1);
+    kill(first);
+    let two = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    change(&s, &one);
+    let w = s.spawn(&two, "second");
+    // b starts only after the open attempt of plan one passed the check.
+    s.wait_for_starts(2);
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let f = w.finish();
+    assert!(f.ok, "{}", f.err);
+    assert!(!f.err.contains("has changed since"), "{}", f.err);
+    assert_eq!(s.task(&two, "b").0, "approved");
+    assert_eq!(s.task(&one, "a").0, "approved");
+    assert_eq!(s.open_attempts(), 0);
+}
+
+#[test]
+fn opening_a_database_without_task_hash_adds_it_and_keeps_the_attempts() {
+    let s = Setup::new(&config(1, 1), 0, "NEVER");
+    let dir = s.repo.join(".git/hm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = rusqlite::Connection::open(dir.join("work.db")).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE attempts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+                 key TEXT NOT NULL, number INTEGER NOT NULL,
+                 thread_id TEXT NOT NULL UNIQUE, run_dir BLOB NOT NULL,
+                 start_commit TEXT NOT NULL, task_text TEXT NOT NULL,
+                 config_json TEXT NOT NULL, publish_json TEXT NOT NULL,
+                 approval_id INTEGER NOT NULL,
+                 outcome TEXT CHECK (outcome IN ('approved','stalled')),
+                 approved_commit TEXT, created_at INTEGER NOT NULL,
+                 UNIQUE (plan_id, key, number));
+             INSERT INTO attempts (plan_id, key, number, thread_id, run_dir,
+                 start_commit, task_text, config_json, publish_json, approval_id,
+                 created_at)
+             VALUES ('p1', 'a', 1, 'p1-a-1', x'2f72', 'abc', 'text', '{}', '{}', 1, 0);",
+        )
+        .unwrap();
+    drop(legacy);
+    let conn = s.db();
+    let row: (String, Option<String>) = conn
+        .query_row("SELECT thread_id, task_hash FROM attempts", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("p1-a-1".to_string(), None));
+    let open = work::open_attempts(&conn).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].task_hash, None);
+}
+
+#[test]
+fn a_different_stored_text_with_the_same_task_hash_is_not_an_edit() {
+    open_attempt_that_is_not_an_edit(|s, _| {
+        s.db()
+            .execute("UPDATE attempts SET task_text = 'an older rendering'", [])
+            .unwrap();
+    });
+}
+
+#[test]
+fn an_attempt_with_no_task_hash_is_not_an_edit() {
+    open_attempt_that_is_not_an_edit(|s, one| {
+        std::fs::write(
+            stored_plan(s, one),
+            plan_text(None, &[("a", "elsewhere", &[])]),
+        )
+        .unwrap();
+        s.db()
+            .execute("UPDATE attempts SET task_hash = NULL", [])
+            .unwrap();
+    });
+}
+
+#[test]
+fn an_attempt_of_another_plan_is_left_open_when_the_selected_plan_is_not_approved() {
+    let s = Setup::new(&config(4, 3), 1, "NEVER");
+    let one = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&one, "a", &start);
+    let two = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let stored = std::fs::canonicalize(s.repo.join(".git/hm/plans"))
+        .unwrap()
+        .join(&two)
+        .join("plan.yaml");
+    std::fs::write(&stored, plan_text(None, &[("b", "other", &[])])).unwrap();
+    let f = s.work(&two);
+    // Plan two is refused first: plan one's attempt stays open, not started.
+    assert!(!f.ok);
+    assert!(f.err.contains("approved"), "{}", f.err);
+    assert_eq!(s.open_attempts(), 1);
+    assert!(s.lines("starts").is_empty());
+}
+
+#[test]
+fn a_stalled_thread_leaves_its_task_with_a_person_and_the_others_continue() {
+    let s = Setup::new(&config(2, 1), 0, "-b-");
+    let id = s.plan(&plan_text(
+        None,
+        &[("a", "pa", &[]), ("b", "pb", &[]), ("c", "pc", &[])],
+    ));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        ["a  approved", "b  needs_person  stalled", "c  approved"]
+    );
+    assert_eq!(
+        s.task(&id, "b"),
+        ("needs_person".into(), Some("stalled".into()))
+    );
+    assert_eq!(s.open_attempts(), 0);
+}
+
+#[test]
+fn tasks_waiting_on_an_unmerged_task_are_listed_and_the_exit_is_zero() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[]), ("b", "pb", &["a"])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        ["a  approved", "b  planned  needs a, which is approved"]
+    );
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
+fn a_task_whose_plan_commit_is_not_behind_the_remote_goes_to_a_person() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    // A commit that the remote's branch does not contain.
+    git(
+        &s.repo,
+        &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+    );
+    let planned = git(&s.repo, &["rev-parse", "HEAD"]);
+    let id = s.plan(&plan_text(
+        Some(&planned),
+        &[("a", "pa", &[]), ("b", "pb", &[])],
+    ));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert!(
+        f.out.contains("a  needs_person  the start commit"),
+        "{}",
+        f.out
+    );
+    assert!(
+        f.out.contains("does not descend from planned_at"),
+        "{}",
+        f.out
+    );
+    assert_eq!(s.attempts(), 0);
+    assert!(s.lines("starts").is_empty());
+}
+
+#[test]
+fn an_existing_branch_or_a_closed_backlog_entry_sends_the_task_to_a_person() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    git(&s.repo, &["branch", "hm/p1-a-1"]);
+    let o = s
+        .hm(&["backlog", "add", "--title", "t", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let o = s
+        .hm(&["backlog", "close", "--id", "1", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let mut text = plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]);
+    text.push_str("    backlog: [1]\n");
+    let id = s.plan(&text);
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        [
+            "a  needs_person  branch hm/p1-a-1 already exists",
+            "b  needs_person  backlog entry 1 is not open"
+        ]
+    );
+    assert!(s.lines("starts").is_empty());
+}
+
+#[test]
+fn a_killed_supervisor_leaves_threads_that_the_next_one_waits_for() {
+    let s = Setup::new(&config(2, 3), 3, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]));
+    let first = s.spawn(&id, "first");
+    s.wait_for_starts(2);
+    kill(first);
+    assert_eq!(s.open_attempts(), 2);
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved", "b  approved"]);
+    // Each thread's builder ran once: the threads were not started again.
+    assert_eq!(s.lines("starts").len(), 2, "{:?}", s.lines("starts"));
+    assert_eq!(s.open_attempts(), 0);
+}
+
+#[test]
+fn an_attempt_recorded_with_no_run_folder_is_started() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&id, "a", &start);
+    assert!(!s.runs().exists());
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    assert_eq!(s.lines("starts"), [format!("{id}-a-1")]);
+    assert_eq!(s.attempts(), 1);
+}
+
+#[test]
+fn an_attempt_whose_child_keeps_failing_ends_with_a_person() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]));
+    // A start commit that does not exist, so `hm run` fails every time.
+    s.record(&id, "a", &"0".repeat(40));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        ["a  needs_person  could not be started", "b  approved"]
+    );
+    let outcome: String = s
+        .db()
+        .query_row(
+            "SELECT outcome FROM attempts WHERE thread_id = ?1",
+            [format!("{id}-a-1")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, "stalled");
+    // Started twice, no more: the log holds one failure per start.
+    let log = std::fs::read_to_string(s.runs().join(format!("{id}-a-1/supervisor.log"))).unwrap();
+    assert_eq!(log.matches("is not a commit").count(), 2, "{log}");
+}
+
+#[test]
+fn run_takes_a_configuration_file_and_a_push_address() {
+    let s = Setup::new("version: 1\ngate: \"false\"\n", 0, "NEVER");
+    std::fs::write(s.p("task.md"), "# Do it\n\nDo the thing.").unwrap();
+    std::fs::write(s.p("other.yaml"), config(1, 3)).unwrap();
+    let run = |extra: &[&str], dir: &str| {
+        s.hm(&["run", "--id", dir, "--repo"])
+            .arg(&s.repo)
+            .arg("--task")
+            .arg(s.p("task.md"))
+            .arg("--run-dir")
+            .arg(s.p(dir))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    // The repository's file has no publish: an address has nothing to go in.
+    let o = run(&["--push-url", "/elsewhere.git"], "r0");
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--push-url"));
+    assert!(!s.p("r0").join("run.json").exists());
+    let other = s.p("other.yaml");
+    let o = run(
+        &[
+            "--config",
+            other.to_str().unwrap(),
+            "--push-url",
+            "/elsewhere.git",
+        ],
+        "r1",
+    );
+    assert!(o.status.success(), "{o:?}");
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(s.p("r1/run.json")).unwrap()).unwrap();
+    // The file's gate ("true") ran, not the repository's ("false"); the
+    // address is the one given, not the remote's.
+    assert_eq!(run_json["gate"], "true");
+    assert_eq!(
+        run_json["publish"],
+        serde_json::json!({"remote": "origin", "push_url": "/elsewhere.git",
+                           "repo": "org/repo", "branch": "main"})
+    );
+    let o = run(&["--config", "/nonexistent.yaml"], "r2");
+    assert!(!o.status.success());
+}

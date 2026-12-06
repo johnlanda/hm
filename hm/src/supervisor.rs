@@ -1,0 +1,932 @@
+//! `hm work`: one long-running process per repository that starts the threads
+//! of an approved plan, up to `work.max_parallel` at a time, and stops when
+//! nothing can move without a person.
+//!
+//! Every decision is the database's (`work.rs`) or Git's; this module only
+//! sequences them and runs children. An attempt is recorded before its child
+//! exists, with everything needed to start it, so a supervisor that dies leaves
+//! children running and the next one adopts them. It ends a task at `approved`
+//! or `needs_person`; it opens and cleans no pull request. It only observes
+//! them (`observe`): people run `hm pr` and merge.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::Connection;
+
+use crate::approval::{self, Destination};
+use crate::backlog::{Backlog, Status};
+use crate::config::{self, Config};
+use crate::model::Phase;
+use crate::plan::{self, Plan, Task};
+use crate::store::Store;
+use crate::work::{self, Attempt, NewAttempt, Observation, Outcome, TaskRow};
+use crate::{git, private, proc};
+
+/// How often run locks that are waited on are looked at again.
+const DEFAULT_POLL_SECS: u64 = 30;
+/// How long to sleep between looks at the children.
+const TICK: Duration = Duration::from_millis(50);
+/// Exits without an outcome that an attempt may have in one process before
+/// its task goes to a person.
+const MAX_FAILED_EXITS: u32 = 2;
+const FETCH_LIMIT: Duration = Duration::from_secs(300);
+const GH_LIMIT: Duration = Duration::from_secs(60);
+/// Where a fetch lands: a ref only the supervisor writes.
+const FETCH_REF: &str = "refs/hm/work-fetch";
+
+/// The exclusive lock on `hm/work.lock`, held until the process ends. The
+/// operating system drops it however the process ends.
+struct WorkLock {
+    _file: File,
+}
+
+impl WorkLock {
+    fn acquire(repo: &Path, plan_id: &str) -> Result<WorkLock> {
+        let dir = git::common_dir(repo)?.join("hm");
+        private::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let path = dir.join("work.lock");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                let holder = holder.trim();
+                bail!(
+                    "another hm work holds {} ({})",
+                    path.display(),
+                    if holder.is_empty() {
+                        "no holder recorded"
+                    } else {
+                        holder
+                    }
+                );
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("cannot lock {}", path.display()));
+            }
+        }
+        // For the next one to say who holds it; the lock carries the meaning.
+        file.set_len(0)?;
+        writeln!(file, "pid {} plan {plan_id}", std::process::id())?;
+        Ok(WorkLock { _file: file })
+    }
+}
+
+/// What this process knows about one open attempt.
+struct Slot {
+    attempt: Attempt,
+    /// `None` while the thread runs from an earlier supervisor.
+    child: Option<Child>,
+    /// Exits without an outcome seen in this process.
+    failures: u32,
+}
+
+/// The plan and configuration as read once for a dispatch, with their hashes.
+struct Snapshot {
+    plan: Plan,
+    plan_hash: String,
+    config: Config,
+    config_text: String,
+    config_hash: String,
+}
+
+struct Supervisor {
+    repo: PathBuf,
+    plan_id: String,
+    run_root: PathBuf,
+    conn: Connection,
+    exe: PathBuf,
+    poll: Duration,
+    last_poll: Instant,
+    slots: BTreeMap<String, Slot>,
+    /// Set when the approval stopped verifying after the start: no new
+    /// attempt is started for the rest of this process, and this is the error
+    /// to exit with once no attempt is open.
+    halted: Option<String>,
+}
+
+/// Run plan `plan_id` of the repository containing `repo` until nothing can
+/// move without a person.
+pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>) -> Result<ExitCode> {
+    let repo = fs::canonicalize(repo).with_context(|| format!("--repo {}", repo.display()))?;
+    // The children are given these as arguments, which must be UTF-8.
+    if repo.to_str().is_none() || run_root.is_some_and(|r| r.to_str().is_none()) {
+        bail!("--repo and --run-root must be valid UTF-8; `hm run` takes them as arguments");
+    }
+    let _lock = WorkLock::acquire(&repo, plan_id)?;
+    // Before anything changes state: if the approval does not verify, nothing
+    // is reconciled, adopted, started or recorded, and open attempts stay
+    // open for the next `hm work`.
+    // `approval::verify` opens the work database, creating it; a repository
+    // that has none has no approval, so nothing is created to say so.
+    if !git::common_dir(&repo)?.join("hm").join("work.db").exists() {
+        bail!("{plan_id} was never approved; run `hm plan approve {plan_id}`");
+    }
+    approval::verify(&repo, plan_id)?;
+    let poll = poll_interval(std::env::var("HM_WORK_POLL_SECS").ok().as_deref())?;
+    let run_root = match run_root {
+        Some(r) => r.to_path_buf(),
+        None => default_run_root(&repo)?,
+    };
+    // Checked before any attempt is recorded, so none is charged for it.
+    private::create_dir_all(&run_root)
+        .with_context(|| format!("--run-root {} is not usable", run_root.display()))?;
+    let run_root = fs::canonicalize(&run_root)?;
+    if run_root.to_str().is_none() {
+        bail!("--run-root must be valid UTF-8; `hm run` takes it as an argument");
+    }
+    let mut sup = Supervisor {
+        conn: approval::open(&repo)?,
+        repo,
+        plan_id: plan_id.to_string(),
+        run_root,
+        exe: std::env::current_exe().context("cannot find the hm executable")?,
+        poll,
+        last_poll: Instant::now(),
+        slots: BTreeMap::new(),
+        halted: None,
+    };
+    observe(&mut sup.conn, &sup.repo)?;
+    sup.adopt_open(true)?;
+    loop {
+        // Also after reconciling and after each wake-up: a thread that
+        // finished meanwhile may already have a merged request.
+        observe(&mut sup.conn, &sup.repo)?;
+        sup.dispatch()?;
+        if sup.slots.is_empty() {
+            break;
+        }
+        sup.wait()?;
+    }
+    if let Some(why) = sup.halted {
+        bail!("{why}");
+    }
+    sup.report()
+}
+
+fn poll_interval(text: Option<&str>) -> Result<Duration> {
+    match text {
+        None => Ok(Duration::from_secs(DEFAULT_POLL_SECS)),
+        Some(t) => match t.trim().parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(Duration::from_secs(n)),
+            _ => bail!("HM_WORK_POLL_SECS must be a whole number of seconds, at least 1"),
+        },
+    }
+}
+
+impl Supervisor {
+    /// Reconcile every open attempt of any plan that this process has no slot
+    /// for: record an outcome, wait on a held run lock, or start it again.
+    fn adopt_open(&mut self, may_start: bool) -> Result<()> {
+        for a in work::open_attempts(&self.conn)? {
+            if self.slots.contains_key(&a.thread_id) {
+                continue;
+            }
+            let thread = a.thread_id.clone();
+            self.slots.insert(
+                thread.clone(),
+                Slot {
+                    attempt: a,
+                    child: None,
+                    failures: 0,
+                },
+            );
+            self.resolve(&thread, may_start)?;
+        }
+        Ok(())
+    }
+
+    /// Settle one open attempt, reading its outcome before anything else.
+    /// Without `may_start` nothing is started or given up on.
+    fn resolve(&mut self, thread: &str, may_start: bool) -> Result<()> {
+        let slot = self
+            .slots
+            .get(thread)
+            .ok_or_else(|| anyhow!("no slot for {thread}"))?;
+        let attempt = slot.attempt.clone();
+        // A run folder that cannot be shown to be this attempt's is not read
+        // or started; its task goes to a person and the others go on.
+        if let Err(e) = check_owner(&self.repo, &attempt) {
+            let why = format!("run folder cannot be adopted: {e:#}");
+            work::abandon_attempt(&mut self.conn, thread, &why)?;
+            eprintln!("hm work: {thread}: {why}");
+            self.slots.remove(thread);
+            return Ok(());
+        }
+        if let Some((outcome, commit)) = read_outcome(&attempt)? {
+            work::finish_attempt(&mut self.conn, thread, outcome, commit.as_deref())?;
+            eprintln!("hm work: {thread} is {}", outcome_name(outcome));
+            self.slots.remove(thread);
+            return Ok(());
+        }
+        // A live holder of the lock is a running thread, whatever our child did.
+        if run_lock_held(&attempt.run_dir)? {
+            eprintln!("hm work: waiting for {thread}, which is running");
+            return Ok(());
+        }
+        if !may_start {
+            return Ok(());
+        }
+        if slot.failures >= MAX_FAILED_EXITS {
+            work::abandon_attempt(&mut self.conn, thread, "could not be started")?;
+            eprintln!("hm work: {thread} could not be started; its task needs a person");
+            self.slots.remove(thread);
+            return Ok(());
+        }
+        let child = self.spawn(&attempt)?;
+        if let Some(slot) = self.slots.get_mut(thread) {
+            slot.child = Some(child);
+        }
+        Ok(())
+    }
+
+    /// Start `attempt` as a child from its recorded inputs only: `hm resume`
+    /// when its run folder holds a run, else `hm run` in that folder.
+    fn spawn(&self, a: &Attempt) -> Result<Child> {
+        let dest: Destination = serde_json::from_str(&a.publish_json).with_context(|| {
+            format!(
+                "the recorded destination of {} is not readable",
+                a.thread_id
+            )
+        })?;
+        private::create_dir_all(&a.run_dir)
+            .with_context(|| format!("create {}", a.run_dir.display()))?;
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(a.run_dir.join("supervisor.log"))
+            .context("supervisor.log")?;
+        let mut cmd = Command::new(&self.exe);
+        if a.run_dir.join("run.json").exists() {
+            cmd.arg("resume").arg("--run-dir").arg(&a.run_dir);
+            eprintln!("hm work: resuming {}", a.thread_id);
+        } else {
+            let task = a.run_dir.join("task.md");
+            let config = a.run_dir.join("config.yaml");
+            write_whole(&task, &a.task_text)?;
+            write_whole(&config, &a.config_json)?;
+            cmd.args(["run", "--id", &a.thread_id, "--run-dir"])
+                .arg(&a.run_dir)
+                .arg("--repo")
+                .arg(&self.repo)
+                .arg("--base")
+                .arg(&a.start_commit)
+                .arg("--task")
+                .arg(&task)
+                .arg("--config")
+                .arg(&config)
+                .arg("--push-url")
+                .arg(&dest.push_url);
+            eprintln!("hm work: starting {} at {}", a.thread_id, a.start_commit);
+        }
+        git::clear_repo_env(&mut cmd);
+        // Its own process group, so a signal to this terminal's foreground
+        // group does not reach threads that are meant to outlive us.
+        cmd.stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .process_group(0);
+        cmd.spawn()
+            .with_context(|| format!("cannot start {}", self.exe.display()))
+    }
+
+    /// Start tasks while fewer than `max_parallel` attempts are open in the
+    /// repository, and a task is ready.
+    fn dispatch(&mut self) -> Result<()> {
+        loop {
+            self.adopt_open(true)?;
+            if self.halted.is_some() || self.verify_or_halt().is_none() {
+                return Ok(());
+            }
+            let open = work::open_attempts(&self.conn)?;
+            let snap = match self.snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    // An edit that made the plan unreadable is an approval
+                    // failure, not a reason to leave open attempts unrecorded.
+                    if self.verify_or_halt().is_none() {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            };
+            if open.len() as i64 >= snap.config.work.max_parallel {
+                return Ok(());
+            }
+            work::ensure_tasks(&mut self.conn, &self.plan_id, &snap.plan)?;
+            let rows = work::task_rows(&self.conn, &self.plan_id, &snap.plan)?;
+            let mut open_paths = Vec::new();
+            for a in &open {
+                open_paths.push(self.paths_of(a, &snap.plan)?);
+            }
+            let Some(key) = work::next_ready(&snap.plan, &rows, &open_paths).key else {
+                return Ok(());
+            };
+            let task = snap
+                .plan
+                .tasks
+                .iter()
+                .find(|t| t.key == key)
+                .ok_or_else(|| anyhow!("no task {key}"))?;
+            self.start_task(&snap, &rows, task)?;
+        }
+    }
+
+    /// Verify the selected plan's approval. A failure stops all dispatching
+    /// for the rest of this process.
+    fn verify_or_halt(&mut self) -> Option<approval::Approval> {
+        match approval::verify(&self.repo, &self.plan_id) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                let why = format!("{e:#}");
+                eprintln!("hm work: no further task will start: {why}");
+                self.halted = Some(why);
+                None
+            }
+        }
+    }
+
+    /// The paths an open attempt holds, from the plan it belongs to.
+    fn paths_of(&self, a: &Attempt, own: &Plan) -> Result<Vec<String>> {
+        let loaded;
+        let plan = if a.plan_id == self.plan_id {
+            own
+        } else {
+            loaded = plan::load_stored(&a.plan_id, &self.repo)
+                .with_context(|| format!("plan {} has open attempt {}", a.plan_id, a.thread_id))?;
+            &loaded
+        };
+        let task = plan.tasks.iter().find(|t| t.key == a.key).ok_or_else(|| {
+            anyhow!(
+                "task {} of attempt {} is not in {}",
+                a.key,
+                a.thread_id,
+                a.plan_id
+            )
+        })?;
+        // The paths are the ones the running builder was given, not a later edit.
+        // An attempt with no stored hash predates it and counts as unchanged.
+        if let Some(stored) = &a.task_hash
+            && *stored != plan::task_hash(task)?
+        {
+            bail!(
+                "task {} of {} has changed since attempt {} started it; \
+                 its paths cannot be trusted",
+                a.key,
+                a.plan_id,
+                a.thread_id
+            );
+        }
+        Ok(task.paths.clone())
+    }
+
+    /// The plan and the configuration, each read once.
+    fn snapshot(&self) -> Result<Snapshot> {
+        let stored = plan::read_stored(&self.plan_id, &self.repo)?;
+        let plan = stored.plan?;
+        let config = config::load(&self.repo)?
+            .ok_or_else(|| anyhow!("{} does not exist", config::path_in(&self.repo).display()))?;
+        let config_text = config.render()?;
+        Ok(Snapshot {
+            plan,
+            plan_hash: git::hash_bytes(&self.repo, &stored.bytes)?,
+            config_hash: git::hash_bytes(&self.repo, config_text.as_bytes())?,
+            config,
+            config_text,
+        })
+    }
+
+    /// Check the approval, take the start commit from the remote, and either
+    /// send the task to a person or record its attempt and start it.
+    fn start_task(&mut self, snap: &Snapshot, rows: &[TaskRow], task: &Task) -> Result<()> {
+        let Some(approval) = self.verify_or_halt() else {
+            return Ok(());
+        };
+        // What is about to be run is what was approved, not a later edit.
+        if approval.plan_hash != snap.plan_hash || approval.config_hash != snap.config_hash {
+            let why = format!(
+                "{} is not as approved: the plan or the configuration changed while it was read",
+                self.plan_id
+            );
+            eprintln!("hm work: no further task will start: {why}");
+            self.halted = Some(why);
+            return Ok(());
+        }
+        let dest = &approval.destination;
+        let start = fetch(&self.repo, dest)?;
+        let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
+        let mut refused = self.refusal(snap, rows, task, &start, &thread)?;
+        // A run folder that already exists is not ours.
+        let dir = self.run_root.join(&thread);
+        if refused.is_none() {
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    refused = Some(format!("run folder {} already exists", dir.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("look at {}", dir.display())),
+            }
+        }
+        if let Some(why) = refused {
+            eprintln!("hm work: {} needs a person: {why}", task.key);
+            return work::needs_person(&mut self.conn, &self.plan_id, &task.key, approval.id, &why);
+        }
+        // Recorded before its folder exists: a supervisor killed in between
+        // leaves an attempt with no folder, which reconcile starts.
+        // The rendered configuration is stored as the text that was hashed.
+        let attempt = work::record_attempt(
+            &mut self.conn,
+            &NewAttempt {
+                plan_id: &self.plan_id,
+                key: &task.key,
+                approval_id: approval.id,
+                run_root: &self.run_root,
+                start_commit: &start,
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task)?,
+                config_json: &snap.config_text,
+                publish_json: &serde_json::to_string(dest)?,
+                max_starts: snap.config.work.max_starts,
+            },
+        )?;
+        match fs::create_dir(&attempt.run_dir)
+            .and_then(|()| fs::set_permissions(&attempt.run_dir, fs::Permissions::from_mode(0o700)))
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Not ours: nothing is written into it.
+                let why = format!("run folder {} already exists", attempt.run_dir.display());
+                work::abandon_attempt(&mut self.conn, &attempt.thread_id, &why)?;
+                eprintln!("hm work: {}: {why}", attempt.thread_id);
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("create {}", attempt.run_dir.display()));
+            }
+        }
+        write_whole(&attempt.run_dir.join("task.md"), &attempt.task_text)?;
+        write_whole(&attempt.run_dir.join("config.yaml"), &attempt.config_json)?;
+        let thread = attempt.thread_id.clone();
+        self.slots.insert(
+            thread.clone(),
+            Slot {
+                attempt,
+                child: None,
+                failures: 0,
+            },
+        );
+        self.resolve(&thread, true)
+    }
+
+    /// Why `task` cannot start from `start` as thread `thread`, if it cannot.
+    fn refusal(
+        &self,
+        snap: &Snapshot,
+        rows: &[TaskRow],
+        task: &Task,
+        start: &str,
+        thread: &str,
+    ) -> Result<Option<String>> {
+        if let Some(planned) = &snap.plan.planned_at {
+            match git::resolve(&self.repo, planned)? {
+                Some(c) if git::is_ancestor(&self.repo, &c, start)? => {}
+                Some(_) => {
+                    return Ok(Some(format!(
+                        "the start commit {start} does not descend from planned_at {planned}"
+                    )));
+                }
+                None => {
+                    return Ok(Some(format!(
+                        "planned_at {planned} is not a commit in this repository"
+                    )));
+                }
+            }
+        }
+        for need in &task.needs {
+            let merged = rows
+                .iter()
+                .find(|r| &r.key == need)
+                .and_then(|r| r.merge_commit.as_deref());
+            match merged {
+                None => {
+                    return Ok(Some(format!(
+                        "needs {need}, which has no merge commit recorded"
+                    )));
+                }
+                Some(m) if !git::is_ancestor(&self.repo, m, start)? => {
+                    return Ok(Some(format!(
+                        "the start commit {start} does not contain {m}, the merge commit of {need}"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        if git::branch_tip(&self.repo, &format!("hm/{thread}"))?.is_some() {
+            return Ok(Some(format!("branch hm/{thread} already exists")));
+        }
+        if !task.backlog.is_empty() {
+            let backlog = Backlog::open(&self.repo)?;
+            for id in &task.backlog {
+                match backlog.get(i64::from(*id))? {
+                    None => return Ok(Some(format!("backlog entry {id} does not exist"))),
+                    Some(e) if e.status != Status::Open => {
+                        return Ok(Some(format!("backlog entry {id} is not open")));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Block until a child exits, or until the poll interval has passed and
+    /// some attempt is waited on by its run lock; then settle what changed.
+    fn wait(&mut self) -> Result<()> {
+        loop {
+            let mut exited = Vec::new();
+            for (thread, slot) in self.slots.iter_mut() {
+                if let Some(child) = &mut slot.child
+                    && child.try_wait()?.is_some()
+                {
+                    slot.child = None;
+                    slot.failures += 1;
+                    exited.push(thread.clone());
+                }
+            }
+            if !exited.is_empty() {
+                for thread in exited {
+                    self.resolve(&thread, true)?;
+                }
+                return Ok(());
+            }
+            if self.last_poll.elapsed() >= self.poll {
+                self.last_poll = Instant::now();
+                let waited: Vec<String> = self
+                    .slots
+                    .iter()
+                    .filter(|(_, s)| s.child.is_none())
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                for thread in waited {
+                    self.resolve(&thread, true)?;
+                }
+                // The caller observes pull requests and dispatches again.
+                return Ok(());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Every task of the plan with its state and reason.
+    fn report(&self) -> Result<ExitCode> {
+        let plan = plan::load_stored(&self.plan_id, &self.repo)?;
+        let rows = work::task_rows(&self.conn, &self.plan_id, &plan)?;
+        let ready = work::next_ready(&plan, &rows, &[]);
+        for r in &rows {
+            let reason = r.reason.clone().or_else(|| {
+                ready
+                    .waiting
+                    .iter()
+                    .find(|(k, _)| *k == r.key)
+                    .map(|(_, why)| why.clone())
+            });
+            match reason {
+                Some(why) => println!("{}  {}  {why}", r.key, r.state),
+                None => println!("{}  {}", r.key, r.state),
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// Look at the pull request of every task of every plan in the database and
+/// move the task to what GitHub shows. `hm work` only observes: a person runs
+/// `hm pr` and merges. A `gh` call that fails or times out changes nothing
+/// and is made again on the next pass.
+fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
+    let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
+    for mut t in work::observable(conn)? {
+        let dest: Destination = match serde_json::from_str(&t.publish_json) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("hm work: {}: recorded destination unreadable: {e}", t.key);
+                continue;
+            }
+        };
+        let url = match &t.pr_url {
+            Some(u) => u.clone(),
+            None if t.state == "approved" => match recorded_pull_request(&t) {
+                Some(u) => {
+                    // Stored before the lookup, which may fail: the request
+                    // exists whatever GitHub says now.
+                    work::observed(conn, &t.plan_id, &t.key, &u, &Observation::PrOpen)?;
+                    eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
+                    t.state = "pr_open".to_string();
+                    t.pr_url = Some(u.clone());
+                    u
+                }
+                None => continue,
+            },
+            None => continue,
+        };
+        let Some(seen) = look(&gh, repo, &url, &dest, &t.approved_commit) else {
+            continue;
+        };
+        let (state, reason, commit) = match &seen {
+            Observation::PrOpen => ("pr_open", None, None),
+            Observation::Merged { commit } => ("merged", None, Some(commit)),
+            Observation::NeedsPerson { reason } => ("needs_person", Some(reason), None),
+        };
+        if t.state == state
+            && t.pr_url.as_deref() == Some(&url)
+            && t.reason.as_ref() == reason
+            && t.merge_commit.as_ref() == commit
+        {
+            continue;
+        }
+        work::observed(conn, &t.plan_id, &t.key, &url, &seen)?;
+        match reason {
+            Some(why) => eprintln!("hm work: {} of {} needs a person: {why}", t.key, t.plan_id),
+            None => eprintln!("hm work: {} of {} is {state}", t.key, t.plan_id),
+        }
+    }
+    Ok(())
+}
+
+/// The pull request recorded in the run database of an approved task's thread.
+fn recorded_pull_request(t: &work::Observed) -> Option<String> {
+    let db = t.run_dir.join("run.db");
+    if !db.is_file() {
+        return None;
+    }
+    let found = Store::open(&db).and_then(|store| {
+        if store.has_thread(&t.thread_id)? {
+            store.pull_request(&t.thread_id)
+        } else {
+            Ok(None)
+        }
+    });
+    match found {
+        Ok(pr) => pr.map(|p| p.url),
+        Err(e) => {
+            eprintln!(
+                "hm work: {}: cannot read {}: {e:#}",
+                t.thread_id,
+                db.display()
+            );
+            None
+        }
+    }
+}
+
+/// What `gh pr view` says about `url`, or `None` when it cannot say.
+fn look(
+    gh: &OsString,
+    repo: &Path,
+    url: &str,
+    dest: &Destination,
+    approved: &str,
+) -> Option<Observation> {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "view", url, "--json"])
+        .arg("state,baseRefName,headRefOid,mergeCommit")
+        .current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    let done = match proc::run(cmd, GH_LIMIT) {
+        Ok(d) if d.success() => d,
+        Ok(d) => {
+            eprintln!("hm work: gh pr view {url} failed: {}", d.stderr.trim());
+            return None;
+        }
+        Err(e) => {
+            eprintln!("hm work: gh pr view {url}: {e:#}");
+            return None;
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&done.stdout) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("hm work: gh pr view {url} printed no JSON: {e}");
+            return None;
+        }
+    };
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let state = text(&json["state"])?;
+    let base = text(&json["baseRefName"])?;
+    let head = text(&json["headRefOid"])?;
+    let mut problems = Vec::new();
+    let prefix = format!("https://github.com/{}/pull/", dest.repo);
+    if !url.starts_with(&prefix) {
+        problems.push(format!("it is not in repository {}", dest.repo));
+    }
+    match state.as_str() {
+        "CLOSED" => problems.push("it was closed without a merge".to_string()),
+        "MERGED" if head != approved => problems.push(format!(
+            "it was merged with head {head}, not the approved commit {approved}"
+        )),
+        "MERGED" | "OPEN" => {}
+        _ => return None,
+    }
+    if base != dest.branch {
+        problems.push(format!("its base branch is {base}, not {}", dest.branch));
+    }
+    if !problems.is_empty() {
+        return Some(Observation::NeedsPerson {
+            reason: format!("pull request {url}: {}", problems.join("; ")),
+        });
+    }
+    if state == "OPEN" {
+        return Some(Observation::PrOpen);
+    }
+    // Merged as approved, but with no merge commit to give: ask again.
+    let commit = text(&json["mergeCommit"]["oid"]).filter(|c| !c.is_empty())?;
+    Some(Observation::Merged { commit })
+}
+
+fn outcome_name(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Approved => "approved",
+        Outcome::Stalled => "stalled",
+    }
+}
+
+/// The thread's outcome in its run database, if it has one. A missing folder,
+/// database or thread row has none; nothing is created.
+fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
+    let db = a.run_dir.join("run.db");
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let store = Store::open(&db)?;
+    if !store.has_thread(&a.thread_id)? {
+        return Ok(None);
+    }
+    let thread = store.thread(&a.thread_id)?;
+    Ok(match thread.phase {
+        Phase::Approved => {
+            let commit = thread
+                .approved_commit
+                .ok_or_else(|| anyhow!("{} is approved with no commit", a.thread_id))?;
+            Some((Outcome::Approved, Some(commit)))
+        }
+        Phase::Stalled => Some((Outcome::Stalled, None)),
+        Phase::Open | Phase::Gating => None,
+    })
+}
+
+/// Whether another process holds the run folder's lock. Takes and releases
+/// it when it is free.
+fn run_lock_held(run_dir: &Path) -> Result<bool> {
+    if !run_dir.is_dir() {
+        return Ok(false);
+    }
+    let path = run_dir.join("run.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+/// Write `text` to `path` whole or not at all, so a child that reads it while
+/// it is rewritten never sees part of it.
+fn write_whole(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    // A leftover file or link is removed (a link itself, not its target),
+    // then the file is created exclusively.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", tmp.display())),
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+}
+
+/// Refuse a run folder that holds another thread's or another repository's
+/// run: its `run.json` must name this thread, this repository and this
+/// attempt's start commit. A folder with a thread row and no `run.json` is
+/// refused too.
+fn check_owner(repo: &Path, a: &Attempt) -> Result<()> {
+    let rj = a.run_dir.join("run.json");
+    let foreign = |why: &str| {
+        anyhow!(
+            "run folder {} does not belong to {} of this repository: {why}",
+            a.run_dir.display(),
+            a.thread_id
+        )
+    };
+    let text = match fs::read_to_string(&rj) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let db = a.run_dir.join("run.db");
+            if db.is_file() && Store::open(&db)?.has_thread(&a.thread_id)? {
+                return Err(foreign("it has a thread and no run.json"));
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| rj.display().to_string()),
+    };
+    let cfg: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{} is not readable", rj.display()))?;
+    let field = |n: &str| cfg.get(n).and_then(|v| v.as_str()).unwrap_or("");
+    if field("id") != a.thread_id {
+        return Err(foreign("its run.json names another thread"));
+    }
+    if field("base_commit") != a.start_commit {
+        return Err(foreign("its run.json has another base commit"));
+    }
+    let theirs = git::common_dir(Path::new(field("repo")))
+        .map_err(|_| foreign("its repository cannot be found"))?;
+    if theirs != git::common_dir(repo)? {
+        return Err(foreign("its run.json names another repository"));
+    }
+    Ok(())
+}
+
+/// The run root when `--run-root` is not given: `~/.hm-runs/<repository
+/// hash>`, so two repositories never share a run folder.
+fn default_run_root(repo: &Path) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let common = git::common_dir(repo)?;
+    let hash = git::hash_bytes(repo, common.as_os_str().as_encoded_bytes())?;
+    Ok(PathBuf::from(home).join(".hm-runs").join(&hash[..12]))
+}
+
+/// Fetch the destination's branch from its recorded push address and return
+/// the exact commit it points at.
+fn fetch(repo: &Path, dest: &Destination) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+        ])
+        .arg(&dest.push_url)
+        .arg(format!("+refs/heads/{}:{FETCH_REF}", dest.branch));
+    git::clear_repo_env(&mut cmd);
+    let done =
+        proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {}", dest.push_url))?;
+    if !done.success() {
+        bail!(
+            "cannot fetch branch {} from {}: {}",
+            dest.branch,
+            dest.push_url,
+            done.stderr.trim()
+        );
+    }
+    git::resolve(repo, FETCH_REF)?.ok_or_else(|| {
+        anyhow!(
+            "fetching {} from {} gave no commit",
+            dest.branch,
+            dest.push_url
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_interval_default_and_validation() {
+        assert_eq!(poll_interval(None).unwrap(), Duration::from_secs(30));
+        assert_eq!(poll_interval(Some("2")).unwrap(), Duration::from_secs(2));
+        for bad in ["0", "-1", "x", ""] {
+            assert!(poll_interval(Some(bad)).is_err(), "{bad}");
+        }
+    }
+}

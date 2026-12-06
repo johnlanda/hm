@@ -1,0 +1,641 @@
+//! `hm work` observing pull requests: a fake `gh` says what each one looks
+//! like, `hm pr` and `hm clean` are run by hand between `hm work` runs.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::TempDir;
+use hm::approval;
+
+const URL: &str = "https://github.com/org/repo/pull/1";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const CONFIG: &str = "version: 1\ngate: \"true\"\nthread:\n  rounds: 3\nwork:\n  max_parallel: 2\n\
+                      publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n";
+
+/// Tasks `(key, needs)`, each with its own path.
+fn plan_text(tasks: &[(&str, &str)]) -> String {
+    let mut out = String::from("version: 1\ntasks:\n");
+    for (key, needs) in tasks {
+        out.push_str(&format!(
+            "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [p{key}]\n    needs: [{needs}]\n"
+        ));
+    }
+    out
+}
+
+struct Setup {
+    root: TempDir,
+    repo: PathBuf,
+    path: String,
+    id: String,
+}
+
+struct Done {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+impl Setup {
+    /// A repository with a bare `origin`, scripted agents and a fake `gh`.
+    /// The fake `gh` logs its calls in `calls`; `pr create` prints the URL in
+    /// `create_url` (default `URL`); `pr view <url>` prints the file `view`
+    /// and fails when there is none, or when the file `fail` exists.
+    fn new() -> Setup {
+        Setup::with_plan(&[("a", ""), ("b", "a")])
+    }
+
+    /// As `new`, with the builders of threads `-a-1` and `-c-1` waiting while
+    /// the file `hold-a` or `hold-c` exists.
+    fn with_plan(tasks: &[(&str, &str)]) -> Setup {
+        let root = TempDir::new("observe");
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let remote = root.0.join("remote.git");
+        git(&root.0, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        std::fs::create_dir_all(repo.join(".hm")).unwrap();
+        std::fs::write(repo.join(".hm/config.yaml"), CONFIG).unwrap();
+        let bin = root.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let d = root.0.display();
+        script(
+            &bin.join("claude"),
+            &format!(
+                "t=$(basename \"$(dirname \"$PWD\")\")\necho \"$t\" >> {d}/starts\n\
+                 f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-c-1) f=hold-c;; esac\n\
+                 while [ -f {d}/$f ]; do sleep 0.1; done\n\
+                 echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
+                 printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+            ),
+        );
+        script(
+            &bin.join("codex"),
+            "while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+             c=$(git rev-parse HEAD)\n\
+             printf '{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}' \
+             \"$c\" > \"$out\"\n",
+        );
+        let gh = root.0.join("gh");
+        script(
+            &gh,
+            "d=$(dirname \"$0\")\n\
+             { printf 'cwd=%s\\n' \"$(pwd)\"; printf '%s\\n' \"$*\"; } >> \"$d/calls\"\n\
+             case \"$1 $2\" in\n\
+             \"pr create\") if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
+             else echo https://github.com/org/repo/pull/1; fi;;\n\
+             \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
+             *) exit 9;;\nesac\n",
+        );
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut s = Setup {
+            root,
+            repo,
+            path,
+            id: String::new(),
+        };
+        std::fs::write(s.p("plan.yaml"), plan_text(tasks)).unwrap();
+        let o = s
+            .hm(&["plan", "import", "plan.yaml", "--repo"])
+            .arg(&s.repo)
+            .current_dir(&s.root.0)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        s.id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let o = s
+            .hm(&["plan", "approve", &s.id, "--repo"])
+            .arg(&s.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        s
+    }
+
+    fn p(&self, name: &str) -> PathBuf {
+        self.root.0.join(name)
+    }
+
+    fn hm(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+        cmd.env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HM_OSC7501")
+            .env("PATH", &self.path)
+            .env("HM_GH", self.p("gh"))
+            .env("HM_WORK_POLL_SECS", "1")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .args(args);
+        cmd
+    }
+
+    fn work(&self) -> Done {
+        let o = self
+            .hm(&["work", &self.id, "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.p("runs"))
+            .output()
+            .unwrap();
+        Done {
+            ok: o.status.success(),
+            out: String::from_utf8_lossy(&o.stdout).into(),
+            err: String::from_utf8_lossy(&o.stderr).into(),
+        }
+    }
+
+    /// `hm work` left running, its output discarded.
+    fn spawn_work(&self) -> std::process::Child {
+        self.hm(&["work", &self.id, "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.p("runs"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn thread(&self, key: &str) -> String {
+        format!("{}-{key}-1", self.id)
+    }
+
+    fn run_dir(&self, key: &str) -> PathBuf {
+        self.p("runs").join(self.thread(key))
+    }
+
+    /// `hm pr` or `hm clean` on the thread of task `key`.
+    fn by_hand(&self, command: &str, key: &str) -> Output {
+        let o = self
+            .hm(&[command, "--run-dir"])
+            .arg(self.run_dir(key))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "hm {command}: {o:?}");
+        o
+    }
+
+    fn task(&self, key: &str) -> (String, Option<String>, Option<String>, Option<String>) {
+        approval::open(&self.repo)
+            .unwrap()
+            .query_row(
+                "SELECT state, reason, pr_url, merge_commit FROM tasks \
+                 WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    fn state(&self, key: &str) -> String {
+        self.task(key).0
+    }
+
+    fn approved_commit(&self, key: &str) -> String {
+        git(
+            &self.repo,
+            &["rev-parse", &format!("hm/{}", self.thread(key))],
+        )
+    }
+
+    /// What `gh pr view` prints from now on.
+    fn view(&self, state: &str, base: &str, head: &str, merge: Option<&str>) {
+        let merge = merge.map_or("null".to_string(), |m| format!("{{\"oid\":\"{m}\"}}"));
+        std::fs::write(
+            self.p("view"),
+            format!(
+                "{{\"state\":\"{state}\",\"baseRefName\":\"{base}\",\"headRefOid\":\"{head}\",\
+                 \"mergeCommit\":{merge}}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn started(&self) -> Vec<String> {
+        std::fs::read_to_string(self.p("starts"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// `hm work`, then `hm pr` on task a: a is approved with its pull
+    /// request recorded, and b waits.
+    fn until_pr_is_opened(&self) {
+        let w = self.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(
+            w.out.lines().collect::<Vec<_>>(),
+            ["a  approved", "b  planned  needs a, which is approved"]
+        );
+        let o = self.by_hand("pr", "a");
+        assert_eq!(String::from_utf8_lossy(&o.stdout).lines().next(), Some(URL));
+    }
+
+    /// Merge the pull request of task a on `origin` as a merge commit.
+    fn merge_a(&self) -> String {
+        git(
+            &self.repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge a",
+                &format!("hm/{}", self.thread("a")),
+            ],
+        );
+        git(&self.repo, &["push", "-q", "origin", "main"]);
+        git(&self.repo, &["rev-parse", "HEAD"])
+    }
+}
+
+#[test]
+fn a_merged_pull_request_lets_the_dependent_task_start_from_its_merge_commit() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    // The lookup fails (the fake has nothing to say), yet the request that
+    // `hm pr` recorded is stored; b does not start.
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+    assert!(s.started().len() == 1, "{:?}", s.started());
+
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+    assert_eq!(s.started().len(), 1);
+    assert!(
+        w.out.contains("b  planned  needs a, which is pr_open"),
+        "{}",
+        w.out
+    );
+
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("a").0, "merged");
+    assert_eq!(s.task("a").3.as_deref(), Some(merge.as_str()));
+    assert_eq!(s.started(), [s.thread("a"), s.thread("b")]);
+    assert_eq!(s.state("b"), "approved");
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(s.run_dir("b").join("run.json")).unwrap()).unwrap();
+    let base = run_json["base_commit"].as_str().unwrap();
+    assert_eq!(base, merge);
+    // `gh` is called in the repository, for the recorded URL, with the fields.
+    let calls = std::fs::read_to_string(s.p("calls")).unwrap();
+    let repo = std::fs::canonicalize(&s.repo).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "cwd={}\npr view {URL} --json state,baseRefName,headRefOid,mergeCommit\n",
+            repo.display()
+        )),
+        "{calls}"
+    );
+}
+
+#[test]
+fn closed_without_a_merge_needs_a_person_and_reopening_returns_to_pr_open() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("CLOSED", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, url, merge) = s.task("a");
+    assert_eq!(
+        (state.as_str(), url.as_deref(), merge),
+        ("needs_person", Some(URL), None)
+    );
+    assert!(reason.unwrap().contains("closed without a merge"));
+    assert!(w.out.contains("a  needs_person  pull request"), "{}", w.out);
+    assert_eq!(s.started().len(), 1);
+
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+}
+
+#[test]
+fn merged_with_another_head_needs_a_person() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let other = s.merge_a();
+    s.view("MERGED", "main", &other, Some(&other));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), merge), ("needs_person", None));
+    let reason = reason.unwrap();
+    assert!(
+        reason.contains(&format!(
+            "merged with head {other}, not the approved commit {}",
+            s.approved_commit("a")
+        )),
+        "{reason}"
+    );
+    assert_eq!(s.started().len(), 1);
+}
+
+#[test]
+fn another_base_branch_needs_a_person_and_retargeting_back_returns_to_pr_open() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "release", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "needs_person");
+    assert!(reason.unwrap().contains("base branch is release, not main"));
+    // Merged into another branch is no merge of this destination either.
+    s.view("MERGED", "release", &head, Some(&head));
+    s.work();
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), merge), ("needs_person", None));
+    assert!(reason.unwrap().contains("base branch is release"));
+    s.view("OPEN", "main", &head, None);
+    s.work();
+    assert_eq!(s.state("a"), "pr_open");
+}
+
+#[test]
+fn a_pull_request_in_another_repository_needs_a_person() {
+    let s = Setup::new();
+    std::fs::write(s.p("create_url"), "https://github.com/other/repo/pull/1\n").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let o = s.by_hand("pr", "a");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("other/repo"));
+    let head = s.approved_commit("a");
+    s.view("MERGED", "main", &head, Some(&head));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, url, merge) = s.task("a");
+    assert_eq!((state.as_str(), merge), ("needs_person", None));
+    assert_eq!(url.as_deref(), Some("https://github.com/other/repo/pull/1"));
+    assert!(reason.unwrap().contains("not in repository org/repo"));
+    assert_eq!(s.started().len(), 1);
+}
+
+#[test]
+fn a_failing_gh_changes_nothing() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.work();
+    let before = s.task("a");
+    assert_eq!(before.0, "pr_open");
+    // Merged on GitHub, but the lookup fails: the task stays as it was.
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    std::fs::write(s.p("fail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("a"), before);
+    assert_eq!(s.started().len(), 1);
+    // Garbage and a missing merge commit are no answer either.
+    std::fs::remove_file(s.p("fail")).unwrap();
+    std::fs::write(s.p("view"), "not json").unwrap();
+    s.work();
+    assert_eq!(s.task("a"), before);
+    s.view("MERGED", "main", &head, None);
+    s.work();
+    assert_eq!(s.task("a"), before);
+    // The next pass that works moves it.
+    s.view("MERGED", "main", &head, Some(&merge));
+    s.work();
+    assert_eq!(s.task("a").0, "merged");
+}
+
+#[test]
+fn hm_pr_and_hm_clean_between_runs_are_observed_and_a_cleaned_thread_stays_merged() {
+    let s = Setup::new();
+    // Before `hm pr` there is nothing to look up.
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(!s.p("calls").exists());
+    assert_eq!(s.task("a"), ("approved".into(), None, None, None));
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    // A person cleans the merged thread before `hm work` has seen the merge.
+    s.by_hand("clean", "a");
+    let branches = git(
+        &s.repo,
+        &["branch", "--list", &format!("hm/{}", s.thread("a"))],
+    );
+    assert!(branches.is_empty(), "{branches}");
+    assert_eq!(s.state("a"), "pr_open");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("merged".into(), None, Some(URL.into()), Some(merge.clone()))
+    );
+    assert_eq!(s.started(), [s.thread("a"), s.thread("b")]);
+    assert_eq!(s.state("b"), "approved");
+    // The cleaned thread stays merged on the next run.
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("merged".into(), None, Some(URL.into()), Some(merge))
+    );
+    assert_eq!(w.out.lines().next(), Some("a  merged"), "{}", w.out);
+}
+
+#[test]
+fn a_merge_seen_while_an_unrelated_thread_runs_starts_the_dependent_at_the_next_poll() {
+    let s = Setup::with_plan(&[("a", ""), ("b", "a"), ("c", "")]);
+    std::fs::write(s.p("hold-c"), "").unwrap();
+    let mut w = s.spawn_work();
+    // a is approved while c keeps the supervisor alive.
+    s.wait_until("a was not approved", || {
+        let seen: Option<String> = approval::open(&s.repo)
+            .and_then(|c| {
+                Ok(c.query_row("SELECT state FROM tasks WHERE key = 'a'", [], |r| r.get(0))?)
+            })
+            .ok();
+        seen.as_deref() == Some("approved") && s.started().len() == 2
+    });
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    s.wait_until("b was not started", || s.started().contains(&s.thread("b")));
+    assert!(w.try_wait().unwrap().is_none(), "exited with c running");
+    std::fs::remove_file(s.p("hold-c")).unwrap();
+    assert!(w.wait().unwrap().success());
+    assert_eq!(s.task("a").3.as_deref(), Some(merge.as_str()));
+    assert_eq!(s.state("b"), "approved");
+    assert_eq!(s.state("c"), "approved");
+}
+
+#[test]
+fn a_thread_that_finished_while_no_supervisor_ran_is_observed_in_the_same_run() {
+    let s = Setup::new();
+    std::fs::write(s.p("hold-a"), "").unwrap();
+    let mut w = s.spawn_work();
+    s.wait_until("a did not start", || !s.started().is_empty());
+    w.kill().unwrap();
+    w.wait().unwrap();
+    std::fs::remove_file(s.p("hold-a")).unwrap();
+    let log = s.run_dir("a").join("supervisor.log");
+    s.wait_until("a did not finish", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("outcome:"))
+    });
+    assert_eq!(s.state("a"), "running");
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    // One run reconciles a, sees the merge, and starts b.
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("a").0, "merged");
+    assert_eq!(s.started(), [s.thread("a"), s.thread("b")]);
+    assert_eq!(s.state("b"), "approved");
+}
+
+/// The task `key` as `hm queue --json` shows it.
+fn queued(s: &Setup, key: &str) -> serde_json::Value {
+    let o = s
+        .hm(&["queue", "--json", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["plans"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .unwrap_or_else(|| panic!("no task {key} in {v}"))
+        .clone()
+}
+
+fn lines(o: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn hm_pr_records_the_pull_request_on_its_task_and_a_second_run_does_not() {
+    let s = Setup::new();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "approved");
+    let o = s.by_hand("pr", "a");
+    assert_eq!(
+        lines(&o),
+        [URL.to_string(), format!("hm: {} a is pr_open", s.id)]
+    );
+    let t = queued(&s, "a");
+    assert_eq!(t["state"], "pr_open", "{t}");
+    assert_eq!(t["pr_url"], URL, "{t}");
+    // A second run finds the pull request and leaves the task as it is.
+    let o = s.by_hand("pr", "a");
+    assert_eq!(lines(&o), [URL]);
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+}
+
+#[test]
+fn hm_pr_dry_run_leaves_the_task_approved() {
+    let s = Setup::new();
+    assert!(s.work().ok);
+    let o = s
+        .hm(&["pr", "--dry-run", "--run-dir"])
+        .arg(s.run_dir("a"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.task("a"), ("approved".into(), None, None, None));
+}
+
+#[test]
+fn a_cancelled_task_stays_cancelled_after_hm_pr() {
+    let s = Setup::new();
+    assert!(s.work().ok);
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let o = s.by_hand("pr", "a");
+    assert_eq!(lines(&o), [URL]);
+    assert_eq!(s.task("a"), ("cancelled".into(), None, None, None));
+}

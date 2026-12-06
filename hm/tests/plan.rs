@@ -1,0 +1,176 @@
+//! `hm plan check` and `hm plan import`, through the binary.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::TempDir;
+
+fn hm(args: &[&str], dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+fn task(key: &str) -> String {
+    format!(
+        "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    limits: [l]\n    \
+         done_when: [d]\n    paths: [a/b]\n"
+    )
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn check_lists_tasks_and_bad_file_writes_nothing() {
+    let dir = TempDir::new("plan-check");
+    let good = format!(
+        "version: 1\ntasks:\n{}{}    needs: [a]\n",
+        task("a"),
+        task("b")
+    );
+    std::fs::write(dir.0.join("good.yaml"), good).unwrap();
+    std::fs::write(dir.0.join("bad.yaml"), "version: 2\ntasks: []\n").unwrap();
+    let o = hm(&["plan", "check", "good.yaml"], &dir.0);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(out(&o), "a  Title of a\nb  Title of b  needs: a\n");
+    let before = std::fs::read_dir(&dir.0).unwrap().count();
+    let o = hm(&["plan", "check", "bad.yaml"], &dir.0);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bad.yaml"));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), before);
+}
+
+#[test]
+fn check_refuses_a_dot_component_in_paths() {
+    let dir = TempDir::new("plan-dot");
+    let text = format!(
+        "version: 1\ntasks:\n{}",
+        task("a").replace("[a/b]", "[./src]")
+    );
+    std::fs::write(dir.0.join("p.yaml"), text).unwrap();
+    let o = hm(&["plan", "check", "p.yaml"], &dir.0);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("paths"));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    hm::git::clear_repo_env(&mut cmd);
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {o:?}");
+}
+
+fn repo(dir: &TempDir) -> std::path::PathBuf {
+    let repo = dir.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "hm test"]);
+    git(&repo, &["config", "user.email", "hm@example.invalid"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("README"), "base").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    repo
+}
+
+#[test]
+fn import_numbers_plans_and_copies_goal() {
+    let dir = TempDir::new("plan-import");
+    let repo = repo(&dir);
+    let text = format!("version: 1\ngoal: goal.md\ntasks:\n{}", task("a"));
+    std::fs::write(dir.0.join("plan.yaml"), &text).unwrap();
+    std::fs::write(dir.0.join("goal.md"), "the goal\n").unwrap();
+    let args = ["plan", "import", "../plan.yaml"];
+    assert_eq!(out(&hm(&args, &repo)), "p1\n");
+    assert_eq!(out(&hm(&args, &repo)), "p2\n");
+    let plans = std::fs::canonicalize(repo.join(".git/hm/plans")).unwrap();
+    for id in ["p1", "p2"] {
+        let d = plans.join(id);
+        assert_eq!(std::fs::read(d.join("plan.yaml")).unwrap(), text.as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(d.join("goal.md")).unwrap(),
+            "the goal\n"
+        );
+    }
+    let stored = hm::plan::load_stored("p2", &repo).unwrap();
+    assert_eq!(stored.tasks[0].key, "a");
+
+    std::fs::remove_file(dir.0.join("goal.md")).unwrap();
+    let o = hm(&args, &repo);
+    assert!(!o.status.success());
+    assert!(!plans.join("p3").exists());
+}
+
+#[test]
+fn run_root_is_no_longer_an_option() {
+    let dir = TempDir::new("plan-no-run-root");
+    let repo = repo(&dir);
+    std::fs::write(
+        dir.0.join("plan.yaml"),
+        format!("version: 1\ntasks:\n{}", task("a")),
+    )
+    .unwrap();
+    for args in [
+        vec!["plan", "import", "../plan.yaml", "--run-root", "x"],
+        vec!["plan", "approve", "p1", "--run-root", "x"],
+    ] {
+        let o = hm(&args, &repo);
+        assert!(!o.status.success());
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("--run-root is not an option"),
+            "{o:?}"
+        );
+    }
+}
+
+#[test]
+fn import_from_a_linked_worktree_continues_the_same_sequence() {
+    let dir = TempDir::new("plan-import-wt");
+    let repo = repo(&dir);
+    let wt = dir.0.join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "other", wt.to_str().unwrap()],
+    );
+    let text = format!("version: 1\ntasks:\n{}", task("a"));
+    std::fs::write(dir.0.join("plan.yaml"), &text).unwrap();
+    let args = ["plan", "import", "../plan.yaml"];
+    assert_eq!(out(&hm(&args, &repo)), "p1\n");
+    assert_eq!(out(&hm(&args, &wt)), "p2\n");
+    let plans = std::fs::canonicalize(repo.join(".git/hm/plans")).unwrap();
+    for id in ["p1", "p2"] {
+        assert_eq!(
+            std::fs::read(plans.join(id).join("plan.yaml")).unwrap(),
+            text.as_bytes()
+        );
+    }
+    assert!(!wt.join(".git").is_dir());
+    assert_eq!(
+        hm::plan::load_stored("p1", &wt).unwrap().tasks[0].key,
+        hm::plan::load_stored("p1", &repo).unwrap().tasks[0].key
+    );
+}
+
+#[test]
+fn max_tasks_comes_from_config() {
+    let dir = TempDir::new("plan-max");
+    std::fs::create_dir_all(dir.0.join(".hm")).unwrap();
+    std::fs::write(
+        dir.0.join(".hm/config.yaml"),
+        "version: 1\ngate: g\nwork:\n  max_tasks: 1\n",
+    )
+    .unwrap();
+    let text = format!("version: 1\ntasks:\n{}{}", task("a"), task("b"));
+    std::fs::write(dir.0.join("plan.yaml"), text).unwrap();
+    let o = hm(&["plan", "check", "plan.yaml"], &dir.0);
+    assert!(!o.status.success());
+    let o = hm(&["plan", "check", "plan.yaml", "--repo", "/"], &dir.0);
+    assert!(o.status.success(), "{o:?}");
+}

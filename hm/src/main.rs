@@ -109,10 +109,12 @@ USAGE
                                configuration is pushed to the address recorded
                                at its start; --remote, --repo and --base are
                                then refused.
-  hm clean  --run-dir <path> [--keep-remote]
+  hm clean  --run-dir <path> [--keep-remote | --abandon]
                                After the pull request is merged, remove the
                                thread's worktree, local branch hm/<id> and
                                remote branch hm/<id> (--keep-remote keeps it).
+                               --abandon, for a thread with no pull request,
+                               removes its worktree and local branch only.
   hm log    --run-dir <path>   Print the event log as JSON lines.
   hm check  --run-dir <path>   Check the stored state against the invariants.
 
@@ -174,6 +176,9 @@ fn real_main() -> Result<ExitCode> {
         }
         if opts.contains_key("keep-remote") {
             bail!("--keep-remote is only for `hm clean`");
+        }
+        if opts.contains_key("abandon") {
+            bail!("--abandon is only for `hm clean`");
         }
         // Only the repository path may carry bytes that are not UTF-8.
         require_utf8(&raw, &["repo"])?;
@@ -351,6 +356,9 @@ fn real_main() -> Result<ExitCode> {
             if opts.contains_key("keep-remote") {
                 bail!("--keep-remote is only for `hm clean`");
             }
+            if opts.contains_key("abandon") {
+                bail!("--abandon is only for `hm clean`");
+            }
             if command == "run" {
                 run(&opts, &mut herdr, &mut osc)
             } else {
@@ -370,6 +378,9 @@ fn real_main() -> Result<ExitCode> {
     }
     if command != "clean" && opts.contains_key("keep-remote") {
         bail!("--keep-remote is only for `hm clean`");
+    }
+    if command != "clean" && opts.contains_key("abandon") {
+        bail!("--abandon is only for `hm clean`");
     }
     match command.as_str() {
         "status" => status(&opts),
@@ -422,7 +433,7 @@ fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options
         };
         if matches!(
             name,
-            "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
         ) {
             opts.insert(name.to_string(), "true".to_string());
             raw.insert(name.to_string(), OsString::from("true"));
@@ -454,7 +465,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
         };
         if matches!(
             name,
-            "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
         ) {
             i += 1;
             continue;
@@ -1144,10 +1155,17 @@ fn record_pull_request(cfg: &Value, run_dir: &Path, url: &str) -> Result<Option<
 }
 
 fn clean(opts: &Options) -> Result<ExitCode> {
+    let (keep_remote, abandon) = (
+        opts.contains_key("keep-remote"),
+        opts.contains_key("abandon"),
+    );
+    if abandon && keep_remote {
+        bail!("--abandon never touches the remote; drop --keep-remote");
+    }
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     let _lock = RunLock::acquire(&run_dir)?;
     let (mut store, cfg) = open_run_dir(&run_dir)?;
-    hm::clean::clean(&mut store, &cfg, opts.contains_key("keep-remote"))?;
+    hm::clean::clean(&mut store, &cfg, keep_remote, abandon)?;
     Ok(ExitCode::SUCCESS)
 }
 

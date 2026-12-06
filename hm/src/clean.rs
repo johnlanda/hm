@@ -35,17 +35,95 @@ fn field<'a>(cfg: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("run.json has no {name}"))
 }
 
-/// Remove what a merged thread left behind. Prints one line per step.
-pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool) -> Result<()> {
+/// The commit a local branch points at, or `None` if the branch is absent.
+fn branch_tip(repo: &Path, full_ref: &str) -> Result<Option<String>> {
+    let read = run(
+        &OsString::from("git"),
+        repo,
+        &["rev-parse", "--verify", "--quiet", full_ref],
+    )?;
+    match read.code {
+        Some(0) if !read.timed_out => Ok(Some(read.stdout.trim().to_string())),
+        Some(1) if !read.timed_out => Ok(None),
+        _ => bail!(
+            "git rev-parse failed for {full_ref} (exit {:?}): {}",
+            read.code,
+            read.stderr.trim()
+        ),
+    }
+}
+
+/// Remove the worktree, then the local branch if it exists. One line each.
+/// `branch_exists` is the answer read earlier; `None` reads it after the
+/// worktree step instead.
+fn remove_local(
+    repo: &Path,
+    worktree: &str,
+    branch: &str,
+    branch_exists: Option<bool>,
+) -> Result<()> {
+    let git_prog = OsString::from("git");
+    if Path::new(worktree).exists() {
+        let out = run(&git_prog, repo, &["worktree", "remove", worktree])?;
+        if !out.success() {
+            bail!("git worktree remove failed: {}", out.stderr.trim());
+        }
+        println!("Removed worktree {worktree}");
+    } else {
+        println!("Worktree {worktree} was already gone");
+    }
+    let exists = match branch_exists {
+        Some(known) => known,
+        None => branch_tip(repo, &format!("refs/heads/{branch}"))?.is_some(),
+    };
+    if exists {
+        let out = run(&git_prog, repo, &["branch", "-D", branch])?;
+        if !out.success() {
+            bail!(
+                "git branch -D {branch} failed; Git said: {}",
+                one_line(&out.stderr)
+            );
+        }
+        println!("Deleted local branch {branch}");
+    } else {
+        println!("Local branch {branch} was already gone");
+    }
+    Ok(())
+}
+
+/// Remove what a merged thread left behind, or with `abandon`, what a thread
+/// with no pull request left locally. Prints one line per step.
+pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -> Result<()> {
+    if abandon && keep_remote {
+        bail!("--abandon never touches the remote; drop --keep-remote");
+    }
     let id = field(cfg, "id")?;
     if store.cleaned(id)?.is_some() {
         println!("Thread {id} is already cleaned.");
         return Ok(());
     }
-    let Some(pr) = store.pull_request(id)? else {
-        bail!("thread {id} has no recorded pull request; nothing to clean");
-    };
     let repo = Path::new(field(cfg, "repo")?);
+    let pr = store.pull_request(id)?;
+    if abandon {
+        if let Some(pr) = pr {
+            bail!(
+                "thread {id} has a recorded pull request {}; run hm clean without --abandon once it is merged",
+                pr.url
+            );
+        }
+        let worktree = field(cfg, "worktree")?;
+        let branch = format!("hm/{id}");
+        remove_local(repo, worktree, &branch, None)?;
+        store.record_cleaned(id, system_clock())?;
+        println!("Recorded thread {id} as cleaned");
+        return Ok(());
+    }
+    let Some(pr) = pr else {
+        bail!(
+            "thread {id} has no recorded pull request; nothing to clean \
+             (--abandon removes its worktree and local branch)"
+        );
+    };
     let git_prog = OsString::from("git");
     let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
 
@@ -81,20 +159,7 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool) -> Result<()> {
 
     // Read before anything is changed. A branch that has moved past the
     // recorded commit holds work that no pull request carries.
-    let read = run(
-        &git_prog,
-        repo,
-        &["rev-parse", "--verify", "--quiet", &full_ref],
-    )?;
-    let local_tip = match read.code {
-        Some(0) if !read.timed_out => Some(read.stdout.trim().to_string()),
-        Some(1) if !read.timed_out => None,
-        _ => bail!(
-            "git rev-parse failed for {full_ref} (exit {:?}): {}",
-            read.code,
-            read.stderr.trim()
-        ),
-    };
+    let local_tip = branch_tip(repo, &full_ref)?;
     if let Some(tip) = &local_tip
         && *tip != pr.commit
     {
@@ -104,31 +169,9 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool) -> Result<()> {
         );
     }
 
-    if Path::new(worktree).exists() {
-        let out = run(&git_prog, repo, &["worktree", "remove", worktree])?;
-        if !out.success() {
-            bail!("git worktree remove failed: {}", out.stderr.trim());
-        }
-        println!("Removed worktree {worktree}");
-    } else {
-        println!("Worktree {worktree} was already gone");
-    }
-
     // Git's own protections apply. A commit added since the read above is
     // not protected (see "Known limits" in the README).
-    match &local_tip {
-        Some(_) => {
-            let out = run(&git_prog, repo, &["branch", "-D", &branch])?;
-            if !out.success() {
-                bail!(
-                    "git branch -D {branch} failed; Git said: {}",
-                    one_line(&out.stderr)
-                );
-            }
-            println!("Deleted local branch {branch}");
-        }
-        None => println!("Local branch {branch} was already gone"),
-    }
+    remove_local(repo, worktree, &branch, Some(local_tip.is_some()))?;
 
     if keep_remote {
         println!("Kept remote branch {branch} on {}", pr.remote);

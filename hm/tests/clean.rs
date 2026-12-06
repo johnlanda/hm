@@ -400,3 +400,89 @@ fn a_worktree_and_branch_already_removed_by_hand_is_fine() {
     assert_eq!(f.remote_branches(), "");
     assert!(f.store().cleaned("t1").unwrap().is_some());
 }
+
+#[test]
+fn abandon_removes_the_worktree_and_branch_of_a_stalled_thread_with_no_pull_request() {
+    let f = fixture(false);
+    let conn = rusqlite::Connection::open(f.run_dir.join("run.db")).unwrap();
+    let changed = conn
+        .execute("UPDATE threads SET phase = 'stalled' WHERE id = 't1'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+    let out = f.hm(&["--abandon"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.worktree.exists());
+    assert_eq!(f.local_branches(), "");
+    assert_eq!(
+        f.remote_branches(),
+        format!("refs/heads/hm/t1 {}", f.commit)
+    );
+    assert!(f.store().cleaned("t1").unwrap().is_some());
+    assert_eq!(f.calls(), "");
+    let again = f.hm(&["--abandon"]);
+    assert!(again.status.success(), "{again:?}");
+    assert!(stdout(&again).contains("already cleaned"));
+}
+
+#[test]
+fn abandon_with_a_recorded_pull_request_is_refused_and_nothing_is_removed() {
+    let f = fixture(true);
+    let out = f.hm(&["--abandon"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(&format!(
+            "thread t1 has a recorded pull request {URL}; run hm clean without --abandon once it is merged"
+        )),
+        "{}",
+        stderr(&out)
+    );
+    assert_kept(&f);
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn abandon_with_an_untracked_file_stops_with_gits_message() {
+    let f = fixture(false);
+    std::fs::write(f.worktree.join("wip.txt"), "x").unwrap();
+    let out = f.hm(&["--abandon"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("contains modified or untracked files"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(f.worktree.exists());
+    assert_ne!(f.local_branches(), "");
+    assert!(f.store().cleaned("t1").unwrap().is_none());
+}
+
+#[test]
+fn no_recorded_pull_request_without_abandon_gets_a_hint() {
+    let f = fixture(false);
+    let out = f.hm(&[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "thread t1 has no recorded pull request; nothing to clean (--abandon removes its worktree and local branch)"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(f.worktree.exists());
+}
+
+#[test]
+fn abandon_with_keep_remote_is_refused() {
+    let f = fixture(false);
+    let out = f.hm(&["--abandon", "--keep-remote"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--abandon never touches the remote; drop --keep-remote"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(f.worktree.exists());
+    assert_ne!(f.local_branches(), "");
+    assert!(f.store().cleaned("t1").unwrap().is_none());
+}

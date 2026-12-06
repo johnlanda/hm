@@ -132,7 +132,7 @@ impl Fx {
                 start_commit: "abc",
                 task_text: &plan::render(task),
                 task_hash: &plan::task_hash(task).unwrap(),
-                config_json: "{}",
+                config_text: "{}",
                 publish_json: "{}",
                 max_starts: 2,
             },

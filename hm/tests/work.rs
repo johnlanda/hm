@@ -287,7 +287,7 @@ impl Setup {
                 start_commit: start,
                 task_text: &hm::plan::render(task),
                 task_hash: &hm::plan::task_hash(task).unwrap(),
-                config_json: &cfg.render().unwrap(),
+                config_text: &cfg.render().unwrap(),
                 publish_json: &serde_json::to_string(&approval.destination).unwrap(),
                 max_starts: 2,
             },
@@ -672,6 +672,52 @@ fn opening_a_database_without_task_hash_adds_it_and_keeps_the_attempts() {
     let open = work::open_attempts(&conn).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].task_hash, None);
+}
+
+#[test]
+fn opening_a_database_with_config_json_renames_it_to_config_text() {
+    let s = Setup::new(&config(1, 1), 0, "NEVER");
+    let dir = s.repo.join(".git/hm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = rusqlite::Connection::open(dir.join("work.db")).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE attempts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+                 key TEXT NOT NULL, number INTEGER NOT NULL,
+                 thread_id TEXT NOT NULL UNIQUE, run_dir BLOB NOT NULL,
+                 start_commit TEXT NOT NULL, task_text TEXT NOT NULL,
+                 config_json TEXT NOT NULL, publish_json TEXT NOT NULL,
+                 approval_id INTEGER NOT NULL,
+                 outcome TEXT CHECK (outcome IN ('approved','stalled')),
+                 approved_commit TEXT, created_at INTEGER NOT NULL,
+                 task_hash TEXT, UNIQUE (plan_id, key, number));
+             INSERT INTO attempts (plan_id, key, number, thread_id, run_dir,
+                 start_commit, task_text, config_json, publish_json, approval_id,
+                 created_at)
+             VALUES ('p1', 'a', 1, 'p1-a-1', x'2f72', 'abc', 'text',
+                 'name: x\nk: [1, 2]\n', '{}', 1, 0);",
+        )
+        .unwrap();
+    drop(legacy);
+    let check = |conn: &rusqlite::Connection| {
+        let text: String = conn
+            .query_row("SELECT config_text FROM attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, "name: x\nk: [1, 2]\n");
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('attempts') WHERE name = 'config_json'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(work::open_attempts(conn).unwrap().len(), 1);
+        assert_eq!(work::open_attempts(conn).unwrap()[0].config_text, text);
+    };
+    check(&s.db());
+    check(&s.db());
 }
 
 #[test]

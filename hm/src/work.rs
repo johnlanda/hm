@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     run_dir         BLOB NOT NULL,
     start_commit    TEXT NOT NULL,
     task_text       TEXT NOT NULL,
-    config_json     TEXT NOT NULL,
+    config_text     TEXT NOT NULL,
     publish_json    TEXT NOT NULL,
     approval_id     INTEGER NOT NULL,
     outcome         TEXT CHECK (outcome IN ('approved','stalled')),
@@ -43,22 +43,30 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 ";
 
-/// Add `attempts.task_hash` to a database created before it existed.
+/// Bring a database created earlier up to date: add `attempts.task_hash` and
+/// rename `attempts.config_json` to `config_text`.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    fn missing(conn: &Connection) -> Result<bool> {
-        let has: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('attempts') WHERE name = 'task_hash'",
-            [],
+    fn has(conn: &Connection, column: &str) -> Result<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('attempts') WHERE name = ?1",
+            [column],
             |r| r.get(0),
         )?;
-        Ok(has == 0)
+        Ok(n > 0)
     }
-    if missing(conn)? {
+    if !has(conn, "task_hash")? {
         // Looked at again under the write lock: another process may have
         // added the column since.
         let tx = immediate(conn)?;
-        if missing(&tx)? {
+        if !has(&tx, "task_hash")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN task_hash TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if has(conn, "config_json")? {
+        let tx = immediate(conn)?;
+        if has(&tx, "config_json")? {
+            tx.execute_batch("ALTER TABLE attempts RENAME COLUMN config_json TO config_text")?;
         }
         tx.commit()?;
     }
@@ -89,7 +97,7 @@ pub struct NewAttempt<'a> {
     pub start_commit: &'a str,
     pub task_text: &'a str,
     pub task_hash: &'a str,
-    pub config_json: &'a str,
+    pub config_text: &'a str,
     pub publish_json: &'a str,
     pub max_starts: i64,
 }
@@ -105,7 +113,7 @@ pub struct Attempt {
     pub task_text: String,
     /// Null for an attempt recorded before the column existed.
     pub task_hash: Option<String>,
-    pub config_json: String,
+    pub config_text: String,
     pub publish_json: String,
     pub approval_id: i64,
 }
@@ -278,7 +286,7 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
     let run_dir = std::path::absolute(a.run_root)?.join(&thread);
     tx.execute(
         "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
-             task_text, config_json, publish_json, approval_id, created_at, task_hash)
+             task_text, config_text, publish_json, approval_id, created_at, task_hash)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             a.plan_id,
@@ -288,7 +296,7 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
             run_dir.as_os_str().as_bytes(),
             a.start_commit,
             a.task_text,
-            a.config_json,
+            a.config_text,
             a.publish_json,
             a.approval_id,
             system_clock(),
@@ -309,7 +317,7 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
         start_commit: a.start_commit.to_string(),
         task_text: a.task_text.to_string(),
         task_hash: Some(a.task_hash.to_string()),
-        config_json: a.config_json.to_string(),
+        config_text: a.config_text.to_string(),
         publish_json: a.publish_json.to_string(),
         approval_id: a.approval_id,
     })
@@ -363,7 +371,7 @@ pub fn finish_attempt(
 pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
     let mut stmt = conn.prepare(
         "SELECT plan_id, key, number, thread_id, run_dir, start_commit, task_text,
-                config_json, publish_json, approval_id, task_hash FROM attempts
+                config_text, publish_json, approval_id, task_hash FROM attempts
          WHERE outcome IS NULL ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -375,7 +383,7 @@ pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
             run_dir: PathBuf::from(OsString::from_vec(r.get(4)?)),
             start_commit: r.get(5)?,
             task_text: r.get(6)?,
-            config_json: r.get(7)?,
+            config_text: r.get(7)?,
             publish_json: r.get(8)?,
             approval_id: r.get(9)?,
             task_hash: r.get(10)?,
@@ -666,7 +674,7 @@ mod tests {
             start_commit: "abc",
             task_text: "text",
             task_hash: "hash",
-            config_json: "{}",
+            config_text: "{}",
             publish_json: "{}",
             max_starts: max,
         }
@@ -784,7 +792,7 @@ mod tests {
         assert_eq!(
             (
                 a.start_commit.as_str(),
-                a.config_json.as_str(),
+                a.config_text.as_str(),
                 a.approval_id
             ),
             ("abc", "{}", id)

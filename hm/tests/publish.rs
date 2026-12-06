@@ -665,7 +665,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
             start_commit: "abc",
             task_text: &text,
             task_hash: &hm::plan::task_hash(&loaded.tasks[0]).unwrap(),
-            config_json: "{}",
+            config_text: "{}",
             publish_json: "{}",
             max_starts: 2,
         },

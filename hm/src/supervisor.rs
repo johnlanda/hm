@@ -279,7 +279,7 @@ impl Supervisor {
             let task = a.run_dir.join("task.md");
             let config = a.run_dir.join("config.yaml");
             write_whole(&task, &a.task_text)?;
-            write_whole(&config, &a.config_json)?;
+            write_whole(&config, &a.config_text)?;
             cmd.args(["run", "--id", &a.thread_id, "--run-dir"])
                 .arg(&a.run_dir)
                 .arg("--repo")
@@ -459,7 +459,7 @@ impl Supervisor {
                 start_commit: &start,
                 task_text: &plan::render(task),
                 task_hash: &plan::task_hash(task)?,
-                config_json: &snap.config_text,
+                config_text: &snap.config_text,
                 publish_json: &serde_json::to_string(dest)?,
                 max_starts: snap.config.work.max_starts,
             },
@@ -480,7 +480,7 @@ impl Supervisor {
             }
         }
         write_whole(&attempt.run_dir.join("task.md"), &attempt.task_text)?;
-        write_whole(&attempt.run_dir.join("config.yaml"), &attempt.config_json)?;
+        write_whole(&attempt.run_dir.join("config.yaml"), &attempt.config_text)?;
         let thread = attempt.thread_id.clone();
         self.slots.insert(
             thread.clone(),

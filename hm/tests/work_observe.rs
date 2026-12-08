@@ -635,7 +635,12 @@ fn a_cancelled_task_stays_cancelled_after_hm_pr() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{o:?}");
-    let o = s.by_hand("pr", "a");
-    assert_eq!(lines(&o), [URL]);
+    let o = s
+        .hm(&["pr", "--run-dir"])
+        .arg(s.run_dir("a"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is cancelled; nothing was pushed"));
     assert_eq!(s.task("a"), ("cancelled".into(), None, None, None));
 }

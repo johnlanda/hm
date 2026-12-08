@@ -456,6 +456,36 @@ pub fn approved_task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<
         .map(|o| (o.plan_id, o.key)))
 }
 
+/// The plan id, key and current state of the task that has an attempt whose
+/// `run_dir` is `run_dir`, whatever the attempt's outcome. Paths are compared
+/// after `std::fs::canonicalize`; one that cannot be canonicalised matches
+/// nothing.
+pub fn task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<(String, String, String)>> {
+    let Ok(want) = std::fs::canonicalize(run_dir) else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT t.plan_id, t.key, t.state, a.run_dir
+         FROM attempts a JOIN tasks t ON t.plan_id = a.plan_id AND t.key = a.key
+         ORDER BY a.id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            PathBuf::from(OsString::from_vec(r.get(3)?)),
+        ))
+    })?;
+    for row in rows {
+        let (plan_id, key, state, dir) = row?;
+        if std::fs::canonicalize(&dir).ok().as_ref() == Some(&want) {
+            return Ok(Some((plan_id, key, state)));
+        }
+    }
+    Ok(None)
+}
+
 /// What was seen of a task's pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
@@ -714,6 +744,33 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn task_of_run_finds_the_task_of_a_recorded_attempt_in_any_state() {
+        let (mut c, _, id) = setup();
+        let root = std::env::temp_dir().join(format!("hm-task-of-run-{}", std::process::id()));
+        let at = record_attempt(&mut c, &new("a", id, 3)).unwrap();
+        let dir = root.join(&at.thread_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        c.execute(
+            "UPDATE attempts SET run_dir = ?1",
+            params![std::path::absolute(&dir).unwrap().as_os_str().as_bytes()],
+        )
+        .unwrap();
+        for s in ["running", "approved", "cancelled"] {
+            c.execute("UPDATE tasks SET state = ?1 WHERE key = 'a'", params![s])
+                .unwrap();
+            assert_eq!(
+                task_of_run(&c, &dir).unwrap(),
+                Some(("p3".into(), "a".into(), s.into()))
+            );
+        }
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(task_of_run(&c, &other).unwrap(), None);
+        assert_eq!(task_of_run(&c, &root.join("missing")).unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

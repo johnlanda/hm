@@ -1104,6 +1104,16 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             }
         }
     }
+    if let Some(repo) = cfg.get("repo").and_then(Value::as_str)
+        && hm::approval::db_path(Path::new(repo))?.exists()
+    {
+        let conn = hm::approval::open(Path::new(repo))?;
+        if let Some((plan_id, key, state)) = hm::work::task_of_run(&conn, &run_dir)?
+            && state == "cancelled"
+        {
+            bail!("task {key} of {plan_id} is cancelled; nothing was pushed");
+        }
+    }
     if opts.contains_key("dry-run") {
         let text = hm::pr::dry_run(&store, &cfg)?;
         if let Some(dest) = &recorded {

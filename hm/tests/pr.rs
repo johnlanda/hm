@@ -616,3 +616,37 @@ fn a_thread_without_a_work_database_creates_none() {
     assert!(out.stderr.is_empty(), "{out:?}");
     assert!(!f.repo.join(".git/hm/work.db").exists());
 }
+
+#[test]
+fn the_run_of_a_cancelled_task_is_refused_before_any_push() {
+    let f = fixture(true);
+    let conn = hm::approval::open(&f.repo).unwrap();
+    conn.execute(
+        "INSERT INTO tasks (plan_id, key, state) VALUES ('p1', 'k', 'cancelled')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+             task_text, config_text, publish_json, approval_id, outcome, approved_commit,
+             created_at)
+         VALUES ('p1', 'k', 1, 'p1-k-1', ?1, 'abc', 't', '{}', '{}', 1, 'approved', ?2, 0)",
+        rusqlite::params![f.run_dir.to_str().unwrap().as_bytes(), f.approved],
+    )
+    .unwrap();
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let o = f.hm(extra);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("task k of p1 is cancelled; nothing was pushed"),
+            "{err}"
+        );
+    }
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
+    conn.execute("UPDATE tasks SET state = 'approved'", [])
+        .unwrap();
+    let o = f.hm(&["--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+}

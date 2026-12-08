@@ -440,6 +440,19 @@ fn cancel_of_a_running_task_is_refused() {
 }
 
 #[test]
+fn cancel_of_a_merged_task_is_refused() {
+    let fx = Fx::new();
+    fx.scenario();
+    let o = fx.hm(&["cancel", "p1", "a"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("task a is merged; it cannot be cancelled"),
+        "{o:?}"
+    );
+    assert_eq!(fx.state("p1", "a").0, "merged");
+}
+
+#[test]
 fn cancel_of_a_planned_task_marks_its_dependents() {
     let fx = Fx::new();
     fx.scenario();

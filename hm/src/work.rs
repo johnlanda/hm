@@ -514,6 +514,7 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str, plan: &Plan) -> R
     let was = match task_state(&tx, plan_id, key)?.as_deref() {
         None => bail!("{plan_id} has no task {key}"),
         Some("running") => bail!("task {key} is running; it cannot be cancelled"),
+        Some("merged") => bail!("task {key} is merged; it cannot be cancelled"),
         Some(s) => s.to_string(),
     };
     let mut moved = Vec::new();
@@ -984,6 +985,23 @@ mod tests {
                 Some("needs a, which was cancelled".into())
             )
         );
+    }
+
+    #[test]
+    fn cancel_refused_for_a_merged_task_and_changes_nothing() {
+        let (mut c, plan, _) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'merged', merge_commit = 'abc123' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        let err = cancel(&mut c, "p3", "a", &plan).unwrap_err();
+        assert_eq!(err.to_string(), "task a is merged; it cannot be cancelled");
+        assert_eq!(
+            pr_row(&c, "a"),
+            ("merged".into(), None, None, Some("abc123".into()))
+        );
+        assert_eq!(state(&c, "b"), ("planned".into(), None));
     }
 
     fn s(v: &[&str]) -> Vec<String> {

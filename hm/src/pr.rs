@@ -248,7 +248,27 @@ fn prepare(store: &Store, cfg: &Value) -> Result<(String, PrText)> {
 
 /// The title and body that `open_pull_request` would use. Touches nothing.
 pub fn dry_run(store: &Store, cfg: &Value) -> Result<PrText> {
-    Ok(prepare(store, cfg)?.1)
+    let (commit, text) = prepare(store, cfg)?;
+    refuse_protected(cfg, &commit)?;
+    Ok(text)
+}
+
+/// Refuse a commit that changes `.hm/` or a file the gate command names.
+fn refuse_protected(cfg: &Value, commit: &str) -> Result<()> {
+    let repo = Path::new(cfg_str(cfg, "repo")?);
+    let paths = crate::protected::touched(
+        repo,
+        cfg_str(cfg, "base_commit")?,
+        commit,
+        cfg_str(cfg, "gate")?,
+    )?;
+    if !paths.is_empty() {
+        bail!(
+            "the approved commit changes protected paths: {}; nothing was pushed",
+            paths.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Push the approved commit and open the pull request, once. Returns the
@@ -280,6 +300,7 @@ pub fn open_pull_request(
     if !store.gate_passed_commits(id)?.contains(&commit) {
         bail!("no passing gate is recorded for the approved commit {commit}");
     }
+    refuse_protected(cfg, &commit)?;
 
     let repo = Path::new(cfg_str(cfg, "repo")?);
     let branch = format!("hm/{id}");

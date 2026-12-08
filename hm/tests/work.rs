@@ -130,7 +130,8 @@ impl Setup {
                  echo \"$(ls \"$D/live\" | tr '\\n' ' ')\" >> \"$D/together\"\n\
                  [ -f \"$D/hold\" ] && case \"$t\" in *-a-1) while [ -f \"$D/hold\" ]; do sleep 0.1; done;; esac\n\
                  sleep {sleep}\n\
-                 echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
+                 echo work >> work.txt\ngit add work.txt\n\
+                 [ -f \"$D/protect\" ] && {{ mkdir -p .hm; echo x > .hm/x; git add .hm/x; }}\ngit commit -q -m work\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
@@ -812,6 +813,28 @@ fn a_stalled_thread_leaves_its_task_with_a_person_and_the_others_continue() {
         s.task(&id, "b"),
         ("needs_person".into(), Some("stalled".into()))
     );
+    assert_eq!(s.open_attempts(), 0);
+}
+
+#[test]
+fn a_thread_approved_with_a_change_to_dot_hm_goes_to_a_person() {
+    let s = Setup::new(&config(1, 1), 0, "-none-");
+    std::fs::write(s.p("protect"), "").unwrap();
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    let why = "approved commit changes protected paths: .hm/x";
+    assert_eq!(s.task(&id, "a"), ("needs_person".into(), Some(why.into())));
+    assert!(
+        f.err.contains(&format!("hm work: {id}-a-1: {why}")),
+        "{}",
+        f.err
+    );
+    let outcome: Option<String> = s
+        .db()
+        .query_row("SELECT outcome FROM attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(outcome.as_deref(), Some("approved"));
     assert_eq!(s.open_attempts(), 0);
 }
 

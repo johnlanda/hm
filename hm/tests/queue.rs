@@ -474,6 +474,29 @@ fn cancel_of_a_merged_task_is_refused() {
 }
 
 #[test]
+fn cancel_of_a_pr_open_task_is_a_request_and_shows_as_cancelling() {
+    let fx = Fx::new();
+    fx.scenario();
+    let url = "https://github.com/org/repo/pull/2";
+    assert_eq!(
+        fx.ok(&["cancel", "p1", "b"]),
+        format!("Cancel of b of p1 requested (it was pr_open); hm work closes {url} first.\n")
+    );
+    assert_eq!(fx.state("p1", "b").0, "cancelling");
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let b = &v["plans"][0]["tasks"][1];
+    assert_eq!(b["key"], "b");
+    assert_eq!(b["state"], "cancelling");
+    assert_eq!(b["waits_on"], url);
+    assert_eq!(b["pr_url"], url);
+    let o = fx.hm(&["cancel", "p1", "b"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("task b is already being cancelled"),
+        "{o:?}"
+    );
+}
+
+#[test]
 fn cancel_of_a_planned_task_leaves_its_dependents_planned_and_derives_why() {
     let fx = Fx::new();
     fx.scenario();

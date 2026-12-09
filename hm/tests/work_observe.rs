@@ -717,10 +717,15 @@ fn a_pull_request_that_fails_after_the_push_leaves_pushing_until_hm_pr_is_run_ag
     );
     assert_eq!(s.state("a"), "pushing");
     // A retry whose own push fails keeps the intent of the push already made.
-    let hook = s.p("remote.git/hooks/pre-receive");
-    script(&hook, "exit 1\n");
+    // The remote is made unavailable (the branch is already there, so a hook
+    // would be skipped).
+    std::fs::rename(s.p("remote.git"), s.p("remote.away")).unwrap();
     let o = s.pr_a();
     assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("git push failed"),
+        "{o:?}"
+    );
     assert_eq!(s.state("a"), "pushing");
     let o = s
         .hm(&["cancel", &s.id, "a", "--repo"])
@@ -728,7 +733,7 @@ fn a_pull_request_that_fails_after_the_push_leaves_pushing_until_hm_pr_is_run_ag
         .output()
         .unwrap();
     assert!(!o.status.success(), "{o:?}");
-    std::fs::remove_file(&hook).unwrap();
+    std::fs::rename(s.p("remote.away"), s.p("remote.git")).unwrap();
     std::fs::remove_file(s.p("createfail")).unwrap();
     let o = s.pr_a();
     assert!(o.status.success(), "{o:?}");

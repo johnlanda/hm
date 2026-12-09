@@ -581,31 +581,7 @@ pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(Strin
         return Ok(None);
     };
     let tx = immediate(conn)?;
-    let owner = {
-        let mut stmt = tx.prepare(
-            "SELECT t.plan_id, t.key, t.state, a.run_dir
-             FROM attempts a JOIN tasks t ON t.plan_id = a.plan_id AND t.key = a.key
-             ORDER BY a.id DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                PathBuf::from(OsString::from_vec(r.get(3)?)),
-            ))
-        })?;
-        let mut found = None;
-        for row in rows {
-            let row = row?;
-            if std::fs::canonicalize(&row.3).ok().as_ref() == Some(&want) {
-                found = Some(row);
-                break;
-            }
-        }
-        found
-    };
-    if let Some((plan_id, key, state, _)) = owner {
+    if let Some((plan_id, key, state)) = task_of_run(&tx, run_dir)? {
         match state.as_str() {
             "cancelled" => bail!("task {key} of {plan_id} is cancelled; nothing was pushed"),
             "cancelling" => {

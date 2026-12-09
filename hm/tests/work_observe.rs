@@ -119,6 +119,7 @@ impl Setup {
              \"pr create\") if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
              else echo https://github.com/org/repo/pull/1; fi;;\n\
              \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
+             \"pr close\") [ -f \"$d/closefail\" ] && exit 1; exit 0;;\n\
              *) exit 9;;\nesac\n",
         );
         let path = format!(
@@ -281,6 +282,26 @@ impl Setup {
         );
         let o = self.by_hand("pr", "a");
         assert_eq!(String::from_utf8_lossy(&o.stdout).lines().next(), Some(URL));
+    }
+
+    /// `hm cancel` on task a, which has an open pull request.
+    fn cancel_a(&self) {
+        let o = self
+            .hm(&["cancel", &self.id, "a", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    /// The `gh pr close` calls made so far.
+    fn closes(&self) -> Vec<String> {
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("pr close "))
+            .map(String::from)
+            .collect()
     }
 
     /// Merge the pull request of task a on `origin` as a merge commit.
@@ -710,4 +731,121 @@ fn watch_exits_as_usual_when_every_task_needs_a_person() {
     let mut out = String::new();
     std::io::Read::read_to_string(&mut w.stdout.take().unwrap(), &mut out).unwrap();
     assert!(out.contains("a  needs_person"), "{out}");
+}
+
+#[test]
+fn a_cancelling_task_with_an_open_pull_request_has_it_closed_and_is_cancelled() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.cancel_a();
+    assert_eq!(s.state("a"), "cancelling");
+    // A close that fails changes nothing and is tried again.
+    std::fs::write(s.p("closefail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(
+        s.task("a"),
+        ("cancelling".into(), None, Some(URL.into()), None)
+    );
+    assert!(s.work().ok);
+    let failed = s.closes();
+    assert!(failed.len() >= 2, "{failed:?}");
+    assert!(failed.iter().all(|c| *c == format!("pr close {URL}")));
+    assert_eq!(s.state("a"), "cancelling");
+    std::fs::remove_file(s.p("closefail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.closes().len(), failed.len() + 1);
+    assert_eq!(
+        s.task("a"),
+        ("cancelled".into(), None, Some(URL.into()), None)
+    );
+    assert_eq!(s.started().len(), 1);
+}
+
+#[test]
+fn a_cancelling_task_whose_pull_request_was_merged_is_merged_and_nothing_is_closed() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.cancel_a();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("merged".into(), None, Some(URL.into()), Some(merge))
+    );
+    assert!(s.closes().is_empty());
+    assert_eq!(s.started(), [s.thread("a"), s.thread("b")]);
+}
+
+#[test]
+fn a_cancelling_task_whose_pull_request_was_closed_is_cancelled() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("CLOSED", "main", &head, None);
+    s.cancel_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    assert!(s.closes().is_empty());
+}
+
+#[test]
+fn a_cancelled_task_with_a_pull_request_is_only_changed_by_a_merge() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.cancel_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    assert_eq!(s.closes().len(), 1);
+    for state in ["OPEN", "CLOSED"] {
+        s.view(state, "main", &head, None);
+        assert!(s.work().ok);
+        assert_eq!(s.state("a"), "cancelled", "{state}");
+    }
+    assert_eq!(s.closes().len(), 1);
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    assert!(s.work().ok);
+    assert_eq!(
+        s.task("a"),
+        ("merged".into(), None, Some(URL.into()), Some(merge))
+    );
+}
+
+#[test]
+fn watch_stays_up_for_a_cancelling_task_and_exits_once_it_is_cancelled() {
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.cancel_a();
+    let mut w = s
+        .watch()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = w.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= until {
+            w.kill().unwrap();
+            w.wait().unwrap();
+            panic!("watch did not exit");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status:?}");
+    assert_eq!(s.state("a"), "cancelled");
 }

@@ -580,11 +580,12 @@ impl Supervisor {
         Ok(None)
     }
 
-    /// Whether a task of this plan is `approved` or `pr_open` in the database.
+    /// Whether a task of this plan is `approved`, `pr_open` or `cancelling`
+    /// in the database.
     fn pr_may_merge(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
-             AND state IN ('approved', 'pr_open'))",
+             AND state IN ('approved', 'pr_open', 'cancelling'))",
             [&self.plan_id],
             |r| r.get(0),
         )?)
@@ -680,11 +681,25 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             },
             None => continue,
         };
-        let Some(seen) = look(&gh, repo, &url, &dest, &t.approved_commit) else {
+        let cancelling = t.state == "cancelling";
+        let Some(mut seen) = look(&gh, repo, &url, &dest, &t.approved_commit, cancelling) else {
             continue;
         };
+        if t.state == "cancelled" && !matches!(seen, Observation::Merged { .. }) {
+            // Only a merge is recorded for a cancelled task; nothing is closed.
+            continue;
+        }
+        if cancelling && seen == Observation::PrOpen {
+            // A requested cancel: close the pull request first. A failure
+            // changes nothing and is tried again on the next pass.
+            if !close(&gh, repo, &url) {
+                continue;
+            }
+            seen = Observation::Closed;
+        }
         let (state, reason, commit) = match &seen {
             Observation::PrOpen => ("pr_open", None, None),
+            Observation::Closed => ("cancelled", None, None),
             Observation::Merged { commit } => ("merged", None, Some(commit)),
             Observation::NeedsPerson { reason } => ("needs_person", Some(reason), None),
         };
@@ -730,13 +745,34 @@ fn recorded_pull_request(t: &work::Observed) -> Option<String> {
     }
 }
 
-/// What `gh pr view` says about `url`, or `None` when it cannot say.
+/// Run `gh pr close` on `url`; whether it exited 0.
+fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "close", url]).current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    match proc::run(cmd, GH_LIMIT) {
+        Ok(d) if d.success() => true,
+        Ok(d) => {
+            eprintln!("hm work: gh pr close {url} failed: {}", d.stderr.trim());
+            false
+        }
+        Err(e) => {
+            eprintln!("hm work: gh pr close {url}: {e:#}");
+            false
+        }
+    }
+}
+
+/// What `gh pr view` says about `url`, or `None` when it cannot say. With
+/// `closing`, a pull request closed without a merge and otherwise as expected
+/// is `Closed`, not a matter for a person.
 fn look(
     gh: &OsString,
     repo: &Path,
     url: &str,
     dest: &Destination,
     approved: &str,
+    closing: bool,
 ) -> Option<Observation> {
     let mut cmd = Command::new(gh);
     cmd.args(["pr", "view", url, "--json"])
@@ -780,6 +816,9 @@ fn look(
     }
     if base != dest.branch {
         problems.push(format!("its base branch is {base}, not {}", dest.branch));
+    }
+    if closing && state == "CLOSED" && problems.len() == 1 {
+        return Some(Observation::Closed);
     }
     if !problems.is_empty() {
         return Some(Observation::NeedsPerson {

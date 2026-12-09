@@ -443,7 +443,18 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
     work::ensure_tasks(&mut conn, plan_id, &plan)?;
     // What changed is reported by the cancelling transaction itself.
     let done = work::cancel(&mut conn, plan_id, key)?;
-    let mut out = format!("Cancelled {key} of {plan_id} (it was {}).\n", done.was);
+    let mut out = match (&done.pr_url, done.pending) {
+        (Some(url), true) => format!(
+            "Cancel of {key} of {plan_id} requested (it was {}); hm work closes {url} first.\n",
+            done.was
+        ),
+        _ => format!("Cancelled {key} of {plan_id} (it was {}).\n", done.was),
+    };
+    let word = if done.pending {
+        "cancelling"
+    } else {
+        "cancelled"
+    };
     let rows = work::task_rows(&conn, plan_id, &plan)?;
     for t in plan
         .tasks
@@ -452,7 +463,7 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
     {
         if rows.iter().any(|r| r.key == t.key && r.state == "planned") {
             out.push_str(&format!(
-                "{} cannot start: needs {key}, which is cancelled\n",
+                "{} cannot start: needs {key}, which is {word}\n",
                 t.key
             ));
         }

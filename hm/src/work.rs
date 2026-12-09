@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     plan_id      TEXT NOT NULL,
     key          TEXT NOT NULL,
     state        TEXT NOT NULL CHECK (state IN
-        ('planned','running','approved','pr_open','merged','needs_person','cancelled')),
+        ('planned','running','approved','pr_open','merged','needs_person','cancelling','cancelled')),
     reason       TEXT,
     pr_url       TEXT,
     merge_commit TEXT,
@@ -70,7 +70,38 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
+    if !tasks_name_cancelling(conn)? {
+        let tx = immediate(conn)?;
+        // Looked at again under the write lock.
+        if !tasks_name_cancelling(&tx)? {
+            let create = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS attempts")
+                .next()
+                .unwrap_or_default();
+            tx.execute_batch("ALTER TABLE tasks RENAME TO tasks_old")?;
+            tx.execute_batch(create)?;
+            tx.execute_batch(
+                "INSERT INTO tasks (plan_id, key, state, reason, pr_url, merge_commit)
+                 SELECT plan_id, key, state, reason, pr_url, merge_commit FROM tasks_old;
+                 DROP TABLE tasks_old;",
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
+}
+
+/// Whether the stored definition of `tasks` names `cancelling`; true when
+/// there is no such table.
+fn tasks_name_cancelling(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sql.is_none_or(|s| s.contains("cancelling")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,8 +439,8 @@ pub struct Observed {
     pub publish_json: String,
 }
 
-/// Every task of every plan in `approved`, `pr_open`, `merged` or
-/// `needs_person` with the newest approved attempt it has; a task without one
+/// Every task of every plan in `approved`, `pr_open`, `merged`, `needs_person`
+/// or `cancelling`, or `cancelled` with a pull request, with the newest approved attempt it has; a task without one
 /// is left out.
 pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let mut stmt = conn.prepare(
@@ -421,7 +452,8 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
           AND a.number = (SELECT MAX(b.number) FROM attempts b
                           WHERE b.plan_id = t.plan_id AND b.key = t.key
                             AND b.outcome = 'approved')
-         WHERE t.state IN ('approved', 'pr_open', 'merged', 'needs_person')
+         WHERE (t.state IN ('approved', 'pr_open', 'merged', 'needs_person', 'cancelling')
+                OR (t.state = 'cancelled' AND t.pr_url IS NOT NULL))
          ORDER BY t.plan_id, t.key",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -490,12 +522,19 @@ pub fn task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<(String, 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
     PrOpen,
-    Merged { commit: String },
-    NeedsPerson { reason: String },
+    Merged {
+        commit: String,
+    },
+    /// Closed without a merge, as a requested cancel wants it.
+    Closed,
+    NeedsPerson {
+        reason: String,
+    },
 }
 
 /// Store the pull request's URL on a task and move it as `seen`. Only a task
-/// in `approved`, `pr_open`, `merged` or `needs_person` moves; a merge commit
+/// in `approved`, `pr_open`, `merged`, `needs_person`, `cancelling` or
+/// `cancelled` moves; a merge commit
 /// is kept only while the task is `merged`.
 pub fn observed(
     conn: &mut Connection,
@@ -506,13 +545,14 @@ pub fn observed(
 ) -> Result<()> {
     let tx = immediate(conn)?;
     match task_state(&tx, plan_id, key)?.as_deref() {
-        Some("approved" | "pr_open" | "merged" | "needs_person") => {}
+        Some("approved" | "pr_open" | "merged" | "needs_person" | "cancelling" | "cancelled") => {}
         Some(s) => bail!("task {key} is {s}, which has no pull request to observe"),
         None => bail!("{plan_id} has no task {key}"),
     }
     let (state, reason, commit) = match seen {
         Observation::PrOpen => ("pr_open", None, None),
         Observation::Merged { commit } => ("merged", None, Some(commit.as_str())),
+        Observation::Closed => ("cancelled", None, None),
         Observation::NeedsPerson { reason } => ("needs_person", Some(reason.as_str()), None),
     };
     tx.execute(
@@ -545,20 +585,37 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancell
         None => bail!("{plan_id} has no task {key}"),
         Some("running") => bail!("task {key} is running; it cannot be cancelled"),
         Some("merged") => bail!("task {key} is merged; it cannot be cancelled"),
+        Some("cancelling") => bail!("task {key} is already being cancelled"),
         Some(s) => s.to_string(),
     };
+    // Pushed work is cancelled by a request: `hm work` closes the pull
+    // request first.
+    let pending = was == "pr_open";
+    let to = if pending { "cancelling" } else { "cancelled" };
     tx.execute(
-        "UPDATE tasks SET state = 'cancelled', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        "UPDATE tasks SET state = ?3, reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key, to],
+    )?;
+    let pr_url = tx.query_row(
+        "SELECT pr_url FROM tasks WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key],
+        |r| r.get(0),
     )?;
     tx.commit()?;
-    Ok(Cancelled { was })
+    Ok(Cancelled {
+        was,
+        pending,
+        pr_url,
+    })
 }
 
-/// What one `cancel` changed: the state the task was in.
+/// What one `cancel` changed: the state the task was in, whether the cancel
+/// is only requested (`cancelling`) and the pull request's URL, if stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancelled {
     pub was: String,
+    pub pending: bool,
+    pub pr_url: Option<String>,
 }
 
 /// Why a planned task cannot start because of its `needs`: the first needed
@@ -1036,6 +1093,75 @@ mod tests {
             r.waiting,
             vec![("b".to_string(), "needs a, which is cancelled".to_string())]
         );
+    }
+
+    #[test]
+    fn cancel_of_a_pr_open_task_is_a_request_and_a_second_is_refused() {
+        let (mut c, _, _) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'pr_open', pr_url = 'https://x/pr/1' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        let done = cancel(&mut c, "p3", "a").unwrap();
+        assert!(done.pending);
+        assert_eq!(done.was, "pr_open");
+        assert_eq!(
+            pr_row(&c, "a"),
+            (
+                "cancelling".into(),
+                None,
+                Some("https://x/pr/1".into()),
+                None
+            )
+        );
+        let err = cancel(&mut c, "p3", "a").unwrap_err();
+        assert_eq!(err.to_string(), "task a is already being cancelled");
+    }
+
+    #[test]
+    fn migrate_rebuilds_an_old_tasks_table_once() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE tasks (
+                plan_id TEXT NOT NULL, key TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN
+                  ('planned','running','approved','pr_open','merged','needs_person','cancelled')),
+                reason TEXT, pr_url TEXT, merge_commit TEXT,
+                PRIMARY KEY (plan_id, key));
+             INSERT INTO tasks VALUES ('p','a','pr_open',NULL,'u',NULL),
+                                      ('p','b','merged',NULL,'v','abc'),
+                                      ('p','c','cancelled','why',NULL,NULL);",
+        )
+        .unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        assert!(
+            c.execute("UPDATE tasks SET state = 'cancelling' WHERE key = 'a'", [])
+                .is_err()
+        );
+        migrate(&mut c).unwrap();
+        let dump = |c: &Connection| -> Vec<String> {
+            let mut st = c
+                .prepare(
+                    "SELECT plan_id||key||state||ifnull(reason,'-')||ifnull(pr_url,'-')
+                            ||ifnull(merge_commit,'-') FROM tasks ORDER BY key",
+                )
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let before = dump(&c);
+        assert_eq!(
+            before,
+            vec!["papr_open-u-", "pbmerged-vabc", "pccancelledwhy--"]
+        );
+        c.execute("UPDATE tasks SET state = 'cancelling' WHERE key = 'a'", [])
+            .unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(dump(&c)[0], "pacancelling-u-");
+        assert_eq!(dump(&c)[1..], before[1..]);
     }
 
     #[test]

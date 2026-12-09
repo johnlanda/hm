@@ -437,6 +437,24 @@ pub struct Observed {
     pub run_dir: PathBuf,
     pub approved_commit: String,
     pub publish_json: String,
+    /// The configuration the attempt ran under.
+    pub config_text: String,
+}
+
+/// Store `reason` on a task that is still `approved`; whether it was.
+pub fn set_reason_if_approved(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    reason: &str,
+) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET reason = ?3 WHERE plan_id = ?1 AND key = ?2 AND state = 'approved'",
+        params![plan_id, key, reason],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
 }
 
 /// Every task of every plan in `approved`, `pr_open`, `merged`, `needs_person`
@@ -445,7 +463,8 @@ pub struct Observed {
 pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let mut stmt = conn.prepare(
         "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
-                a.thread_id, a.run_dir, a.approved_commit, a.publish_json
+                a.thread_id, a.run_dir, a.approved_commit, a.publish_json,
+                a.config_text
          FROM tasks t JOIN attempts a
            ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
           AND a.approved_commit IS NOT NULL
@@ -468,6 +487,7 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
             run_dir: PathBuf::from(OsString::from_vec(r.get(7)?)),
             approved_commit: r.get(8)?,
             publish_json: r.get(9)?,
+            config_text: r.get(10)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

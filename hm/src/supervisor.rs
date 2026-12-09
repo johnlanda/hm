@@ -6,8 +6,9 @@
 //! sequences them and runs children. An attempt is recorded before its child
 //! exists, with everything needed to start it, so a supervisor that dies leaves
 //! children running and the next one adopts them. It ends a task at `approved`
-//! or `needs_person`; it opens and cleans no pull request. It only observes
-//! them (`observe`): people run `hm pr` and merge.
+//! or `needs_person`; it cleans no pull request and merges none. It observes
+//! them (`observe`) and, when the recorded configuration has `publish.auto`,
+//! runs `hm pr` for an approved task (`publish`); people merge.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -41,6 +42,8 @@ const TICK: Duration = Duration::from_millis(50);
 const MAX_FAILED_EXITS: u32 = 2;
 const FETCH_LIMIT: Duration = Duration::from_secs(300);
 const GH_LIMIT: Duration = Duration::from_secs(60);
+/// How long one `hm pr` run by the supervisor may take.
+const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
 /// Where a fetch lands: a ref only the supervisor writes.
 const FETCH_REF: &str = "refs/hm/work-fetch";
 
@@ -171,6 +174,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         // Also after reconciling and after each wake-up: a thread that
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
+        sup.publish()?;
         sup.dispatch()?;
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
             break;
@@ -363,6 +367,60 @@ impl Supervisor {
                 .ok_or_else(|| anyhow!("no task {key}"))?;
             self.start_task(&snap, &rows, task)?;
         }
+    }
+
+    /// Open the pull request of each task of this plan that is `approved`
+    /// with no reason, or `pushing`, when the configuration its approved
+    /// attempt recorded has `publish.auto`: `hm pr` is run for it, one task at
+    /// a time in plan order. A failure that leaves the task `approved` is
+    /// stored as its reason and not tried again; a `pushing` task is tried
+    /// again on the next pass. A halted supervisor publishes nothing.
+    fn publish(&mut self) -> Result<()> {
+        // The approval is verified before anything is read from the plan, and
+        // again before each `hm pr`; a failure halts as it does in `dispatch`.
+        if self.halted.is_some() || self.verify_or_halt().is_none() {
+            return Ok(());
+        }
+        let plan = plan::load_stored(&self.plan_id, &self.repo)?;
+        let mut tasks = work::observable(&self.conn)?;
+        tasks.retain(|t| t.plan_id == self.plan_id);
+        for task in &plan.tasks {
+            let Some(t) = tasks.iter().find(|t| t.key == task.key) else {
+                continue;
+            };
+            let waiting = (t.state == "approved" && t.reason.is_none()) || t.state == "pushing";
+            let auto = Config::parse(&t.config_text, "the recorded configuration")
+                .ok()
+                .and_then(|c| c.publish)
+                .is_some_and(|p| p.auto);
+            if !waiting || !auto {
+                continue;
+            }
+            if self.verify_or_halt().is_none() {
+                return Ok(());
+            }
+            let mut cmd = Command::new(&self.exe);
+            cmd.arg("pr").arg("--run-dir").arg(&t.run_dir);
+            git::clear_repo_env(&mut cmd);
+            let why = match proc::run(cmd, PUBLISH_LIMIT) {
+                Ok(d) if d.success() => {
+                    eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
+                    continue;
+                }
+                Ok(d) if d.timed_out => format!("hm pr ran longer than {PUBLISH_LIMIT:?}"),
+                Ok(d) => d
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| "hm pr failed".to_string(), |l| l.trim().to_string()),
+                Err(e) => format!("{e:#}"),
+            };
+            eprintln!("hm work: {} of {}: publish failed: {why}", t.key, t.plan_id);
+            let reason = format!("publish failed: {why}");
+            work::set_reason_if_approved(&mut self.conn, &t.plan_id, &t.key, &reason)?;
+        }
+        Ok(())
     }
 
     /// Verify the selected plan's approval. A failure stops all dispatching

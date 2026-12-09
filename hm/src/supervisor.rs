@@ -376,7 +376,9 @@ impl Supervisor {
     /// stored as its reason and not tried again; a `pushing` task is tried
     /// again on the next pass. A halted supervisor publishes nothing.
     fn publish(&mut self) -> Result<()> {
-        if self.halted.is_some() {
+        // The approval is verified before anything is read from the plan, and
+        // again before each `hm pr`; a failure halts as it does in `dispatch`.
+        if self.halted.is_some() || self.verify_or_halt().is_none() {
             return Ok(());
         }
         let plan = plan::load_stored(&self.plan_id, &self.repo)?;
@@ -393,6 +395,9 @@ impl Supervisor {
                 .is_some_and(|p| p.auto);
             if !waiting || !auto {
                 continue;
+            }
+            if self.verify_or_halt().is_none() {
+                return Ok(());
             }
             let mut cmd = Command::new(&self.exe);
             cmd.arg("pr").arg("--run-dir").arg(&t.run_dir);

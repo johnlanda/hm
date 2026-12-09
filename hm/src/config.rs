@@ -57,6 +57,9 @@ pub struct Publish {
     pub remote: String,
     pub branch: String,
     /// Whether `hm work` opens the pull request of an approved task itself.
+    /// Left out of the rendering when false, so the configuration hash of an
+    /// approved plan from before this key existed does not change.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
 }
 
@@ -705,7 +708,9 @@ publish:
         assert!(c.render().unwrap().contains("auto: true"));
         assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
         c.publish.as_mut().unwrap().auto = false;
-        assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
+        let text = c.render().unwrap();
+        assert!(!text.contains("auto"), "{text}");
+        assert_eq!(parse(&text).unwrap(), c);
     }
 
     #[test]

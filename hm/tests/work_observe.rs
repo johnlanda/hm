@@ -74,6 +74,12 @@ impl Setup {
     /// As `new`, with the builders of threads `-a-1` and `-c-1` waiting while
     /// the file `hold-a` or `hold-c` exists.
     fn with_plan(tasks: &[(&str, &str)]) -> Setup {
+        Setup::with_config(tasks, CONFIG)
+    }
+
+    /// As `with_plan`, with the repository's configuration `config`, which
+    /// the plan is approved under.
+    fn with_config(tasks: &[(&str, &str)], config: &str) -> Setup {
         let root = TempDir::new("observe");
         let repo = root.0.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -89,7 +95,7 @@ impl Setup {
         );
         git(&repo, &["push", "-q", "origin", "main"]);
         std::fs::create_dir_all(repo.join(".hm")).unwrap();
-        std::fs::write(repo.join(".hm/config.yaml"), CONFIG).unwrap();
+        std::fs::write(repo.join(".hm/config.yaml"), config).unwrap();
         let bin = root.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let d = root.0.display();
@@ -957,4 +963,88 @@ fn watch_stays_up_for_a_cancelling_task_and_exits_once_it_is_cancelled() {
     assert!(status.success(), "{status:?}");
     assert_eq!(s.state("a"), "cancelled");
     assert_eq!(s.closes().len(), 3);
+}
+
+const AUTO: &str = "version: 1\ngate: \"true\"\nthread:\n  rounds: 3\nwork:\n  max_parallel: 2\n\
+                    publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n  auto: true\n";
+
+impl Setup {
+    /// The `gh pr create` calls made so far.
+    fn creates(&self) -> usize {
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("pr create"))
+            .count()
+    }
+}
+
+#[test]
+fn publish_auto_opens_the_request_in_one_run() {
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], AUTO);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(
+        w.err
+            .contains(&format!("hm work: a of {} is pr_open", s.id)),
+        "{}",
+        w.err
+    );
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+    assert_eq!(s.creates(), 1);
+}
+
+#[test]
+fn without_publish_auto_the_task_stays_approved() {
+    let off = CONFIG.replace("branch: main\n", "branch: main\n  auto: false\n");
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], &off);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("a"), ("approved".into(), None, None, None));
+    assert_eq!(s.creates(), 0);
+}
+
+#[test]
+fn a_create_that_fails_after_the_push_is_finished_by_the_next_run() {
+    let s = Setup::with_config(&[("a", "")], AUTO);
+    std::fs::write(s.p("createfail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pushing");
+    std::fs::remove_file(s.p("createfail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+}
+
+#[test]
+fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
+    let s = Setup::with_config(&[("a", "")], AUTO);
+    let pushes = s.p("pushes");
+    script(
+        &s.p("remote.git/hooks/pre-receive"),
+        &format!("echo x >> {}\nexit 1\n", pushes.display()),
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, url, _) = s.task("a");
+    assert_eq!((state.as_str(), url), ("approved", None));
+    assert!(
+        reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("publish failed:"),
+        "{reason:?}"
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "approved");
+    assert_eq!(std::fs::read_to_string(&pushes).unwrap().lines().count(), 1);
+    assert_eq!(s.creates(), 0);
 }

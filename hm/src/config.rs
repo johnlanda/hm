@@ -56,6 +56,8 @@ pub struct Publish {
     pub repo: String,
     pub remote: String,
     pub branch: String,
+    /// Whether `hm work` opens the pull request of an approved task itself.
+    pub auto: bool,
 }
 
 impl Default for ThreadLimits {
@@ -148,6 +150,19 @@ impl<'a> Table<'a> {
             Some(Value::String(s)) => Ok(Some(s.clone())),
             Some(other) => bail!(
                 "{}: {}: must be a string, not {}",
+                self.source,
+                self.key(name),
+                describe(other)
+            ),
+        }
+    }
+
+    fn boolean(&self, name: &str) -> Result<Option<bool>> {
+        match self.get(name)? {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(other) => bail!(
+                "{}: {}: must be true or false, not {}",
                 self.source,
                 self.key(name),
                 describe(other)
@@ -356,13 +371,14 @@ impl Config {
         let publish = match top.get("publish")? {
             None => None,
             Some(v) => {
-                let p = Table::new(source, "publish", v, &["repo", "remote", "branch"])?;
+                let p = Table::new(source, "publish", v, &["repo", "remote", "branch", "auto"])?;
                 Some(Publish {
                     repo: p
                         .string("repo")?
                         .ok_or_else(|| anyhow!("{source}: publish.repo: is required"))?,
                     remote: p.string("remote")?.unwrap_or_else(|| "origin".to_string()),
                     branch: p.string("branch")?.unwrap_or_else(|| "main".to_string()),
+                    auto: p.boolean("auto")?.unwrap_or(false),
                 })
             }
         };
@@ -480,7 +496,8 @@ publish:
             Some(Publish {
                 repo: "owner/name".into(),
                 remote: "origin".into(),
-                branch: "main".into()
+                branch: "main".into(),
+                auto: false
             })
         );
     }
@@ -650,6 +667,7 @@ publish:
             repo: "a/b".into(),
             remote: "up".into(),
             branch: "dev".into(),
+            auto: true,
         });
         assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
         // Every default is written out.
@@ -659,6 +677,35 @@ publish:
             parse(&Config::new("true").render().unwrap()).unwrap().gate,
             "true"
         );
+    }
+
+    #[test]
+    fn publish_auto_defaults_to_false_and_must_be_a_boolean() {
+        let text = |auto: &str| format!("version: 1\ngate: g\npublish:\n  repo: a/b\n{auto}");
+        assert!(!parse(&text("")).unwrap().publish.unwrap().auto);
+        assert!(
+            parse(&text("  auto: true\n"))
+                .unwrap()
+                .publish
+                .unwrap()
+                .auto
+        );
+        assert!(
+            !parse(&text("  auto: false\n"))
+                .unwrap()
+                .publish
+                .unwrap()
+                .auto
+        );
+        for bad in ["'true'", "1", "yes_please"] {
+            let e = err(&text(&format!("  auto: {bad}\n")));
+            assert!(e.contains("publish.auto"), "{e}");
+        }
+        let mut c = parse(&text("  auto: true\n")).unwrap();
+        assert!(c.render().unwrap().contains("auto: true"));
+        assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
+        c.publish.as_mut().unwrap().auto = false;
+        assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
     }
 
     #[test]

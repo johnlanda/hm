@@ -738,6 +738,7 @@ fn init(opts: &Options, repo: PathBuf) -> Result<ExitCode> {
                     .cloned()
                     .unwrap_or_else(|| "origin".into()),
                 branch: opts.get("branch").cloned().unwrap_or_else(|| "main".into()),
+                auto: false,
             })
         }
         None if opts.contains_key("remote") || opts.contains_key("branch") => {

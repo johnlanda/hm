@@ -278,6 +278,7 @@ mod push_url_tests {
             repo: "o/r".into(),
             remote: "origin".into(),
             branch: "main".into(),
+            auto: false,
         }
     }
 

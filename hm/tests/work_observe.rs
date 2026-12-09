@@ -748,9 +748,11 @@ fn a_cancelling_task_with_an_open_pull_request_has_it_closed_and_is_cancelled() 
         s.task("a"),
         ("cancelling".into(), None, Some(URL.into()), None)
     );
+    let first = s.closes().len();
+    assert!(first >= 1);
     assert!(s.work().ok);
     let failed = s.closes();
-    assert!(failed.len() >= 2, "{failed:?}");
+    assert!(failed.len() > first, "{failed:?}");
     assert!(failed.iter().all(|c| *c == format!("pr close {URL}")));
     assert_eq!(s.state("a"), "cancelling");
     std::fs::remove_file(s.p("closefail")).unwrap();

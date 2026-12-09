@@ -298,11 +298,30 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             }
         }
         listed.extend(db_rows.into_iter().map(|r| (None, r)));
+        let states: HashMap<&str, &str> = listed
+            .iter()
+            .map(|(_, (r, _))| (r.key.as_str(), r.state.as_str()))
+            .collect();
+        // A planned task waits on a needed task that is not merged: derived
+        // from the plan and the states, never stored.
+        let needs_of = |key: &str| {
+            let p = loaded.as_ref().ok()?;
+            Some(&p.tasks.iter().find(|t| t.key == key)?.needs)
+        };
+        let waits: Vec<Option<String>> = listed
+            .iter()
+            .map(|(_, (row, pr_url))| match needs_of(&row.key) {
+                Some(needs) if row.state == "planned" => {
+                    work::blocked_by_needs(needs, |k| states.get(k).copied())
+                }
+                _ => row.reason.clone().or_else(|| pr_url.clone()),
+            })
+            .collect();
 
         let tasks = listed
             .into_iter()
-            .map(|(title, (row, pr_url))| {
-                let waits_on = row.reason.clone().or_else(|| pr_url.clone());
+            .zip(waits)
+            .map(|((title, (row, pr_url)), waits_on)| {
                 let attempt = snap.last.get(&(id.clone(), row.key.clone()));
                 let dir = attempt.map(|(thread, recorded, _)| {
                     let moved = run_root.map(|r| r.join(thread));
@@ -423,12 +442,20 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
     // A plan that has not been run has no rows yet.
     work::ensure_tasks(&mut conn, plan_id, &plan)?;
     // What changed is reported by the cancelling transaction itself.
-    let done = work::cancel(&mut conn, plan_id, key, &plan)?;
+    let done = work::cancel(&mut conn, plan_id, key)?;
     let mut out = format!("Cancelled {key} of {plan_id} (it was {}).\n", done.was);
-    for k in &done.moved {
-        out.push_str(&format!(
-            "{k} now needs a person: needs {key}, which was cancelled\n"
-        ));
+    let rows = work::task_rows(&conn, plan_id, &plan)?;
+    for t in plan
+        .tasks
+        .iter()
+        .filter(|t| t.needs.iter().any(|n| n == key))
+    {
+        if rows.iter().any(|r| r.key == t.key && r.state == "planned") {
+            out.push_str(&format!(
+                "{} cannot start: needs {key}, which is cancelled\n",
+                t.key
+            ));
+        }
     }
     Ok(out)
 }

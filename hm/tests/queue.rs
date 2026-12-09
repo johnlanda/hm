@@ -284,15 +284,15 @@ p1  approved
   a  merged  https://github.com/org/repo/pull/1
   b  pr_open  https://github.com/org/repo/pull/2
   c  needs_person  stalled  blocking per round: 2, 1
-  d  planned
+  d  planned  needs c, which is needs_person
   e  planned
-  f  planned
+  f  planned  needs e, which is planned
   g  cancelled
   h  running
   i  approved
 p2  not approved
   x  planned
-  y  planned
+  y  planned  needs x, which is planned
 p3  CHANGED since it was approved: it will not run
   k  planned
 ";
@@ -368,8 +368,29 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(tasks[7]["thread"], "p1-h-1");
     assert_eq!(tasks[7]["run_dir"], run_dir("p1-h-1"));
     assert_eq!(tasks[7]["blocking_per_round"], Value::Null);
-    assert_eq!(tasks[3]["waits_on"], Value::Null);
+    // A planned task waits on a needed task that is not merged; with no
+    // needs it waits on nothing.
+    assert_eq!(tasks[3]["waits_on"], "needs c, which is needs_person");
     assert_eq!(tasks[4]["waits_on"], Value::Null);
+    assert_eq!(tasks[5]["waits_on"], "needs e, which is planned");
+}
+
+#[test]
+fn a_planned_task_waits_on_a_running_need() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    fx.record(&id, "a");
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["waits_on"], Value::Null);
+    assert_eq!(tasks[1]["waits_on"], "needs a, which is running");
 }
 
 /// The `cleaned` field of task `key` of p1.
@@ -453,26 +474,25 @@ fn cancel_of_a_merged_task_is_refused() {
 }
 
 #[test]
-fn cancel_of_a_planned_task_marks_its_dependents() {
+fn cancel_of_a_planned_task_leaves_its_dependents_planned_and_derives_why() {
     let fx = Fx::new();
     fx.scenario();
     assert_eq!(
         fx.ok(&["cancel", "p1", "e"]),
         "Cancelled e of p1 (it was planned).\n\
-         f now needs a person: needs e, which was cancelled\n"
+         f cannot start: needs e, which is cancelled\n"
     );
     assert_eq!(fx.state("p1", "e"), ("cancelled".into(), None));
-    assert_eq!(
-        fx.state("p1", "f"),
-        (
-            "needs_person".into(),
-            Some("needs e, which was cancelled".into())
-        )
-    );
+    assert_eq!(fx.state("p1", "f"), ("planned".into(), None));
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let f = &v["plans"][0]["tasks"][5];
+    assert_eq!(f["key"], "f");
+    assert_eq!(f["state"], "planned");
+    assert_eq!(f["waits_on"], "needs e, which is cancelled");
     let queue = fx.ok(&["queue"]);
     assert!(queue.contains("  e  cancelled\n"), "{queue}");
     assert!(
-        queue.contains("  f  needs_person  needs e, which was cancelled\n"),
+        queue.contains("  f  planned  needs e, which is cancelled\n"),
         "{queue}"
     );
 }
@@ -527,11 +547,11 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
     let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
     assert_eq!(
         fx.ok(&["queue"]),
-        format!("{id}  not approved\n  a  planned\n  b  planned\n")
+        format!("{id}  not approved\n  a  planned\n  b  planned  needs a, which is planned\n")
     );
     assert_eq!(
         fx.ok(&["cancel", &id, "a"]),
-        "Cancelled a of p1 (it was planned).\nb now needs a person: needs a, which was cancelled\n"
+        "Cancelled a of p1 (it was planned).\nb cannot start: needs a, which is cancelled\n"
     );
     assert_eq!(fx.state(&id, "a").0, "cancelled");
 }
@@ -633,7 +653,10 @@ fn what_a_task_waits_on_does_not_depend_on_the_plan() {
     fx.ok(&["plan", "approve", &id]);
     let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
     std::fs::write(&stored, plan_text(&[("a", &[]), ("b", &["a"])])).unwrap();
-    assert!(fx.ok(&["queue"]).ends_with("  a  planned\n  b  planned\n"));
+    assert!(
+        fx.ok(&["queue"])
+            .ends_with("  a  planned\n  b  planned  needs a, which is planned\n")
+    );
 }
 
 #[test]

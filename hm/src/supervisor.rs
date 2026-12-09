@@ -124,7 +124,9 @@ struct Supervisor {
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
 /// move without a person.
-pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>) -> Result<ExitCode> {
+/// With `watch`, it does not stop while a task of the plan is `approved` or
+/// `pr_open`: it waits a poll interval and observes again.
+pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> Result<ExitCode> {
     let repo = fs::canonicalize(repo).with_context(|| format!("--repo {}", repo.display()))?;
     // The children are given these as arguments, which must be UTF-8.
     if repo.to_str().is_none() || run_root.is_some_and(|r| r.to_str().is_none()) {
@@ -170,7 +172,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>) -> Result<ExitCo
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
         sup.dispatch()?;
-        if sup.slots.is_empty() {
+        if sup.slots.is_empty() && !(watch && sup.pr_may_merge()?) {
             break;
         }
         sup.wait()?;
@@ -576,6 +578,16 @@ impl Supervisor {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a task of this plan is `approved` or `pr_open` in the database.
+    fn pr_may_merge(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
+             AND state IN ('approved', 'pr_open'))",
+            [&self.plan_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Block until a child exits, or until the poll interval has passed and

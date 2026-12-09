@@ -644,3 +644,50 @@ fn a_cancelled_task_stays_cancelled_after_hm_pr() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("is cancelled; nothing was pushed"));
     assert_eq!(s.task("a"), ("cancelled".into(), None, None, None));
 }
+
+impl Setup {
+    /// `hm work --watch` with its output discarded.
+    fn watch(&self) -> std::process::Command {
+        let mut cmd = self.hm(&["work", &self.id, "--watch", "--repo"]);
+        cmd.arg(&self.repo).arg("--run-root").arg(self.p("runs"));
+        cmd
+    }
+}
+
+#[test]
+fn watch_keeps_running_until_the_pull_request_merges_and_starts_the_dependent() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let mut w = s
+        .watch()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !(s.state("a") == "merged" && s.started().contains(&s.thread("b"))) {
+        assert!(std::time::Instant::now() < until, "merge not picked up");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    w.kill().unwrap();
+    w.wait().unwrap();
+}
+
+#[test]
+fn watch_exits_as_usual_when_every_task_needs_a_person() {
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    s.view("CLOSED", "main", &head, None);
+    let o = s.watch().output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a  needs_person"));
+}

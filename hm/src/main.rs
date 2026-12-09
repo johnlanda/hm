@@ -56,7 +56,7 @@ USAGE
       Cancel a task that is not running; the planned tasks that need it go
       to needs_person. Prints what changed.
 
-  hm work <plan id> [--repo <path>] [--run-root <path>]
+  hm work <plan id> [--repo <path>] [--run-root <path>] [--watch]
       Supervise the approved plan: start its tasks as threads, up to the
       configuration's work.max_parallel for the repository, until every task
       has been started and finished as far as it can without a person. Takes
@@ -307,18 +307,21 @@ fn real_main() -> Result<ExitCode> {
         let plan_id = args
             .next()
             .and_then(|s| s.into_string().ok())
-            .ok_or_else(|| anyhow!("usage: hm work <plan id> [--repo <dir>] [--run-root <dir>]"))?;
+            .ok_or_else(|| {
+                anyhow!("usage: hm work <plan id> [--repo <dir>] [--run-root <dir>] [--watch]")
+            })?;
         let (opts, raw) = parse_os_options(args)?;
         require_utf8(&raw, &["repo", "run-root"])?;
         if let Some(name) = opts
             .keys()
-            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root" | "watch"))
         {
             bail!("--{name} is not an option of `hm work`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         let run_root = raw.get("run-root").map(PathBuf::from);
-        return hm::supervisor::run(&plan_id, &repo, run_root.as_deref());
+        let watch = opts.contains_key("watch");
+        return hm::supervisor::run(&plan_id, &repo, run_root.as_deref(), watch);
     }
     if command == "init" {
         let (opts, raw) = parse_os_options(args)?;
@@ -433,7 +436,7 @@ fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
         ) {
             opts.insert(name.to_string(), "true".to_string());
             raw.insert(name.to_string(), OsString::from("true"));
@@ -465,7 +468,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote"
+            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
         ) {
             i += 1;
             continue;

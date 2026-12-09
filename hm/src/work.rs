@@ -537,9 +537,9 @@ pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str
     Ok(changed == 1)
 }
 
-/// Cancel a task that is not running; planned tasks that need it go to
-/// `needs_person`. `plan` supplies the `needs` lists.
-pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str, plan: &Plan) -> Result<Cancelled> {
+/// Cancel a task that is not running. Only that task changes; whether a task
+/// that needs it can start is derived from its state (`blocked_by_needs`).
+pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancelled> {
     let tx = immediate(conn)?;
     let was = match task_state(&tx, plan_id, key)?.as_deref() {
         None => bail!("{plan_id} has no task {key}"),
@@ -547,36 +547,32 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str, plan: &Plan) -> R
         Some("merged") => bail!("task {key} is merged; it cannot be cancelled"),
         Some(s) => s.to_string(),
     };
-    let mut moved = Vec::new();
     tx.execute(
         "UPDATE tasks SET state = 'cancelled', reason = NULL WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key],
     )?;
-    let reason = format!("needs {key}, which was cancelled");
-    for t in plan
-        .tasks
-        .iter()
-        .filter(|t| t.needs.iter().any(|n| n == key))
-    {
-        let changed = tx.execute(
-            "UPDATE tasks SET state = 'needs_person', reason = ?3
-             WHERE plan_id = ?1 AND key = ?2 AND state = 'planned'",
-            params![plan_id, t.key, reason],
-        )?;
-        if changed > 0 {
-            moved.push(t.key.clone());
-        }
-    }
     tx.commit()?;
-    Ok(Cancelled { was, moved })
+    Ok(Cancelled { was })
 }
 
-/// What one `cancel` changed: the state the task was in, and the planned
-/// tasks that needed it and now need a person.
+/// What one `cancel` changed: the state the task was in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancelled {
     pub was: String,
-    pub moved: Vec<String>,
+}
+
+/// Why a planned task cannot start because of its `needs`: the first needed
+/// task that is not `merged`, as `needs <n>, which is <state>`; `None` when
+/// all are. `state` gives a task's state, `None` for one unknown.
+pub fn blocked_by_needs<'a>(
+    needs: &[String],
+    state: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
+    let n = needs.iter().find(|n| state(n) != Some("merged"))?;
+    Some(format!(
+        "needs {n}, which is {}",
+        state(n).unwrap_or("unknown")
+    ))
 }
 
 /// Refuse when a task that has an attempt is gone from `plan`, or when the
@@ -641,11 +637,8 @@ pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>]) -> 
         .iter()
         .filter(|t| state(&t.key) == Some("planned"))
     {
-        let reason = if let Some(n) = t.needs.iter().find(|n| state(n) != Some("merged")) {
-            Some(format!(
-                "needs {n}, which is {}",
-                state(n).unwrap_or("unknown")
-            ))
+        let reason = if let Some(why) = blocked_by_needs(&t.needs, state) {
+            Some(why)
         } else if open_paths.iter().any(|p| overlaps(&t.paths, p)) {
             Some("its paths overlap an open attempt".to_string())
         } else {
@@ -1026,33 +1019,34 @@ mod tests {
     }
 
     #[test]
-    fn cancel_refused_while_running_and_blocks_dependents() {
+    fn cancel_refused_while_running_and_leaves_dependents_planned() {
         let (mut c, plan, id) = setup();
         record_attempt(&mut c, &new("a", id, 2)).unwrap();
-        assert!(cancel(&mut c, "p3", "a", &plan).is_err());
+        assert!(cancel(&mut c, "p3", "a").is_err());
         assert_eq!(state(&c, "a").0, "running");
         assert_eq!(state(&c, "b").0, "planned");
         finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
-        cancel(&mut c, "p3", "a", &plan).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
         assert_eq!(state(&c, "a").0, "cancelled");
+        assert_eq!(state(&c, "b"), ("planned".into(), None));
+        let rows = task_rows(&c, "p3", &plan).unwrap();
+        let r = next_ready(&plan, &rows, &[]);
+        assert_eq!(r.key, None);
         assert_eq!(
-            state(&c, "b"),
-            (
-                "needs_person".into(),
-                Some("needs a, which was cancelled".into())
-            )
+            r.waiting,
+            vec![("b".to_string(), "needs a, which is cancelled".to_string())]
         );
     }
 
     #[test]
     fn cancel_refused_for_a_merged_task_and_changes_nothing() {
-        let (mut c, plan, _) = setup();
+        let (mut c, _, _) = setup();
         c.execute(
             "UPDATE tasks SET state = 'merged', merge_commit = 'abc123' WHERE key = 'a'",
             [],
         )
         .unwrap();
-        let err = cancel(&mut c, "p3", "a", &plan).unwrap_err();
+        let err = cancel(&mut c, "p3", "a").unwrap_err();
         assert_eq!(err.to_string(), "task a is merged; it cannot be cancelled");
         assert_eq!(
             pr_row(&c, "a"),

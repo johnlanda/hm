@@ -1,0 +1,7 @@
+**APPROVED as the basis for planning all three build slices.**
+
+1. **Resolved · nonblocking.** If the destination moves before the old PR merges, reapproval leaves `intent=false`. The merge is recorded, but the dependent stays blocked through cleanup until `baseCatchesUp → verifyBase`. A fresh push to the reapproved destination sets `intent=true` and follows the ordinary verification path. [Merge and ancestry rules](spec/hm_work.qnt:380)
+2. **Resolved · nonblocking.** A failed stop-held push retains `stopReq`. At the same destination, `okd` permits retry. A destination move clears `okd`, so `publishCheck` returns the task to `Held` and a fresh send requires another `pushHeld`. After `pushCrash`, recovery records the existing push and clears `stopReq`. [Publication and retry rules](spec/hm_work.qnt:291)
+3. **Resolved · nonblocking.** When `openPr` finds `MergedPr`, it records `Merged` with cleanup `Due` immediately. This matches `observe` for a published task. Cancellation is refused and the dependent still waits for `verifyBase`. [Recovery and observation](spec/hm_work.qnt:322)
+
+I found no new counterexample. All 27 checked-in scenarios and four additional Quint traces covering retries, destination changes, and crash recovery passed.

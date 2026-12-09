@@ -1,0 +1,22 @@
+{
+  "name": "spec",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "quint test --main=hm2_phase1_test hm_v2.qnt && quint test --main=hm2_phase2_test hm_v2.qnt && quint test --main=hm_work_test hm_work.qnt && quint test --main=hm_work_held_test hm_work.qnt",
+    "verify": "npm run verify:phase1 && npm run verify:phase2 && npm run verify:work",
+    "verify:phase1": "quint verify --backend=tlc --main=hm2_phase1 --invariant=safety hm_v2.qnt",
+    "verify:phase2": "quint verify --backend=tlc --main=hm2_ok --invariant=safety hm_v2.qnt",
+    "verify:small": "quint verify --backend=tlc --main=hm2_small --invariant=safety hm_v2.qnt",
+    "clean": "rm -rf _apalache-out \"${TMPDIR:-/tmp}\"/quint-tlc-*",
+    "verify:work": "quint verify --backend=tlc --main=hm_work_auto --invariant=safety hm_work.qnt && quint verify --backend=tlc --main=hm_work_held --invariant=safety hm_work.qnt && quint verify --backend=tlc --main=hm_work_parallel --invariant=safety hm_work.qnt && quint verify --backend=tlc --main=hm_work_serial --invariant=safety hm_work.qnt"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@informalsystems/quint": "^0.35.0"
+  }
+}

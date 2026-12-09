@@ -1,0 +1,27 @@
+**Two blockers remain.** Slice (i), the observer, can be planned now. Slice (ii) needs a correction to ancestry after a destination change. Slice (iii) needs a correction to held-push authorization. I ran seven targeted Quint traces against draft 3. All seven reached the stated outcomes with `safety` true.
+
+### Round 2 findings
+
+| Finding | Disposition |
+|---|---|
+| 1. Dependent starts on the wrong base | **Partly resolved · blocking.** Moving the destination *after* the merge invalidates verification correctly. Moving and reapproving it *before* the old PR merges still releases the dependent. |
+| 2. Held authorization crosses destinations | **Partly resolved · blocking.** The held-repository case is fixed. A stop that forces a hold in an automatic repository loses that protection on retry. |
+| 3. Recovery loses the pushed destination | **Resolved at the agreed boundary.** `push` records an existing branch without another send. R1 pins recovery and PR creation to the original publication. The remaining error concerns what happens when that PR merges, covered by finding 1. |
+| 4. An unseen merge costs the dependent | **Resolved.** `unseenMerge` blocks `cancel(b)` until `observe(a)`, which is enabled once the supervisor is up. At confirmation, a cancellation offered because `a` was cancelled must still satisfy `onlyCancel(b)`. After observation, ordinary `canCancel(b)` is true again and would accept a stale offer. |
+| 5. Cleanup closes a reopened PR | **Resolved.** With `Cancelled`, `Due` and an open PR, both cleanup actions are disabled. Closing the PR on GitHub permits cleanup. Merging it permits observation. |
+
+### Counterexamples
+
+Unqualified actions apply to `a`. `toPrOpen` is the module’s existing scenario.
+
+1. **Blocking for slice (ii) — merging the old PR credits the new base.** `toPrOpen → destinationMoves → reapprove → ghMerge → observe → verifyBase → start(b)`. The PR still targets the original base. `ghMerge` sets `landed = destOk`, so approving a different destination manufactures the Git fact that `verifyBase` checks. I also reproduced this through `pushCrash → destinationMoves → restart → push`, with `closePr` recording the eventual merge. **Required property:** merging an old-target PR cannot establish ancestry in the new base. The smallest fix is `landed: destOk and T(t).intent` in `ghMerge`, using the existing bit cleared by every move. For an older publication, require `baseCatchesUp → verifyBase` before `start(b)`. [GitHub merge action](spec/hm_work.qnt:378)
+
+2. **Blocking for slice (iii) — a stopped task publishes to a destination the person never confirmed for that push.** In automatic mode, `approvePlan → start → stop → threadApproves(false) → publishCheck → pushHeld → destinationMoves → reapprove → pushBlocked → publishCheck → push`. The first `publishCheck` correctly enters `Held` but clears `stopReq`. The second enters `Pushing` with `okd=false`. **Required property:** every fresh send of a stop-held approval requires current-destination confirmation, including `pushCrash`. Preserve `stopReq` through `Held`, `Pushing` and retries until the send succeeds or the task ends. The existing `okd` then permits a same-destination retry and its invalidation forces a new `pushHeld`. [Publication decision](spec/hm_work.qnt:282)
+
+3. **Not blocking — recovery records an already-merged PR as open.** From `Pushed`, `openPrCrash → ghMerge → restart → openPr` leaves `state=PrOpen`, `pr=MergedPr` and `canCancel(a)=true`. `observe` repairs it, but the person can see an open PR after recovery has already read “merged.” **Required property:** `openPr` records the outcome it reads. Give `MergedPr` its own arm setting `state=Merged, clean=Due`, with ancestry still awaiting `verifyBase`. [PR recovery](spec/hm_work.qnt:313)
+
+### Invariants and planning boundaries
+
+- **Not blocking separately.** `nothingBad` trusts the `landed` value manufactured in counterexample 1. `pushedOnlyAfterIntent` tests the resulting task state and cannot detect counterexample 2. Check authorization at each fresh send while the evidence is available. `wayOut` also counts supervisor work while `up=false`, and counts a dependent as waiting when only an external base change can release it. Those are legitimate waits. The operator-facing reasons should say “restart required” or “merge absent from approved base.” [Invariants](spec/hm_work.qnt:405)
+- **Not blocking for planning.** A stated implementation rule suffices for exhausted PR retries. Persist the failed operation and surface it to the person. Failed open keeps `Pushed` and the branch, and retries PR creation or lookup alone. Failed close keeps `Cancelling` and dependents waiting, and retries close-or-observe. Neither failure authorizes cleanup.
+- **Not blocking for planning.** The sound `hm pr` path can remain an implementation rule if it uses the same task checks, held confirmation, durable intent and recovery actions as the supervisor. Test that contract through the CLI entry point, including refusal after cancellation. The sound Quint configuration disables `prByHand`, so its safety result gives no coverage of that entry point. [Manual publication action](spec/hm_work.qnt:245)

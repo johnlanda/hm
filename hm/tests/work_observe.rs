@@ -687,7 +687,27 @@ fn watch_exits_as_usual_when_every_task_needs_a_person() {
     s.by_hand("pr", "a");
     let head = s.approved_commit("a");
     s.view("CLOSED", "main", &head, None);
-    let o = s.watch().output().unwrap();
-    assert!(o.status.success(), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stdout).contains("a  needs_person"));
+    let mut w = s
+        .watch()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = w.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= until {
+            w.kill().unwrap();
+            w.wait().unwrap();
+            panic!("watch did not exit");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status:?}");
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut w.stdout.take().unwrap(), &mut out).unwrap();
+    assert!(out.contains("a  needs_person"), "{out}");
 }

@@ -172,7 +172,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
         sup.dispatch()?;
-        if sup.slots.is_empty() && !(watch && sup.pr_may_merge()?) {
+        if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
             break;
         }
         sup.wait()?;

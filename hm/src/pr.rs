@@ -273,12 +273,15 @@ fn refuse_protected(cfg: &Value, commit: &str) -> Result<()> {
 
 /// Push the approved commit and open the pull request, once. Returns the
 /// URL. A pull request already recorded is returned without any push.
+/// `pushed` is set to true once `git push` has exited 0, so a caller that gets
+/// an error can tell whether the branch reached the remote.
 pub fn open_pull_request(
     store: &mut Store,
     run_dir: &Path,
     cfg: &Value,
     opts: &PrOptions<'_>,
     now: i64,
+    pushed: &mut bool,
 ) -> Result<String> {
     let id = cfg_str(cfg, "id")?;
     let (commit, text) = prepare(store, cfg)?;
@@ -371,7 +374,7 @@ pub fn open_pull_request(
     // An explicit refspec still honours these two settings, so both are off:
     // no tags ride along and no submodule is pushed to another repository.
     let refspec = format!("{commit}:refs/heads/{branch}");
-    let pushed = run(
+    let push = run(
         &git,
         repo,
         &[
@@ -386,9 +389,10 @@ pub fn open_pull_request(
             &refspec,
         ],
     )?;
-    if !pushed.success() {
-        bail!("git push failed: {}", pushed.stderr.trim());
+    if !push.success() {
+        bail!("git push failed: {}", push.stderr.trim());
     }
+    *pushed = true;
 
     // Created exclusively: never truncates or follows a file already there.
     let stamp = std::time::SystemTime::now()

@@ -580,12 +580,12 @@ impl Supervisor {
         Ok(None)
     }
 
-    /// Whether a task of this plan is `approved`, `pr_open` or `cancelling`
-    /// in the database.
+    /// Whether a task of this plan is `approved`, `pushing`, `pr_open` or
+    /// `cancelling` in the database.
     fn pr_may_merge(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
-             AND state IN ('approved', 'pr_open', 'cancelling'))",
+             AND state IN ('approved', 'pushing', 'pr_open', 'cancelling'))",
             [&self.plan_id],
             |r| r.get(0),
         )?)
@@ -668,27 +668,29 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         };
         let url = match &t.pr_url {
             Some(u) => u.clone(),
-            None if t.state == "approved" => match recorded_pull_request(&t) {
-                Some(u) => {
-                    // Stored before the lookup, which may fail: the request
-                    // exists whatever GitHub says now.
-                    if !work::observed(
-                        conn,
-                        &t.plan_id,
-                        &t.key,
-                        &t.state,
-                        &u,
-                        &Observation::PrOpen,
-                    )? {
-                        continue;
+            None if matches!(t.state.as_str(), "approved" | "pushing") => {
+                match recorded_pull_request(&t) {
+                    Some(u) => {
+                        // Stored before the lookup, which may fail: the request
+                        // exists whatever GitHub says now.
+                        if !work::observed(
+                            conn,
+                            &t.plan_id,
+                            &t.key,
+                            &t.state,
+                            &u,
+                            &Observation::PrOpen,
+                        )? {
+                            continue;
+                        }
+                        eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
+                        t.state = "pr_open".to_string();
+                        t.pr_url = Some(u.clone());
+                        u
                     }
-                    eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
-                    t.state = "pr_open".to_string();
-                    t.pr_url = Some(u.clone());
-                    u
+                    None => continue,
                 }
-                None => continue,
-            },
+            }
             None => continue,
         };
         let cancelling = t.state == "cancelling";

@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     plan_id      TEXT NOT NULL,
     key          TEXT NOT NULL,
     state        TEXT NOT NULL CHECK (state IN
-        ('planned','running','approved','pr_open','merged','needs_person','cancelling','cancelled')),
+        ('planned','running','approved','pushing','pr_open','merged','needs_person','cancelling','cancelled')),
     reason       TEXT,
     pr_url       TEXT,
     merge_commit TEXT,
@@ -70,10 +70,10 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
-    if !tasks_name_cancelling(conn)? {
+    if !tasks_name_new_states(conn)? {
         let tx = immediate(conn)?;
         // Looked at again under the write lock.
-        if !tasks_name_cancelling(&tx)? {
+        if !tasks_name_new_states(&tx)? {
             let create = SCHEMA
                 .split("CREATE TABLE IF NOT EXISTS attempts")
                 .next()
@@ -91,9 +91,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the stored definition of `tasks` names `cancelling`; true when
-/// there is no such table.
-fn tasks_name_cancelling(conn: &Connection) -> Result<bool> {
+/// Whether the stored definition of `tasks` names `cancelling` and `pushing`;
+/// true when there is no such table.
+fn tasks_name_new_states(conn: &Connection) -> Result<bool> {
     let sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
@@ -101,7 +101,7 @@ fn tasks_name_cancelling(conn: &Connection) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(sql.is_none_or(|s| s.contains("cancelling")))
+    Ok(sql.is_none_or(|s| s.contains("cancelling") && s.contains("pushing")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,7 +452,7 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
           AND a.number = (SELECT MAX(b.number) FROM attempts b
                           WHERE b.plan_id = t.plan_id AND b.key = t.key
                             AND b.outcome = 'approved')
-         WHERE (t.state IN ('approved', 'pr_open', 'merged', 'needs_person', 'cancelling')
+         WHERE (t.state IN ('approved', 'pushing', 'pr_open', 'merged', 'needs_person', 'cancelling')
                 OR (t.state = 'cancelled' AND t.pr_url IS NOT NULL))
          ORDER BY t.plan_id, t.key",
     )?;
@@ -471,21 +471,6 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// The task whose newest approved attempt ran in `run_dir` and that is still
-/// `approved`: its plan id and key. Paths are compared after
-/// `std::fs::canonicalize`; one that cannot be canonicalised matches nothing.
-pub fn approved_task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<(String, String)>> {
-    let Ok(want) = std::fs::canonicalize(run_dir) else {
-        return Ok(None);
-    };
-    Ok(observable(conn)?
-        .into_iter()
-        .find(|o| {
-            o.state == "approved" && std::fs::canonicalize(&o.run_dir).ok().as_ref() == Some(&want)
-        })
-        .map(|o| (o.plan_id, o.key)))
 }
 
 /// The plan id, key and current state of the task that has an attempt whose
@@ -533,7 +518,7 @@ pub enum Observation {
 }
 
 /// Store the pull request's URL on a task and move it as `seen`. Only a task
-/// in `approved`, `pr_open`, `merged`, `needs_person`, `cancelling` or
+/// in `approved`, `pushing`, `pr_open`, `merged`, `needs_person`, `cancelling` or
 /// `cancelled` moves; a merge commit
 /// is kept only while the task is `merged`. `read` is the state the caller
 /// read: the write happens only if the task is still in it, and the return
@@ -549,7 +534,10 @@ pub fn observed(
     let tx = immediate(conn)?;
     match task_state(&tx, plan_id, key)?.as_deref() {
         Some(s) if s != read => return Ok(false),
-        Some("approved" | "pr_open" | "merged" | "needs_person" | "cancelling" | "cancelled") => {}
+        Some(
+            "approved" | "pushing" | "pr_open" | "merged" | "needs_person" | "cancelling"
+            | "cancelled",
+        ) => {}
         Some(s) => bail!("task {key} is {s}, which has no pull request to observe"),
         None => bail!("{plan_id} has no task {key}"),
     }
@@ -568,15 +556,88 @@ pub fn observed(
     Ok(true)
 }
 
-/// Move a task from `approved` to `pr_open` with `url`, in one immediate
+/// Move a task from `pushing` to `pr_open` with `url`, in one immediate
 /// transaction. Returns false, changing nothing, when the task is in any
 /// other state or does not exist.
 pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str) -> Result<bool> {
     let tx = immediate(conn)?;
     let changed = tx.execute(
         "UPDATE tasks SET state = 'pr_open', reason = NULL, pr_url = ?3, merge_commit = NULL
-         WHERE plan_id = ?1 AND key = ?2 AND state = 'approved'",
+         WHERE plan_id = ?1 AND key = ?2 AND state = 'pushing'",
         params![plan_id, key, url],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Record that a push is starting. For the task whose newest approved attempt
+/// ran in `run_dir`: `approved` becomes `pushing` (reason cleared) and
+/// `pushing` stays; returns the plan id, the key and whether the task was
+/// already `pushing`. `cancelled` and `cancelling` are refused, judged by the
+/// task of the newest attempt of any outcome that ran in `run_dir`. Any other
+/// state, or no such task, returns `None` and changes nothing.
+pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(String, String, bool)>> {
+    let Ok(want) = std::fs::canonicalize(run_dir) else {
+        return Ok(None);
+    };
+    let tx = immediate(conn)?;
+    if let Some((plan_id, key, state)) = task_of_run(&tx, run_dir)? {
+        match state.as_str() {
+            "cancelled" => bail!("task {key} of {plan_id} is cancelled; nothing was pushed"),
+            "cancelling" => {
+                bail!("task {key} of {plan_id} is being cancelled; nothing was pushed")
+            }
+            _ => {}
+        }
+    }
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT t.plan_id, t.key, t.state, a.run_dir
+             FROM tasks t JOIN attempts a
+               ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
+              AND a.number = (SELECT MAX(b.number) FROM attempts b
+                              WHERE b.plan_id = t.plan_id AND b.key = t.key
+                                AND b.outcome = 'approved')
+             ORDER BY t.plan_id, t.key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                PathBuf::from(OsString::from_vec(r.get(3)?)),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let Some((plan_id, key, state, _)) = rows
+        .into_iter()
+        .find(|r| std::fs::canonicalize(&r.3).ok().as_ref() == Some(&want))
+    else {
+        return Ok(None);
+    };
+    let was_pushing = match state.as_str() {
+        "approved" => {
+            tx.execute(
+                "UPDATE tasks SET state = 'pushing', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+                params![plan_id, key],
+            )?;
+            false
+        }
+        "pushing" => true,
+        _ => return Ok(None),
+    };
+    tx.commit()?;
+    Ok(Some((plan_id, key, was_pushing)))
+}
+
+/// Move a task back from `pushing` to `approved`, if it is still `pushing`:
+/// the push was not made.
+pub fn abandon_push(conn: &mut Connection, plan_id: &str, key: &str) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET state = 'approved' WHERE plan_id = ?1 AND key = ?2 AND state = 'pushing'",
+        params![plan_id, key],
     )?;
     tx.commit()?;
     Ok(changed == 1)
@@ -591,6 +652,9 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancell
         Some("running") => bail!("task {key} is running; it cannot be cancelled"),
         Some("merged") => bail!("task {key} is merged; it cannot be cancelled"),
         Some("cancelling") => bail!("task {key} is already being cancelled"),
+        Some("pushing") => {
+            bail!("task {key} is being pushed; run hm pr again to finish, then cancel")
+        }
         Some(s) => s.to_string(),
     };
     // Pushed work is cancelled by a request: `hm work` closes the pull
@@ -847,9 +911,12 @@ mod tests {
     }
 
     #[test]
-    fn record_pr_open_moves_an_approved_task() {
+    fn record_pr_open_moves_a_pushing_task_and_not_an_approved_one() {
         let (mut c, _, _) = setup();
         c.execute("UPDATE tasks SET state = 'approved' WHERE key = 'a'", [])
+            .unwrap();
+        assert!(!record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
+        c.execute("UPDATE tasks SET state = 'pushing' WHERE key = 'a'", [])
             .unwrap();
         assert!(record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
         let (s, reason, url, commit) = pr_row(&c, "a");
@@ -1282,6 +1349,113 @@ mod tests {
             .unwrap();
         check_attempts_unchanged(&c, "p3", &edited).unwrap();
         assert_eq!(open_attempts(&c).unwrap()[0].task_hash, None);
+    }
+
+    #[test]
+    fn begin_push_moves_approved_and_refuses_cancelled_or_cancelling() {
+        let (mut c, _, id) = setup();
+        let root = std::env::temp_dir().join(format!("hm-begin-push-{}", std::process::id()));
+        let run = root.join("p3-a-1");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut n = new("a", id, 2);
+        n.run_root = &root;
+        record_attempt(&mut c, &n).unwrap();
+        // Running: nothing.
+        assert_eq!(begin_push(&mut c, &run).unwrap(), None);
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("abc")).unwrap();
+        c.execute("UPDATE tasks SET reason = 'old' WHERE key = 'a'", [])
+            .unwrap();
+        let some = |was| Some(("p3".to_string(), "a".to_string(), was));
+        assert_eq!(begin_push(&mut c, &run).unwrap(), some(false));
+        assert_eq!(state(&c, "a"), ("pushing".into(), None));
+        assert_eq!(begin_push(&mut c, &run).unwrap(), some(true));
+        assert_eq!(state(&c, "a"), ("pushing".into(), None));
+        for (st, msg) in [
+            ("cancelled", "task a of p3 is cancelled; nothing was pushed"),
+            (
+                "cancelling",
+                "task a of p3 is being cancelled; nothing was pushed",
+            ),
+        ] {
+            c.execute("UPDATE tasks SET state = ?1 WHERE key = 'a'", [st])
+                .unwrap();
+            let err = begin_push(&mut c, &run).unwrap_err();
+            assert_eq!(err.to_string(), msg);
+            assert_eq!(state(&c, "a").0, st);
+        }
+        c.execute("UPDATE tasks SET state = 'merged' WHERE key = 'a'", [])
+            .unwrap();
+        assert_eq!(begin_push(&mut c, &run).unwrap(), None);
+        assert_eq!(state(&c, "a").0, "merged");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn begin_push_refuses_the_run_of_a_cancelled_task_whose_attempt_stalled() {
+        let (mut c, _, id) = setup();
+        let root =
+            std::env::temp_dir().join(format!("hm-begin-push-stalled-{}", std::process::id()));
+        let run = root.join("p3-a-1");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut n = new("a", id, 2);
+        n.run_root = &root;
+        record_attempt(&mut c, &n).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
+        let err = begin_push(&mut c, &run).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "task a of p3 is cancelled; nothing was pushed"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cancel_of_a_pushing_task_is_refused() {
+        let (mut c, _, _) = setup();
+        c.execute("UPDATE tasks SET state = 'pushing' WHERE key = 'a'", [])
+            .unwrap();
+        let err = cancel(&mut c, "p3", "a").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "task a is being pushed; run hm pr again to finish, then cancel"
+        );
+        assert_eq!(state(&c, "a").0, "pushing");
+    }
+
+    #[test]
+    fn migrate_rebuilds_a_tasks_table_that_lacks_pushing_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE tasks (
+                plan_id TEXT NOT NULL, key TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN
+                    ('planned','running','approved','pr_open','merged','needs_person','cancelling','cancelled')),
+                reason TEXT, pr_url TEXT, merge_commit TEXT, PRIMARY KEY (plan_id, key));
+             CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, task_hash TEXT);
+             INSERT INTO tasks VALUES ('p', 'a', 'cancelling', NULL, 'u', NULL);
+             INSERT INTO tasks VALUES ('p', 'b', 'approved', 'r', NULL, NULL);",
+        )
+        .unwrap();
+        assert!(c.execute("UPDATE tasks SET state = 'pushing'", []).is_err());
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let rows: Vec<(String, String, Option<String>)> = c
+            .prepare("SELECT key, state, reason FROM tasks ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a".into(), "cancelling".into(), None),
+                ("b".into(), "approved".into(), Some("r".into()))
+            ]
+        );
+        c.execute("UPDATE tasks SET state = 'pushing' WHERE key = 'b'", [])
+            .unwrap();
     }
 
     #[test]

@@ -1107,22 +1107,24 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             }
         }
     }
-    if let Some(repo) = cfg.get("repo").and_then(Value::as_str)
-        && hm::approval::db_path(Path::new(repo))?.exists()
+    let mut conn = match cfg.get("repo").and_then(Value::as_str).map(Path::new) {
+        Some(repo) if hm::approval::db_path(repo)?.exists() => Some(hm::approval::open(repo)?),
+        _ => None,
+    };
+    let dry = opts.contains_key("dry-run");
+    if dry
+        && let Some(conn) = &conn
+        && let Some((plan_id, key, state)) = hm::work::task_of_run(conn, &run_dir)?
+        && matches!(state.as_str(), "cancelled" | "cancelling")
     {
-        let conn = hm::approval::open(Path::new(repo))?;
-        if let Some((plan_id, key, state)) = hm::work::task_of_run(&conn, &run_dir)?
-            && matches!(state.as_str(), "cancelled" | "cancelling")
-        {
-            let what = if state == "cancelled" {
-                "cancelled"
-            } else {
-                "being cancelled"
-            };
-            bail!("task {key} of {plan_id} is {what}; nothing was pushed");
-        }
+        let what = if state == "cancelled" {
+            "cancelled"
+        } else {
+            "being cancelled"
+        };
+        bail!("task {key} of {plan_id} is {what}; nothing was pushed");
     }
-    if opts.contains_key("dry-run") {
+    if dry {
         let text = hm::pr::dry_run(&store, &cfg)?;
         if let Some(dest) = &recorded {
             println!("Destination:\n{}\n", dest.describe());
@@ -1130,7 +1132,13 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         println!("Title: {}\n\n{}", text.title, text.body);
         return Ok(ExitCode::SUCCESS);
     }
-    let url = hm::pr::open_pull_request(
+    // The push is recorded as an intent first; a cancel is refused meanwhile.
+    let task = match &mut conn {
+        Some(conn) => hm::work::begin_push(conn, &run_dir)?,
+        None => None,
+    };
+    let mut pushed = false;
+    let opened = hm::pr::open_pull_request(
         &mut store,
         &run_dir,
         &cfg,
@@ -1141,35 +1149,34 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             repo: opts.get("repo").map(String::as_str),
         },
         system_clock(),
-    )?;
+        &mut pushed,
+    );
+    let url = match opened {
+        Ok(url) => url,
+        Err(e) => {
+            if let (Some((plan_id, key, was_pushing)), Some(conn)) = (&task, &mut conn) {
+                // An intent left by an earlier run stands: its push was made.
+                if pushed || *was_pushing {
+                    eprintln!(
+                        "hm: the branch was pushed but the pull request was not recorded; \
+                         run hm pr again"
+                    );
+                } else if let Err(e2) = hm::work::abandon_push(conn, plan_id, key) {
+                    eprintln!("hm: could not move {key} back to approved: {e2:#}");
+                }
+            }
+            return Err(e);
+        }
+    };
     println!("{url}");
-    match record_pull_request(&cfg, &run_dir, &url) {
-        Ok(Some((plan_id, key))) => println!("hm: {plan_id} {key} is pr_open"),
-        Ok(None) => {}
-        Err(e) => eprintln!("hm: could not record the pull request on its plan task: {e:#}"),
+    if let (Some((plan_id, key, _)), Some(conn)) = (&task, &mut conn) {
+        match hm::work::record_pr_open(conn, plan_id, key, &url) {
+            Ok(true) => println!("hm: {plan_id} {key} is pr_open"),
+            Ok(false) => {}
+            Err(e) => eprintln!("hm: could not record the pull request on its plan task: {e:#}"),
+        }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Record `url` on the plan task of this run folder when there is one and it
-/// is still `approved`; `None` when nothing was recorded.
-fn record_pull_request(cfg: &Value, run_dir: &Path, url: &str) -> Result<Option<(String, String)>> {
-    let repo = Path::new(
-        cfg.get("repo")
-            .and_then(Value::as_str)
-            .context("run.json has no repo")?,
-    );
-    if !hm::approval::db_path(repo)?.exists() {
-        return Ok(None);
-    }
-    let mut conn = hm::approval::open(repo)?;
-    let Some((plan_id, key)) = hm::work::approved_task_of_run(&conn, run_dir)? else {
-        return Ok(None);
-    };
-    if !hm::work::record_pr_open(&mut conn, &plan_id, &key, url)? {
-        return Ok(None);
-    }
-    Ok(Some((plan_id, key)))
 }
 
 fn clean(opts: &Options) -> Result<ExitCode> {

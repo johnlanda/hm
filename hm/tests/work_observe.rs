@@ -116,7 +116,8 @@ impl Setup {
             "d=$(dirname \"$0\")\n\
              { printf 'cwd=%s\\n' \"$(pwd)\"; printf '%s\\n' \"$*\"; } >> \"$d/calls\"\n\
              case \"$1 $2\" in\n\
-             \"pr create\") if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
+             \"pr create\") if [ -f \"$d/createfail\" ]; then echo boom >&2; exit 1; fi; \
+             if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
              else echo https://github.com/org/repo/pull/1; fi;;\n\
              \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
              \"pr close\") [ -f \"$d/closefail\" ] && exit 1; \
@@ -666,6 +667,98 @@ fn a_cancelled_task_stays_cancelled_after_hm_pr() {
     assert!(!o.status.success(), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("is cancelled; nothing was pushed"));
     assert_eq!(s.task("a"), ("cancelled".into(), None, None, None));
+}
+
+impl Setup {
+    /// `hm pr` on task a, whatever it does.
+    fn pr_a(&self) -> Output {
+        self.hm(&["pr", "--run-dir"])
+            .arg(self.run_dir("a"))
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_refused_push_leaves_the_task_approved() {
+    let s = Setup::new();
+    assert!(s.work().ok);
+    let hook = s.p("remote.git/hooks/pre-receive");
+    script(&hook, "exit 1\n");
+    let o = s.pr_a();
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(s.task("a"), ("approved".into(), None, None, None));
+}
+
+#[test]
+fn a_pull_request_that_fails_after_the_push_leaves_pushing_until_hm_pr_is_run_again() {
+    let s = Setup::new();
+    assert!(s.work().ok);
+    std::fs::write(s.p("createfail"), "").unwrap();
+    let o = s.pr_a();
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "the branch was pushed but the pull request was not recorded; run hm pr again"
+        ),
+        "{err}"
+    );
+    assert_eq!(s.state("a"), "pushing");
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("task a is being pushed; run hm pr again to finish, then cancel")
+    );
+    assert_eq!(s.state("a"), "pushing");
+    // A retry whose own push fails keeps the intent of the push already made.
+    // The remote is made unavailable (the branch is already there, so a hook
+    // would be skipped).
+    std::fs::rename(s.p("remote.git"), s.p("remote.away")).unwrap();
+    let o = s.pr_a();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("git push failed"),
+        "{o:?}"
+    );
+    assert_eq!(s.state("a"), "pushing");
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    std::fs::rename(s.p("remote.away"), s.p("remote.git")).unwrap();
+    std::fs::remove_file(s.p("createfail")).unwrap();
+    let o = s.pr_a();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+}
+
+#[test]
+fn a_pushing_task_whose_run_database_records_a_pull_request_becomes_pr_open() {
+    let s = Setup::new();
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    approval::open(&s.repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state = 'pushing', pr_url = NULL WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    assert_eq!(s.task("a").2.as_deref(), Some(URL));
 }
 
 impl Setup {

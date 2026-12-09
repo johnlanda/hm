@@ -119,7 +119,9 @@ impl Setup {
              \"pr create\") if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
              else echo https://github.com/org/repo/pull/1; fi;;\n\
              \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
-             \"pr close\") [ -f \"$d/closefail\" ] && exit 1; exit 0;;\n\
+             \"pr close\") [ -f \"$d/closefail\" ] && exit 1; \
+             [ -f \"$d/closefail2\" ] && [ \"$(grep -c '^pr close' \"$d/calls\")\" -le 2 ] && exit 1; \
+             exit 0;;\n\
              *) exit 9;;\nesac\n",
         );
         let path = format!(
@@ -829,6 +831,8 @@ fn watch_stays_up_for_a_cancelling_task_and_exits_once_it_is_cancelled() {
     let head = s.approved_commit("a");
     s.view("OPEN", "main", &head, None);
     s.cancel_a();
+    // The first two closes fail; later ones succeed.
+    std::fs::write(s.p("closefail2"), "").unwrap();
     let mut w = s
         .watch()
         .stdin(std::process::Stdio::null())
@@ -837,6 +841,15 @@ fn watch_stays_up_for_a_cancelling_task_and_exits_once_it_is_cancelled() {
         .spawn()
         .unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while s.closes().is_empty() {
+        assert!(std::time::Instant::now() < until, "no close was tried");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // After the first failure the watcher is still running.
+    if let Some(st) = w.try_wait().unwrap() {
+        panic!("watch exited after a failed close: {st:?}");
+    }
+    assert_eq!(s.state("a"), "cancelling");
     let status = loop {
         if let Some(st) = w.try_wait().unwrap() {
             break st;
@@ -850,4 +863,5 @@ fn watch_stays_up_for_a_cancelling_task_and_exits_once_it_is_cancelled() {
     };
     assert!(status.success(), "{status:?}");
     assert_eq!(s.state("a"), "cancelled");
+    assert_eq!(s.closes().len(), 3);
 }

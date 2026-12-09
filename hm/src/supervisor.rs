@@ -652,8 +652,9 @@ impl Supervisor {
 }
 
 /// Look at the pull request of every task of every plan in the database and
-/// move the task to what GitHub shows. `hm work` only observes: a person runs
-/// `hm pr` and merges. A `gh` call that fails or times out changes nothing
+/// move the task to what GitHub shows. `hm work` only observes, except that it
+/// closes the pull request of a `cancelling` task: a person runs `hm pr` and
+/// merges. A `gh` call that fails or times out changes nothing
 /// and is made again on the next pass.
 fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
@@ -671,7 +672,16 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                 Some(u) => {
                     // Stored before the lookup, which may fail: the request
                     // exists whatever GitHub says now.
-                    work::observed(conn, &t.plan_id, &t.key, &u, &Observation::PrOpen)?;
+                    if !work::observed(
+                        conn,
+                        &t.plan_id,
+                        &t.key,
+                        &t.state,
+                        &u,
+                        &Observation::PrOpen,
+                    )? {
+                        continue;
+                    }
                     eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
                     t.state = "pr_open".to_string();
                     t.pr_url = Some(u.clone());
@@ -710,7 +720,9 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         {
             continue;
         }
-        work::observed(conn, &t.plan_id, &t.key, &url, &seen)?;
+        if !work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
+            continue;
+        }
         match reason {
             Some(why) => eprintln!("hm work: {} of {} needs a person: {why}", t.key, t.plan_id),
             None => eprintln!("hm work: {} of {} is {state}", t.key, t.plan_id),

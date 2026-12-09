@@ -645,6 +645,19 @@ fn the_run_of_a_cancelled_task_is_refused_before_any_push() {
     }
     assert_eq!(f.remote_branches(), "");
     assert_eq!(f.calls(), "");
+    conn.execute("UPDATE tasks SET state = 'cancelling'", [])
+        .unwrap();
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let o = f.hm(extra);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("task k of p1 is being cancelled; nothing was pushed"),
+            "{err}"
+        );
+    }
+    assert_eq!(f.remote_branches(), "");
+    assert_eq!(f.calls(), "");
     conn.execute("UPDATE tasks SET state = 'approved'", [])
         .unwrap();
     let o = f.hm(&["--dry-run"]);

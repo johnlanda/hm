@@ -535,16 +535,20 @@ pub enum Observation {
 /// Store the pull request's URL on a task and move it as `seen`. Only a task
 /// in `approved`, `pr_open`, `merged`, `needs_person`, `cancelling` or
 /// `cancelled` moves; a merge commit
-/// is kept only while the task is `merged`.
+/// is kept only while the task is `merged`. `read` is the state the caller
+/// read: the write happens only if the task is still in it, and the return
+/// value says whether it did.
 pub fn observed(
     conn: &mut Connection,
     plan_id: &str,
     key: &str,
+    read: &str,
     url: &str,
     seen: &Observation,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = immediate(conn)?;
     match task_state(&tx, plan_id, key)?.as_deref() {
+        Some(s) if s != read => return Ok(false),
         Some("approved" | "pr_open" | "merged" | "needs_person" | "cancelling" | "cancelled") => {}
         Some(s) => bail!("task {key} is {s}, which has no pull request to observe"),
         None => bail!("{plan_id} has no task {key}"),
@@ -560,7 +564,8 @@ pub fn observed(
          WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key, state, reason, url, commit],
     )?;
-    Ok(tx.commit()?)
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Move a task from `approved` to `pr_open` with `url`, in one immediate
@@ -794,6 +799,24 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn observed_writes_only_when_the_task_is_still_in_the_state_that_was_read() {
+        let (mut c, _, _) = setup();
+        let url = "https://github.com/o/r/pull/1";
+        c.execute(
+            "UPDATE tasks SET state = 'cancelling', pr_url = ?1 WHERE key = 'a'",
+            params![url],
+        )
+        .unwrap();
+        let before = pr_row(&c, "a");
+        let wrote = observed(&mut c, "p3", "a", "pr_open", url, &Observation::PrOpen).unwrap();
+        assert!(!wrote);
+        assert_eq!(pr_row(&c, "a"), before);
+        let wrote = observed(&mut c, "p3", "a", "cancelling", url, &Observation::Closed).unwrap();
+        assert!(wrote);
+        assert_eq!(pr_row(&c, "a").0, "cancelled");
     }
 
     #[test]

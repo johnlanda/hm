@@ -1112,9 +1112,14 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     {
         let conn = hm::approval::open(Path::new(repo))?;
         if let Some((plan_id, key, state)) = hm::work::task_of_run(&conn, &run_dir)?
-            && state == "cancelled"
+            && matches!(state.as_str(), "cancelled" | "cancelling")
         {
-            bail!("task {key} of {plan_id} is cancelled; nothing was pushed");
+            let what = if state == "cancelled" {
+                "cancelled"
+            } else {
+                "being cancelled"
+            };
+            bail!("task {key} of {plan_id} is {what}; nothing was pushed");
         }
     }
     if opts.contains_key("dry-run") {

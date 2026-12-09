@@ -572,14 +572,48 @@ pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str
 
 /// Record that a push is starting. For the task whose newest approved attempt
 /// ran in `run_dir`: `approved` becomes `pushing` (reason cleared) and
-/// `pushing` stays; returns the plan id and key. `cancelled` and `cancelling`
-/// are refused. Any other state, or no such task, returns `None` and changes
-/// nothing.
-pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(String, String)>> {
+/// `pushing` stays; returns the plan id, the key and whether the task was
+/// already `pushing`. `cancelled` and `cancelling` are refused, judged by the
+/// task of the newest attempt of any outcome that ran in `run_dir`. Any other
+/// state, or no such task, returns `None` and changes nothing.
+pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(String, String, bool)>> {
     let Ok(want) = std::fs::canonicalize(run_dir) else {
         return Ok(None);
     };
     let tx = immediate(conn)?;
+    let owner = {
+        let mut stmt = tx.prepare(
+            "SELECT t.plan_id, t.key, t.state, a.run_dir
+             FROM attempts a JOIN tasks t ON t.plan_id = a.plan_id AND t.key = a.key
+             ORDER BY a.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                PathBuf::from(OsString::from_vec(r.get(3)?)),
+            ))
+        })?;
+        let mut found = None;
+        for row in rows {
+            let row = row?;
+            if std::fs::canonicalize(&row.3).ok().as_ref() == Some(&want) {
+                found = Some(row);
+                break;
+            }
+        }
+        found
+    };
+    if let Some((plan_id, key, state, _)) = owner {
+        match state.as_str() {
+            "cancelled" => bail!("task {key} of {plan_id} is cancelled; nothing was pushed"),
+            "cancelling" => {
+                bail!("task {key} of {plan_id} is being cancelled; nothing was pushed")
+            }
+            _ => {}
+        }
+    }
     let rows = {
         let mut stmt = tx.prepare(
             "SELECT t.plan_id, t.key, t.state, a.run_dir
@@ -606,20 +640,19 @@ pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(Strin
     else {
         return Ok(None);
     };
-    match state.as_str() {
-        "cancelled" => bail!("task {key} of {plan_id} is cancelled; nothing was pushed"),
-        "cancelling" => bail!("task {key} of {plan_id} is being cancelled; nothing was pushed"),
+    let was_pushing = match state.as_str() {
         "approved" => {
             tx.execute(
                 "UPDATE tasks SET state = 'pushing', reason = NULL WHERE plan_id = ?1 AND key = ?2",
                 params![plan_id, key],
             )?;
+            false
         }
-        "pushing" => {}
+        "pushing" => true,
         _ => return Ok(None),
-    }
+    };
     tx.commit()?;
-    Ok(Some((plan_id, key)))
+    Ok(Some((plan_id, key, was_pushing)))
 }
 
 /// Move a task back from `pushing` to `approved`, if it is still `pushing`:
@@ -1356,10 +1389,10 @@ mod tests {
         finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("abc")).unwrap();
         c.execute("UPDATE tasks SET reason = 'old' WHERE key = 'a'", [])
             .unwrap();
-        let some = Some(("p3".to_string(), "a".to_string()));
-        assert_eq!(begin_push(&mut c, &run).unwrap(), some);
+        let some = |was| Some(("p3".to_string(), "a".to_string(), was));
+        assert_eq!(begin_push(&mut c, &run).unwrap(), some(false));
         assert_eq!(state(&c, "a"), ("pushing".into(), None));
-        assert_eq!(begin_push(&mut c, &run).unwrap(), some);
+        assert_eq!(begin_push(&mut c, &run).unwrap(), some(true));
         assert_eq!(state(&c, "a"), ("pushing".into(), None));
         for (st, msg) in [
             ("cancelled", "task a of p3 is cancelled; nothing was pushed"),
@@ -1378,6 +1411,26 @@ mod tests {
             .unwrap();
         assert_eq!(begin_push(&mut c, &run).unwrap(), None);
         assert_eq!(state(&c, "a").0, "merged");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn begin_push_refuses_the_run_of_a_cancelled_task_whose_attempt_stalled() {
+        let (mut c, _, id) = setup();
+        let root =
+            std::env::temp_dir().join(format!("hm-begin-push-stalled-{}", std::process::id()));
+        let run = root.join("p3-a-1");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut n = new("a", id, 2);
+        n.run_root = &root;
+        record_attempt(&mut c, &n).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
+        let err = begin_push(&mut c, &run).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "task a of p3 is cancelled; nothing was pushed"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1154,8 +1154,9 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     let url = match opened {
         Ok(url) => url,
         Err(e) => {
-            if let (Some((plan_id, key)), Some(conn)) = (&task, &mut conn) {
-                if pushed {
+            if let (Some((plan_id, key, was_pushing)), Some(conn)) = (&task, &mut conn) {
+                // An intent left by an earlier run stands: its push was made.
+                if pushed || *was_pushing {
                     eprintln!(
                         "hm: the branch was pushed but the pull request was not recorded; \
                          run hm pr again"
@@ -1168,7 +1169,7 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         }
     };
     println!("{url}");
-    if let (Some((plan_id, key)), Some(conn)) = (&task, &mut conn) {
+    if let (Some((plan_id, key, _)), Some(conn)) = (&task, &mut conn) {
         match hm::work::record_pr_open(conn, plan_id, key, &url) {
             Ok(true) => println!("hm: {plan_id} {key} is pr_open"),
             Ok(false) => {}

@@ -716,6 +716,19 @@ fn a_pull_request_that_fails_after_the_push_leaves_pushing_until_hm_pr_is_run_ag
             .contains("task a is being pushed; run hm pr again to finish, then cancel")
     );
     assert_eq!(s.state("a"), "pushing");
+    // A retry whose own push fails keeps the intent of the push already made.
+    let hook = s.p("remote.git/hooks/pre-receive");
+    script(&hook, "exit 1\n");
+    let o = s.pr_a();
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(s.state("a"), "pushing");
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    std::fs::remove_file(&hook).unwrap();
     std::fs::remove_file(s.p("createfail")).unwrap();
     let o = s.pr_a();
     assert!(o.status.success(), "{o:?}");

@@ -176,6 +176,108 @@ pub struct PrOptions<'a> {
     /// Passed to `gh` as `--repo` unchanged; else derived from a github.com
     /// push URL.
     pub repo: Option<&'a str>,
+    /// The base of a stacked task's pull request, from `stack_base`; it wins
+    /// over `base`.
+    pub stack_base: Option<&'a str>,
+}
+
+/// The ref `hm work` fetches the destination into.
+const FETCH_REF: &str = "refs/hm/work-fetch";
+const FETCH_LIMIT: Duration = Duration::from_secs(300);
+
+/// What a run's pull request is based on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StackBase {
+    /// The run has no parent, or its pull request is already recorded.
+    Unstacked,
+    /// The branch to pass to `gh pr create --base`.
+    Branch(String),
+    /// The start commit is not in the destination; the message says so.
+    Refused(String),
+}
+
+/// The base of the pull request of the run in `run_dir`. A run with a
+/// recorded pull request, or whose attempt has no `parent_key`, is
+/// `Unstacked`. Otherwise it is `hm/<parent's thread>` while the parent is not
+/// `merged`; once it is, the destination is fetched and the start commit must
+/// be an ancestor of its tip. A failed fetch or Git call is an error.
+pub fn stack_base(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    cfg: &Value,
+    run_dir: &Path,
+) -> Result<StackBase> {
+    if store.pull_request(cfg_str(cfg, "id")?)?.is_some() {
+        return Ok(StackBase::Unstacked);
+    }
+    let Some(at) = crate::work::attempt_of_run(conn, run_dir)? else {
+        return Ok(StackBase::Unstacked);
+    };
+    let Some(parent) = at.parent_key.clone() else {
+        return Ok(StackBase::Unstacked);
+    };
+    let (state, thread) = crate::work::task_branch_thread(conn, &at.plan_id, &parent)?
+        .ok_or_else(|| anyhow!("{} has no task {parent}", at.plan_id))?;
+    if state != "merged" {
+        let thread = thread.ok_or_else(|| anyhow!("task {parent} has no approved attempt"))?;
+        return Ok(StackBase::Branch(format!("hm/{thread}")));
+    }
+    let dest = recorded_destination(cfg)?
+        .ok_or_else(|| anyhow!("run.json has no publish destination to check {parent} against"))?;
+    let repo = Path::new(cfg_str(cfg, "repo")?);
+    let tip = fetch_tip(repo, &dest)?;
+    let git = OsString::from("git");
+    let done = run(
+        &git,
+        repo,
+        &["merge-base", "--is-ancestor", &at.start_commit, &tip],
+    )?;
+    match done.code {
+        Some(0) if !done.timed_out => Ok(StackBase::Branch(dest.branch)),
+        Some(1) if !done.timed_out => Ok(StackBase::Refused(format!(
+            "{} was started on {parent} at {}, which is not in {} (squash or rebase?); \
+             cancel it and plan it again",
+            at.key, at.start_commit, dest.branch
+        ))),
+        _ => bail!(
+            "git merge-base --is-ancestor failed: {}",
+            done.stderr.trim()
+        ),
+    }
+}
+
+/// Fetch the destination's branch into `refs/hm/work-fetch` and return its tip.
+fn fetch_tip(repo: &Path, dest: &Destination) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+        ])
+        .arg(&dest.push_url)
+        .arg(format!("+refs/heads/{}:{FETCH_REF}", dest.branch));
+    git::clear_repo_env(&mut cmd);
+    let done =
+        proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {}", dest.push_url))?;
+    if !done.success() {
+        bail!(
+            "cannot fetch branch {} from {}: {}",
+            dest.branch,
+            dest.push_url,
+            done.stderr.trim()
+        );
+    }
+    git::resolve(repo, FETCH_REF)?.ok_or_else(|| {
+        anyhow!(
+            "fetching {} from {} gave no commit",
+            dest.branch,
+            dest.push_url
+        )
+    })
 }
 
 fn cfg_str<'a>(cfg: &'a Value, name: &str) -> Result<&'a str> {
@@ -293,6 +395,7 @@ pub fn open_pull_request(
         ("--remote", Some(opts.remote)),
         ("--base", opts.base),
         ("--repo", opts.repo),
+        ("stack base", opts.stack_base),
     ] {
         if let Some(v) = value
             && (v.is_empty() || v.starts_with('-'))
@@ -369,6 +472,8 @@ pub fn open_pull_request(
                 )
             }
         };
+
+    let base = opts.stack_base.map(str::to_string).or(base);
 
     // Exactly the approved commit, to exactly this branch; never forced.
     // An explicit refspec still honours these two settings, so both are off:

@@ -950,57 +950,53 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                 .iter()
                 .find(|o| o.plan_id == t.plan_id && o.key == p && o.state == "merged")
         });
-        if let Some(parent) =
-            merged_parent.filter(|_| t.state == "pr_open" || t.state == "needs_person")
-        {
-            let lower = format!("hm/{}", parent.thread_id);
-            let on_lower = look(&gh, repo, &url, &dest, &lower, &t.approved_commit, false);
-            if on_lower == Some(Observation::PrOpen) {
-                let found = fetch(repo, &dest)
-                    .and_then(|tip| git::is_ancestor(repo, &t.start_commit, &tip));
-                match found {
-                    Err(e) => {
-                        eprintln!("hm work: {}: {e:#}", t.key);
-                        continue;
-                    }
-                    Ok(false) => {
-                        let reason = format!(
-                            "started on {} at {}, which is not in {} (squash or rebase?); cancel it and plan it again",
-                            parent.key, t.start_commit, dest.branch
-                        );
-                        if t.state != "needs_person" || t.reason.as_ref() != Some(&reason) {
-                            let seen = Observation::NeedsPerson { reason };
-                            if work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
-                                tasks[i].state = "needs_person".to_string();
-                                eprintln!("hm work: {} of {} needs a person", t.key, t.plan_id);
-                            }
-                        }
-                        continue;
-                    }
-                    Ok(true) if t.state == "pr_open" => {
-                        if edit_base(&gh, repo, &url, &dest.branch) {
-                            println!(
-                                "hm work: {} of {} now targets {}",
-                                t.key, t.plan_id, dest.branch
-                            );
-                        }
-                        continue;
-                    }
-                    Ok(true) => {}
-                }
-            }
-        }
+        let lower = merged_parent
+            .filter(|_| t.state == "pr_open" || t.state == "needs_person")
+            .map(|p| format!("hm/{}", p.thread_id));
+        let mut on_lower = false;
         let Some(mut seen) = look(
             &gh,
             repo,
             &url,
             &dest,
-            &open_base,
+            (&open_base, lower.as_deref().map(|l| (l, &mut on_lower))),
             &t.approved_commit,
             cancelling,
         ) else {
             continue;
         };
+        if let (true, Some(parent)) = (on_lower, merged_parent) {
+            // One view decided this: the pull request is open on the lower
+            // branch. A task already `needs_person` is left as it is.
+            if t.state != "pr_open" {
+                continue;
+            }
+            let found =
+                fetch(repo, &dest).and_then(|tip| git::is_ancestor(repo, &t.start_commit, &tip));
+            match found {
+                Err(e) => eprintln!("hm work: {}: {e:#}", t.key),
+                Ok(true) => {
+                    if edit_base(&gh, repo, &url, &dest.branch) {
+                        println!(
+                            "hm work: {} of {} now targets {}",
+                            t.key, t.plan_id, dest.branch
+                        );
+                    }
+                }
+                Ok(false) => {
+                    let reason = format!(
+                        "started on {} at {}, which is not in {} (squash or rebase?); cancel it and plan it again",
+                        parent.key, t.start_commit, dest.branch
+                    );
+                    let seen = Observation::NeedsPerson { reason };
+                    if work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
+                        tasks[i].state = "needs_person".to_string();
+                        eprintln!("hm work: {} of {} needs a person", t.key, t.plan_id);
+                    }
+                }
+            }
+            continue;
+        }
         if t.state == "cancelled" && !matches!(seen, Observation::Merged { .. }) {
             // Only a merge is recorded for a cancelled task; nothing is closed.
             continue;
@@ -1115,13 +1111,15 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
 /// What `gh pr view` says about `url`, or `None` when it cannot say. With
 /// `closing`, a pull request closed without a merge and otherwise as expected
 /// is `Closed`, not a matter for a person. An `OPEN` pull request is expected
-/// on `open_base`; any other is expected on the destination branch.
+/// on `open_base`; any other is expected on the destination branch. With
+/// `lower`, an `OPEN` pull request with no other problem and that branch as
+/// base sets the flag and is `PrOpen`.
 fn look(
     gh: &OsString,
     repo: &Path,
     url: &str,
     dest: &Destination,
-    open_base: &str,
+    (open_base, lower): (&str, Option<(&str, &mut bool)>),
     approved: &str,
     closing: bool,
 ) -> Option<Observation> {
@@ -1171,7 +1169,14 @@ fn look(
         &dest.branch
     };
     if base != want {
-        problems.push(format!("its base branch is {base}, not {want}"));
+        match lower {
+            // Open on the branch of the merged task below: the caller decides.
+            Some((l, on_lower)) if state == "OPEN" && base == l && problems.is_empty() => {
+                *on_lower = true;
+                return Some(Observation::PrOpen);
+            }
+            _ => problems.push(format!("its base branch is {base}, not {want}")),
+        }
     }
     if closing && state == "CLOSED" && problems.len() == 1 {
         return Some(Observation::Closed);

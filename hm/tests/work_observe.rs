@@ -1299,7 +1299,8 @@ impl Setup {
             "d=$(dirname \"$0\")\n\
              printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
              case \"$1 $2\" in\n\
-             \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+             \"pr view\") [ -f \"$d/viewfail\" ] && exit 1; \
+             case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
              \"pr edit\") [ -f \"$d/editfail\" ] && exit 1; exit 0;;\n\
              *) exit 9;;\nesac\n",
         );
@@ -1354,6 +1355,19 @@ fn a_parent_merged_with_a_merge_commit_has_the_open_pull_request_retargeted() {
         w.out
             .contains(&format!("hm work: b of {} now targets main", s.id))
     );
+}
+
+#[test]
+fn a_failed_lookup_leaves_the_task_unchanged_and_the_retarget_comes_later() {
+    let s = parent_merged_child_on_lower(false);
+    std::fs::write(s.p("viewfail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(s.edit_calls().is_empty());
+    std::fs::remove_file(s.p("viewfail")).unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(!s.edit_calls().is_empty());
 }
 
 #[test]

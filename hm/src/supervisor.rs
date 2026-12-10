@@ -899,7 +899,30 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let mut tips: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
     // Tasks whose request was merged into the destination without their commit.
     let mut landed: std::collections::BTreeSet<(String, String)> = Default::default();
-    for (i, mut t) in tasks.clone().into_iter().enumerate() {
+    // A task is visited after the task it is built on, whatever their keys.
+    let depths: Vec<usize> = tasks
+        .iter()
+        .map(|o| {
+            let (mut o, mut n) = (o, 0);
+            while let Some(p) = o
+                .parent_key
+                .as_deref()
+                .and_then(|p| tasks.iter().find(|q| q.plan_id == o.plan_id && q.key == p))
+            {
+                o = p;
+                n += 1;
+                if n > tasks.len() {
+                    break;
+                }
+            }
+            n
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..tasks.len()).collect();
+    order.sort_by_key(|&i| depths[i]);
+    let visits: Vec<(usize, work::Observed)> =
+        order.into_iter().map(|i| (i, tasks[i].clone())).collect();
+    for (i, mut t) in visits {
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {
@@ -986,12 +1009,13 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let mut in_dest = false;
         let mut squashed = false;
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
-        if let (true, Some((state, base, _))) = (stacked, &view)
-            && t.state != "merged"
+        if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
             && in_repo
         {
             let into_dest = state == "MERGED" && *base == dest.branch;
-            if !into_dest || matches!(seen, Observation::Merged { .. }) {
+            // A task already `merged` is only rechecked for a merge into the
+            // destination that does not hold its commit.
+            if into_dest || t.state != "merged" {
                 let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
                     continue;
                 };
@@ -1004,7 +1028,14 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     };
                     in_dest = true;
                     on_lower = false;
-                } else if !found && into_dest {
+                } else if found {
+                    // `look` may have reported a moved head; the commit is in.
+                    if let (false, Some(c)) =
+                        (matches!(seen, Observation::Merged { .. }), merge_oid)
+                    {
+                        seen = Observation::Merged { commit: c.clone() };
+                    }
+                } else if into_dest {
                     squashed = true;
                     landed.insert((t.plan_id.clone(), t.key.clone()));
                     seen = Observation::NeedsPerson {
@@ -1181,6 +1212,9 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
     }
 }
 
+/// The state, base branch, head and merge commit that `gh pr view` reported.
+type View = (String, String, String, Option<String>);
+
 /// What `gh pr view` says about `url`, or `None` when it cannot say. With
 /// `closing`, a pull request closed without a merge and otherwise as expected
 /// is `Closed`, not a matter for a person. An `OPEN` pull request is expected
@@ -1195,7 +1229,7 @@ fn look(
     dest: &Destination,
     (open_base, lower): (&str, Option<(&str, &mut bool)>),
     (approved, closing): (&str, bool),
-    view: &mut Option<(String, String, String)>,
+    view: &mut Option<View>,
 ) -> Option<Observation> {
     let mut cmd = Command::new(gh);
     cmd.args(["pr", "view", url, "--json"])
@@ -1224,7 +1258,8 @@ fn look(
     let state = text(&json["state"])?;
     let base = text(&json["baseRefName"])?;
     let head = text(&json["headRefOid"])?;
-    *view = Some((state.clone(), base.clone(), head.clone()));
+    let merge_oid = text(&json["mergeCommit"]["oid"]).filter(|c| !c.is_empty());
+    *view = Some((state.clone(), base.clone(), head.clone(), merge_oid));
     let mut problems = Vec::new();
     let prefix = format!("https://github.com/{}/pull/", dest.repo);
     if !url.starts_with(&prefix) {

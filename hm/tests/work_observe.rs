@@ -1685,7 +1685,9 @@ fn a_chain_is_merged_as_far_as_its_commits_are_in_the_destination() {
     s.join("ta", &a, &b);
     s.join("tb", &b, &c);
     let m = s.land("ta");
-    s.pr_view(1, "MERGED", "main", &s.approved_commit("a"), Some(&m));
+    // `b` went into `a`'s branch, so the head of `a`'s request moved on.
+    let top = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "MERGED", "main", &top, Some(&m));
     // `c` went into `b`'s branch, so the head of `b`'s request moved on.
     let moved = git(&s.repo, &["rev-parse", "tb"]);
     s.pr_view(2, "MERGED", &a, &moved, Some(&m));
@@ -1707,7 +1709,8 @@ fn a_chain_merged_from_the_top_down_is_merged_throughout() {
     s.join("tb", &b, &c);
     s.join("ta", &a, "tb");
     let m = s.land("ta");
-    s.pr_view(1, "MERGED", "main", &s.approved_commit("a"), Some(&m));
+    let top = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "MERGED", "main", &top, Some(&m));
     let moved = git(&s.repo, &["rev-parse", "tb"]);
     s.pr_view(2, "MERGED", &a, &moved, Some(&m));
     s.pr_view(3, "MERGED", &b, &s.approved_commit("c"), Some(&m));
@@ -1781,6 +1784,56 @@ fn a_cancelled_task_whose_request_was_squashed_into_the_destination_needs_a_pers
     s.view("MERGED", "main", &head, Some(&head));
     assert!(s.work().ok);
     assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn a_squash_recorded_as_merged_before_is_rechecked() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let squash = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.set_task("a", "merged", &squash);
+    s.view("MERGED", "main", &head, Some(&squash));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn a_child_sorting_before_its_squashed_parent_gets_the_retarget_diagnostic() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(&[("b", ""), ("a", "b")], &config);
+    assert!(s.work().ok);
+    s.editing_gh();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/1\n").unwrap();
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+         \"pr edit\") exit 0;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    s.by_hand("pr", "b");
+    let head_b = s.approved_commit("b");
+    view_file(&s, "view1", "OPEN", &head_b, None);
+    assert!(s.work().ok);
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "a");
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("b")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    view_file(&s, "view1", "MERGED", &head_b, Some(&head_b));
+    s.view("OPEN", &s.branch("b"), &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "needs_person");
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "needs_person");
+    assert!(reason.unwrap().starts_with("started on b at "));
 }
 
 #[test]

@@ -1290,18 +1290,100 @@ fn a_stacked_pull_request_is_accepted_on_the_lower_branch_only_while_open() {
     );
 }
 
-#[test]
-fn a_parent_merged_in_the_same_run_makes_the_open_lower_base_a_wrong_base() {
+impl Setup {
+    /// A fake `gh` that answers `pr view` like `two_views`, and `pr edit` with
+    /// exit 1 while the file `editfail` exists. Every call goes to `calls`.
+    fn editing_gh(&self) {
+        script(
+            &self.p("gh"),
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+             case \"$1 $2\" in\n\
+             \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+             \"pr edit\") [ -f \"$d/editfail\" ] && exit 1; exit 0;;\n\
+             *) exit 9;;\nesac\n",
+        );
+    }
+
+    fn edit_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("pr edit"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// `a` is merged into `main` (squashed, or with a merge commit) and the pull
+/// request of `b` is still open on `hm/<a>`.
+fn parent_merged_child_on_lower(squash: bool) -> Setup {
     let s = both_open();
     let head_a = s.approved_commit("a");
-    let lower = format!("hm/{}", s.thread("a"));
+    if squash {
+        let branch = format!("hm/{}", s.thread("a"));
+        git(&s.repo, &["merge", "-q", "--squash", &branch]);
+        git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+        git(&s.repo, &["push", "-q", "origin", "main"]);
+    } else {
+        merge(&s, "a");
+    }
     view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
+    let lower = format!("hm/{}", s.thread("a"));
     s.view("OPEN", &lower, &s.approved_commit("b"), None);
-    assert!(s.work().ok);
+    s.editing_gh();
+    s
+}
+
+#[test]
+fn a_parent_merged_with_a_merge_commit_has_the_open_pull_request_retargeted() {
+    let s = parent_merged_child_on_lower(false);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
     assert_eq!(s.state("a"), "merged");
-    let (state, reason, ..) = s.task("b");
-    assert_eq!(state, "needs_person");
-    assert!(reason.unwrap().contains("base branch is"));
+    assert_eq!(s.state("b"), "pr_open");
+    let url = "https://github.com/org/repo/pull/2";
+    let calls = s.edit_calls();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .iter()
+            .all(|c| *c == format!("pr edit {url} --base main"))
+    );
+    assert!(
+        w.out
+            .contains(&format!("hm work: b of {} now targets main", s.id))
+    );
+}
+
+#[test]
+fn a_retarget_that_fails_changes_nothing_and_is_tried_again() {
+    let s = parent_merged_child_on_lower(false);
+    std::fs::write(s.p("editfail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    let first = s.edit_calls().len();
+    assert!(first >= 1);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(s.edit_calls().len() > first);
+}
+
+#[test]
+fn a_parent_merged_as_a_squash_commit_needs_a_person_and_nothing_is_retargeted() {
+    let s = parent_merged_child_on_lower(true);
+    let start = s.approved_commit("a");
+    let want = format!(
+        "started on a at {start}, which is not in main (squash or rebase?); \
+         cancel it and plan it again"
+    );
+    for _ in 0..2 {
+        assert!(s.work().ok);
+        let (state, reason, ..) = s.task("b");
+        assert_eq!(state, "needs_person");
+        assert_eq!(reason.unwrap(), want);
+        assert!(s.edit_calls().is_empty());
+    }
 }
 
 #[test]

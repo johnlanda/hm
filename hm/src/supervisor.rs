@@ -942,6 +942,54 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             Some(parent) => format!("hm/{}", parent.thread_id),
             None => dest.branch.clone(),
         };
+        // The task below is merged and this pull request is still open on its
+        // branch: move it to the destination, once the commit it was started
+        // from is there (rules S2 and S8).
+        let merged_parent = t.parent_key.as_deref().and_then(|p| {
+            tasks
+                .iter()
+                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state == "merged")
+        });
+        if let Some(parent) =
+            merged_parent.filter(|_| t.state == "pr_open" || t.state == "needs_person")
+        {
+            let lower = format!("hm/{}", parent.thread_id);
+            let on_lower = look(&gh, repo, &url, &dest, &lower, &t.approved_commit, false);
+            if on_lower == Some(Observation::PrOpen) {
+                let found = fetch(repo, &dest)
+                    .and_then(|tip| git::is_ancestor(repo, &t.start_commit, &tip));
+                match found {
+                    Err(e) => {
+                        eprintln!("hm work: {}: {e:#}", t.key);
+                        continue;
+                    }
+                    Ok(false) => {
+                        let reason = format!(
+                            "started on {} at {}, which is not in {} (squash or rebase?); cancel it and plan it again",
+                            parent.key, t.start_commit, dest.branch
+                        );
+                        if t.state != "needs_person" || t.reason.as_ref() != Some(&reason) {
+                            let seen = Observation::NeedsPerson { reason };
+                            if work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
+                                tasks[i].state = "needs_person".to_string();
+                                eprintln!("hm work: {} of {} needs a person", t.key, t.plan_id);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(true) if t.state == "pr_open" => {
+                        if edit_base(&gh, repo, &url, &dest.branch) {
+                            println!(
+                                "hm work: {} of {} now targets {}",
+                                t.key, t.plan_id, dest.branch
+                            );
+                        }
+                        continue;
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
         let Some(mut seen) = look(
             &gh,
             repo,
@@ -1025,6 +1073,25 @@ fn pr_state(gh: &OsString, repo: &Path, url: &str) -> Option<String> {
     let done = proc::run(cmd, GH_LIMIT).ok().filter(|d| d.success())?;
     let json: serde_json::Value = serde_json::from_str(&done.stdout).ok()?;
     json["state"].as_str().map(str::to_string)
+}
+
+/// Run `gh pr edit` to give `url` the base `base`; whether it exited 0.
+fn edit_base(gh: &OsString, repo: &Path, url: &str, base: &str) -> bool {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "edit", url, "--base", base])
+        .current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    match proc::run(cmd, GH_LIMIT) {
+        Ok(d) if d.success() => true,
+        Ok(d) => {
+            eprintln!("hm work: gh pr edit {url} failed: {}", d.stderr.trim());
+            false
+        }
+        Err(e) => {
+            eprintln!("hm work: gh pr edit {url}: {e:#}");
+            false
+        }
+    }
 }
 
 /// Run `gh pr close` on `url`; whether it exited 0.

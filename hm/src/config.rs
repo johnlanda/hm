@@ -705,7 +705,33 @@ publish:
         c.work.stack = false;
         let rendered = c.render().unwrap();
         assert!(!rendered.contains("stack"), "{rendered}");
-        assert_eq!(rendered, Config::new("g").render().unwrap());
+    }
+
+    #[test]
+    fn a_configuration_without_work_stack_renders_as_it_did_before_the_key_existed() {
+        // The text the renderer produced before `work.stack` existed; the
+        // hash of an approved configuration is the hash of these bytes.
+        const BEFORE: &str = "\
+version: 1
+gate: g
+allow: []
+thread:
+  rounds: 3
+  deadline_mins: 90
+  turn_mins: 25
+work:
+  max_parallel: 4
+  max_starts: 2
+  max_tasks: 8
+";
+        assert_eq!(Config::new("g").render().unwrap(), BEFORE);
+        assert_eq!(
+            parse("version: 1\ngate: g\nwork:\n  stack: false\n")
+                .unwrap()
+                .render()
+                .unwrap(),
+            BEFORE
+        );
     }
 
     #[test]

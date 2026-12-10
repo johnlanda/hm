@@ -1330,17 +1330,6 @@ fn parent_merged_child_on_lower(squash: bool) -> Setup {
         merge(&s, "a");
     }
     view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
-    if squash {
-        // `a` was recorded merged before this pass (a squash is not seen as
-        // merged by the ancestry rule).
-        approval::open(&s.repo)
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET state = 'merged', merge_commit = ?3 WHERE plan_id = ?1 AND key = ?2",
-                [&s.id, "a", &head_a],
-            )
-            .unwrap();
-    }
     let lower = format!("hm/{}", s.thread("a"));
     s.view("OPEN", &lower, &s.approved_commit("b"), None);
     s.editing_gh();
@@ -1697,7 +1686,9 @@ fn a_chain_is_merged_as_far_as_its_commits_are_in_the_destination() {
     s.join("tb", &b, &c);
     let m = s.land("ta");
     s.pr_view(1, "MERGED", "main", &s.approved_commit("a"), Some(&m));
-    s.pr_view(2, "MERGED", &a, &s.approved_commit("b"), Some(&m));
+    // `c` went into `b`'s branch, so the head of `b`'s request moved on.
+    let moved = git(&s.repo, &["rev-parse", "tb"]);
+    s.pr_view(2, "MERGED", &a, &moved, Some(&m));
     s.pr_view(3, "MERGED", &b, &s.approved_commit("c"), Some(&m));
     let w = s.work();
     assert!(w.ok, "{}", w.err);
@@ -1717,7 +1708,8 @@ fn a_chain_merged_from_the_top_down_is_merged_throughout() {
     s.join("ta", &a, "tb");
     let m = s.land("ta");
     s.pr_view(1, "MERGED", "main", &s.approved_commit("a"), Some(&m));
-    s.pr_view(2, "MERGED", &a, &s.approved_commit("b"), Some(&m));
+    let moved = git(&s.repo, &["rev-parse", "tb"]);
+    s.pr_view(2, "MERGED", &a, &moved, Some(&m));
     s.pr_view(3, "MERGED", &b, &s.approved_commit("c"), Some(&m));
     let w = s.work();
     assert!(w.ok, "{}", w.err);
@@ -1730,6 +1722,9 @@ fn a_sibling_merged_into_the_lower_branch_is_not_merged_with_the_task_below() {
     let (a, b, c) = (s.branch("a"), s.branch("b"), s.branch("c"));
     s.join("ta", &a, &c);
     let m = s.land(&b);
+    // `c` went into `a`'s branch, so the head of `a`'s request moved on.
+    let moved = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "OPEN", "main", &moved, None);
     s.pr_view(2, "MERGED", "main", &s.approved_commit("b"), Some(&m));
     s.pr_view(3, "MERGED", &a, &s.approved_commit("c"), Some(&m));
     let w = s.work();
@@ -1771,6 +1766,42 @@ fn a_merge_into_the_destination_without_the_commit_needs_a_person() {
         reason.unwrap(),
         format!("pull request {URL} is merged but {head} is not in main (squash or rebase?)")
     );
+}
+
+#[test]
+fn a_cancelled_task_whose_request_was_squashed_into_the_destination_needs_a_person() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    s.cancelled_in_db("a");
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    s.view("MERGED", "main", &head, Some(&head));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn a_request_in_another_repository_is_not_credited_with_the_commit() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let m = s.land(&s.branch("a"));
+    assert!(!m.is_empty());
+    std::fs::write(s.p("create_url"), "https://github.com/other/repo/pull/1\n").unwrap();
+    approval::open(&s.repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/other/repo/pull/1' \
+             WHERE plan_id = ?1 AND key = 'a'",
+            [&s.id],
+        )
+        .unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
 }
 
 #[test]

@@ -897,6 +897,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let mut tasks = work::observable(conn)?;
     // The destination's tip, fetched at most once per pass for each branch.
     let mut tips: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    // Tasks whose request was merged into the destination without their commit.
+    let mut landed: std::collections::BTreeSet<(String, String)> = Default::default();
     for (i, mut t) in tasks.clone().into_iter().enumerate() {
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
@@ -942,10 +944,15 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         }
         // An open pull request of a stacked task targets the branch of the task
         // it needs, until that task is merged (rule S2).
+        // A task below whose request GitHub merged into the destination counts
+        // as merged here even when its commit is not there.
+        let gone = |o: &work::Observed| {
+            o.state == "merged" || landed.contains(&(o.plan_id.clone(), o.key.clone()))
+        };
         let open_base = match t.parent_key.as_deref().and_then(|p| {
             tasks
                 .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state != "merged")
+                .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
         }) {
             Some(parent) => format!("hm/{}", parent.thread_id),
             None => dest.branch.clone(),
@@ -956,7 +963,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let merged_parent = t.parent_key.as_deref().and_then(|p| {
             tasks
                 .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state == "merged")
+                .find(|o| o.plan_id == t.plan_id && o.key == p && gone(o))
         });
         let lower = merged_parent
             .filter(|_| t.state == "pr_open" || t.state == "needs_person")
@@ -977,23 +984,17 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         // Rule S7: with stacking, a task is merged when its approved commit is
         // in the destination, however it got there, and not before.
         let mut in_dest = false;
-        // A request reported with a head other than the approved commit says
-        // nothing about that commit.
-        if let (true, Some((state, base, head))) = (stacked, &view)
+        let mut squashed = false;
+        let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
+        if let (true, Some((state, base, _))) = (stacked, &view)
             && t.state != "merged"
-            && *head == t.approved_commit
+            && in_repo
         {
             let into_dest = state == "MERGED" && *base == dest.branch;
             if !into_dest || matches!(seen, Observation::Merged { .. }) {
-                let tip = tips
-                    .entry((dest.push_url.clone(), dest.branch.clone()))
-                    .or_insert_with(|| {
-                        fetch(repo, &dest)
-                            .map_err(|e| eprintln!("hm work: {}: {e:#}", t.key))
-                            .ok()
-                    })
-                    .clone();
-                let Some(tip) = tip else { continue };
+                let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
+                    continue;
+                };
                 let Ok(found) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
                     continue;
                 };
@@ -1004,6 +1005,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     in_dest = true;
                     on_lower = false;
                 } else if !found && into_dest {
+                    squashed = true;
+                    landed.insert((t.plan_id.clone(), t.key.clone()));
                     seen = Observation::NeedsPerson {
                         reason: format!(
                             "pull request {url} is merged but {} is not in {} (squash or rebase?)",
@@ -1019,9 +1022,10 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             if t.state != "pr_open" {
                 continue;
             }
-            let found =
-                fetch(repo, &dest).and_then(|tip| git::is_ancestor(repo, &t.start_commit, &tip));
-            match found {
+            let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
+                continue;
+            };
+            match git::is_ancestor(repo, &t.start_commit, &tip) {
                 Err(e) => eprintln!("hm work: {}: {e:#}", t.key),
                 Ok(true) => {
                     if edit_base(&gh, repo, &url, &dest.branch) {
@@ -1045,7 +1049,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             }
             continue;
         }
-        if t.state == "cancelled" && !matches!(seen, Observation::Merged { .. }) {
+        if t.state == "cancelled" && !squashed && !matches!(seen, Observation::Merged { .. }) {
             // Only a merge is recorded for a cancelled task; nothing is closed.
             continue;
         }
@@ -1084,6 +1088,23 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The destination's tip for this pass: fetched on first use and kept, so
+/// every decision of the pass sees one snapshot. `None` when the fetch failed.
+fn destination_tip(
+    tips: &mut BTreeMap<(String, String), Option<String>>,
+    repo: &Path,
+    dest: &Destination,
+    key: &str,
+) -> Option<String> {
+    tips.entry((dest.push_url.clone(), dest.branch.clone()))
+        .or_insert_with(|| {
+            fetch(repo, dest)
+                .map_err(|e| eprintln!("hm work: {key}: {e:#}"))
+                .ok()
+        })
+        .clone()
 }
 
 /// The pull request recorded in the run database of an approved task's thread.

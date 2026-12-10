@@ -546,6 +546,7 @@ impl Supervisor {
                 config_text: &snap.config_text,
                 publish_json: &serde_json::to_string(dest)?,
                 max_starts: snap.config.work.max_starts,
+                parent_key: None,
             },
         )?;
         match fs::create_dir(&attempt.run_dir)

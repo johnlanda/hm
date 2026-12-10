@@ -291,6 +291,7 @@ impl Setup {
                 config_text: &cfg.render().unwrap(),
                 publish_json: &serde_json::to_string(&approval.destination).unwrap(),
                 max_starts: 2,
+                parent_key: None,
             },
         )
         .unwrap();

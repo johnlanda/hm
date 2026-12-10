@@ -39,12 +39,13 @@ CREATE TABLE IF NOT EXISTS attempts (
     approved_commit TEXT,
     created_at      INTEGER NOT NULL,
     task_hash       TEXT,
+    parent_key      TEXT,
     UNIQUE (plan_id, key, number)
 );
 ";
 
 /// Bring a database created earlier up to date: add `attempts.task_hash` and
-/// rename `attempts.config_json` to `config_text`.
+/// `attempts.parent_key`, and rename `attempts.config_json` to `config_text`.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     fn has(conn: &Connection, column: &str) -> Result<bool> {
         let n: i64 = conn.query_row(
@@ -60,6 +61,13 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has(&tx, "task_hash")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN task_hash TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if !has(conn, "parent_key")? {
+        let tx = immediate(conn)?;
+        if !has(&tx, "parent_key")? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN parent_key TEXT")?;
         }
         tx.commit()?;
     }
@@ -131,6 +139,8 @@ pub struct NewAttempt<'a> {
     pub config_text: &'a str,
     pub publish_json: &'a str,
     pub max_starts: i64,
+    /// The task of the same plan this attempt starts on, if any.
+    pub parent_key: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +157,8 @@ pub struct Attempt {
     pub config_text: String,
     pub publish_json: String,
     pub approval_id: i64,
+    /// The key of the task of the same plan this attempt was started on.
+    pub parent_key: Option<String>,
 }
 
 /// A task's stored state.
@@ -317,8 +329,9 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
     let run_dir = std::path::absolute(a.run_root)?.join(&thread);
     tx.execute(
         "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
-             task_text, config_text, publish_json, approval_id, created_at, task_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             task_text, config_text, publish_json, approval_id, created_at, task_hash,
+             parent_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             a.plan_id,
             a.key,
@@ -331,7 +344,8 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
             a.publish_json,
             a.approval_id,
             system_clock(),
-            a.task_hash
+            a.task_hash,
+            a.parent_key
         ],
     )?;
     tx.execute(
@@ -351,6 +365,7 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
         config_text: a.config_text.to_string(),
         publish_json: a.publish_json.to_string(),
         approval_id: a.approval_id,
+        parent_key: a.parent_key.map(str::to_string),
     })
 }
 
@@ -402,7 +417,7 @@ pub fn finish_attempt(
 pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
     let mut stmt = conn.prepare(
         "SELECT plan_id, key, number, thread_id, run_dir, start_commit, task_text,
-                config_text, publish_json, approval_id, task_hash FROM attempts
+                config_text, publish_json, approval_id, task_hash, parent_key FROM attempts
          WHERE outcome IS NULL ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -418,6 +433,7 @@ pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
             publish_json: r.get(8)?,
             approval_id: r.get(9)?,
             task_hash: r.get(10)?,
+            parent_key: r.get(11)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -439,6 +455,9 @@ pub struct Observed {
     pub publish_json: String,
     /// The configuration the attempt ran under.
     pub config_text: String,
+    /// The attempt's `start_commit` and the task it was started on, if any.
+    pub start_commit: String,
+    pub parent_key: Option<String>,
 }
 
 /// Store `reason` on a task that is still `approved`; whether it was.
@@ -464,7 +483,7 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let mut stmt = conn.prepare(
         "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
                 a.thread_id, a.run_dir, a.approved_commit, a.publish_json,
-                a.config_text
+                a.config_text, a.start_commit, a.parent_key
          FROM tasks t JOIN attempts a
            ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
           AND a.approved_commit IS NOT NULL
@@ -488,6 +507,8 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
             approved_commit: r.get(8)?,
             publish_json: r.get(9)?,
             config_text: r.get(10)?,
+            start_commit: r.get(11)?,
+            parent_key: r.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -847,6 +868,7 @@ mod tests {
             config_text: "{}",
             publish_json: "{}",
             max_starts: max,
+            parent_key: None,
         }
     }
 
@@ -1494,5 +1516,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("k".to_string(), None));
+    }
+
+    #[test]
+    fn migrate_adds_parent_key_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, task_hash TEXT);
+             INSERT INTO attempts (plan_id, key, task_hash) VALUES ('p', 'k', 'h');",
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let row: (String, Option<String>, Option<String>) = c
+            .query_row("SELECT key, task_hash, parent_key FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("k".to_string(), Some("h".to_string()), None));
+    }
+
+    #[test]
+    fn an_attempt_recorded_with_a_parent_key_reads_back_with_it() {
+        let (mut c, _, id) = setup();
+        let mut n = new("a", id, 2);
+        n.parent_key = Some("up");
+        let a = record_attempt(&mut c, &n).unwrap();
+        assert_eq!(a.parent_key.as_deref(), Some("up"));
+        assert_eq!(open_attempts(&c).unwrap(), vec![a.clone()]);
+        finish_attempt(&mut c, &a.thread_id, Outcome::Approved, Some("def")).unwrap();
+        let seen = observable(&c).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].parent_key.as_deref(), Some("up"));
+        assert_eq!(seen[0].start_commit, "abc");
     }
 }

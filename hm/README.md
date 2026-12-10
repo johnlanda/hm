@@ -51,6 +51,7 @@ work:                   # max_parallel and max_starts are used by hm work
   max_parallel: 4
   max_starts: 2
   max_tasks: 8
+  stack: false          # not yet doing anything; true will start a task on the open pull request of the task it needs
 publish:                # optional; hm run records its resolved destination, hm plan approve approves it
   repo: owner/name      # required when publish is present
   remote: origin

@@ -668,6 +668,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
             config_text: "{}",
             publish_json: "{}",
             max_starts: 2,
+            parent_key: None,
         },
     )
     .unwrap();

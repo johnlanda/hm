@@ -801,18 +801,24 @@ impl Supervisor {
     /// nothing on this pass; a task `work::cancel` refuses waits for a later one.
     fn drop_stacked(&mut self) -> Result<()> {
         let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
-        let mut closed = BTreeMap::new();
-        for (key, below, urls) in self.built_on_cancelled()? {
-            let all_closed = urls.iter().all(|u| {
-                *closed
-                    .entry(u.clone())
-                    .or_insert_with(|| pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"))
-            });
-            if all_closed && work::cancel(&mut self.conn, &self.plan_id, &key).is_ok() {
-                eprintln!(
+        let owed = self.built_on_cancelled()?;
+        // Every pull request of every cancelled task below, before any drop.
+        let mut urls: Vec<&String> = owed.iter().flat_map(|o| &o.2).collect();
+        urls.sort();
+        urls.dedup();
+        if !urls
+            .iter()
+            .all(|u| pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"))
+        {
+            return Ok(());
+        }
+        for (key, below, _) in &owed {
+            match work::cancel(&mut self.conn, &self.plan_id, key) {
+                Ok(_) => eprintln!(
                     "hm work: {key} of {} is cancelled: built on {below}, which is cancelled",
                     self.plan_id
-                );
+                ),
+                Err(e) => eprintln!("hm work: {key} is not cancelled yet: {e:#}"),
             }
         }
         Ok(())

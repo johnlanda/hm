@@ -1434,6 +1434,39 @@ fn a_chain_above_a_cancelled_task_is_cancelled_whole() {
 }
 
 #[test]
+fn nothing_is_dropped_unless_every_cancelled_pull_request_is_closed() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 4\n  stack: true\n");
+    let s = Setup::with_config(&[("a", ""), ("x", ""), ("b", "a"), ("y", "x")], &config);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    s.two_views();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "x");
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    s.view("OPEN", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("approved", "approved")
+    );
+    s.cancelled_in_db("a");
+    s.cancelled_in_db("x");
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("approved", "approved")
+    );
+    s.view("CLOSED", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("cancelled", "cancelled")
+    );
+}
+
+#[test]
 fn nothing_is_dropped_while_the_cancelled_pull_request_is_open_merged_or_unreadable() {
     let s = stacked_on_cancelled("OPEN");
     assert!(s.work().ok);

@@ -1011,6 +1011,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
         if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
             && in_repo
+            // An open pull request of a cancelling task is closed first.
+            && !(cancelling && seen == Observation::PrOpen)
         {
             let into_dest = state == "MERGED" && *base == dest.branch;
             // A task already `merged` is only rechecked for a merge into the
@@ -1277,6 +1279,10 @@ fn look(
         // To be closed whatever its base or head.
         return Some(Observation::PrOpen);
     }
+    if closing && state == "CLOSED" && problems.len() == 1 {
+        // Closed without a merge, whatever its base.
+        return Some(Observation::Closed);
+    }
     let want = if state == "OPEN" {
         open_base
     } else {
@@ -1291,9 +1297,6 @@ fn look(
             }
             _ => problems.push(format!("its base branch is {base}, not {want}")),
         }
-    }
-    if closing && state == "CLOSED" && problems.len() == 1 {
-        return Some(Observation::Closed);
     }
     if !problems.is_empty() {
         return Some(Observation::NeedsPerson {

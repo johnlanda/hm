@@ -1514,6 +1514,29 @@ fn a_cancelling_task_has_an_open_pull_request_closed_whatever_its_base() {
 }
 
 #[test]
+fn a_cancelling_task_whose_pull_request_was_closed_on_another_base_is_cancelled() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    s.view("CLOSED", "elsewhere", &s.approved_commit("a"), None);
+    s.cancel_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    assert!(s.closes().is_empty());
+}
+
+#[test]
+fn a_stacked_cancelling_task_with_its_commit_in_the_destination_has_its_open_request_closed() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.cancel_a();
+    s.merge_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    assert_eq!(s.closes().len(), 1);
+}
+
+#[test]
 fn a_cancelling_task_merged_into_the_destination_is_merged_not_closed() {
     let s = Setup::new();
     s.until_pr_is_opened();

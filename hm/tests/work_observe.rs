@@ -105,7 +105,7 @@ impl Setup {
                 "t=$(basename \"$(dirname \"$PWD\")\")\necho \"$t\" >> {d}/starts\n\
                  f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-c-1) f=hold-c;; esac\n\
                  while [ -f {d}/$f ]; do sleep 0.1; done\n\
-                 echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
+                 echo \"work $t\" >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
@@ -1050,6 +1050,34 @@ fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
     assert_eq!(s.creates(), 0);
 }
 
+#[test]
+fn publish_auto_skips_a_task_above_a_cancelled_one() {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    let auto = AUTO.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let conn = approval::open(&s.repo).unwrap();
+    conn.execute(
+        "UPDATE attempts SET config_text = ?1 WHERE key = 'b'",
+        [&auto],
+    )
+    .unwrap();
+    // Cancelled with no pull request URL, which `observable` leaves out.
+    conn.execute(
+        "UPDATE tasks SET state = 'cancelled', pr_url = NULL WHERE key = 'a'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = s.creates();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("b").0, "approved");
+    assert_eq!(s.task("b").1, None);
+    assert_eq!(s.creates(), before);
+}
+
 /// The attempts of task `key`: `(start_commit, parent_key)`.
 fn attempts_of(s: &Setup, key: &str) -> Vec<(String, Option<String>)> {
     let conn = approval::open(&s.repo).unwrap();
@@ -1262,18 +1290,114 @@ fn a_stacked_pull_request_is_accepted_on_the_lower_branch_only_while_open() {
     );
 }
 
-#[test]
-fn a_parent_merged_in_the_same_run_makes_the_open_lower_base_a_wrong_base() {
+impl Setup {
+    /// A fake `gh` that answers `pr view` like `two_views`, and `pr edit` with
+    /// exit 1 while the file `editfail` exists. Every call goes to `calls`.
+    fn editing_gh(&self) {
+        script(
+            &self.p("gh"),
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+             case \"$1 $2\" in\n\
+             \"pr view\") [ -f \"$d/viewfail\" ] && exit 1; \
+             case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+             \"pr edit\") [ -f \"$d/editfail\" ] && exit 1; exit 0;;\n\
+             *) exit 9;;\nesac\n",
+        );
+    }
+
+    fn edit_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("pr edit"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// `a` is merged into `main` (squashed, or with a merge commit) and the pull
+/// request of `b` is still open on `hm/<a>`.
+fn parent_merged_child_on_lower(squash: bool) -> Setup {
     let s = both_open();
     let head_a = s.approved_commit("a");
-    let lower = format!("hm/{}", s.thread("a"));
+    if squash {
+        let branch = format!("hm/{}", s.thread("a"));
+        git(&s.repo, &["merge", "-q", "--squash", &branch]);
+        git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+        git(&s.repo, &["push", "-q", "origin", "main"]);
+    } else {
+        merge(&s, "a");
+    }
     view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
+    let lower = format!("hm/{}", s.thread("a"));
     s.view("OPEN", &lower, &s.approved_commit("b"), None);
-    assert!(s.work().ok);
+    s.editing_gh();
+    s
+}
+
+#[test]
+fn a_parent_merged_with_a_merge_commit_has_the_open_pull_request_retargeted() {
+    let s = parent_merged_child_on_lower(false);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
     assert_eq!(s.state("a"), "merged");
-    let (state, reason, ..) = s.task("b");
-    assert_eq!(state, "needs_person");
-    assert!(reason.unwrap().contains("base branch is"));
+    assert_eq!(s.state("b"), "pr_open");
+    let url = "https://github.com/org/repo/pull/2";
+    let calls = s.edit_calls();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .iter()
+            .all(|c| *c == format!("pr edit {url} --base main"))
+    );
+    assert!(
+        w.out
+            .contains(&format!("hm work: b of {} now targets main", s.id))
+    );
+}
+
+#[test]
+fn a_failed_lookup_leaves_the_task_unchanged_and_the_retarget_comes_later() {
+    let s = parent_merged_child_on_lower(false);
+    std::fs::write(s.p("viewfail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(s.edit_calls().is_empty());
+    std::fs::remove_file(s.p("viewfail")).unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(!s.edit_calls().is_empty());
+}
+
+#[test]
+fn a_retarget_that_fails_changes_nothing_and_is_tried_again() {
+    let s = parent_merged_child_on_lower(false);
+    std::fs::write(s.p("editfail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    let first = s.edit_calls().len();
+    assert!(first >= 1);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert!(s.edit_calls().len() > first);
+}
+
+#[test]
+fn a_parent_merged_as_a_squash_commit_needs_a_person_and_nothing_is_retargeted() {
+    let s = parent_merged_child_on_lower(true);
+    let start = s.approved_commit("a");
+    let want = format!(
+        "started on a at {start}, which is not in main (squash or rebase?); \
+         cancel it and plan it again"
+    );
+    for _ in 0..2 {
+        assert!(s.work().ok);
+        let (state, reason, ..) = s.task("b");
+        assert_eq!(state, "needs_person");
+        assert_eq!(reason.unwrap(), want);
+        assert!(s.edit_calls().is_empty());
+    }
 }
 
 #[test]
@@ -1296,4 +1420,451 @@ fn a_task_without_a_parent_is_checked_against_the_destination_in_every_state() {
             .unwrap()
             .contains("base branch is hm/other, not main")
     );
+}
+
+impl Setup {
+    /// Task `key` is `cancelled` in the work database, its pull request kept.
+    fn cancelled_in_db(&self, key: &str) {
+        approval::open(&self.repo)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET state = 'cancelled' WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key],
+            )
+            .unwrap();
+    }
+
+    /// A fake `gh` that answers `pr view` of pull request 1 from `view1`,
+    /// any other from `view`, and `pr close` with success.
+    fn two_views(&self) {
+        script(
+            &self.p("gh"),
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+             case \"$1 $2\" in\n\
+             \"pr view\") [ -f \"$d/fail\" ] && exit 1; \
+             case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+             \"pr create\") cat \"$d/create_url\";;\n\
+             \"pr close\") [ -f \"$d/closefail\" ] && exit 1; exit 0;;\n\
+             *) exit 9;;\nesac\n",
+        );
+    }
+}
+
+/// `a` is cancelled with a pull request that `view1` shows as `state`; `b`
+/// is stacked on it, `approved`.
+fn stacked_on_cancelled(state: &str) -> Setup {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    s.cancelled_in_db("a");
+    s.two_views();
+    view_file(&s, "view1", state, &s.approved_commit("a"), None);
+    s
+}
+
+#[test]
+fn a_task_built_on_a_cancelled_task_with_a_closed_pull_request_is_cancelled() {
+    let s = stacked_on_cancelled("CLOSED");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(
+        w.err
+            .contains("is cancelled: built on a, which is cancelled"),
+        "{}",
+        w.err
+    );
+    assert_eq!(s.state("b"), "cancelled");
+}
+
+#[test]
+fn a_pr_open_task_built_on_a_cancelled_task_is_closed_then_cancelled() {
+    let s = both_open();
+    s.cancelled_in_db("a");
+    s.two_views();
+    let lower = format!("hm/{}", s.thread("a"));
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", &lower, &s.approved_commit("b"), None);
+    std::fs::write(s.p("closefail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "cancelling");
+    std::fs::remove_file(s.p("closefail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "cancelled", "{}", w.err);
+}
+
+#[test]
+fn a_chain_above_a_cancelled_task_is_cancelled_whole() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(&[("a", ""), ("b", "a"), ("c", "b")], &config);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    // Stacking is one level deep, so `c`, built on `b`, is recorded by hand.
+    let conn = approval::open(&s.repo).unwrap();
+    conn.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit, \
+         task_text, config_text, publish_json, approval_id, outcome, approved_commit, \
+         created_at, parent_key) \
+         SELECT plan_id, 'c', 1, plan_id || '-c-1', run_dir, start_commit, task_text, \
+         config_text, publish_json, approval_id, outcome, approved_commit, created_at, 'b' \
+         FROM attempts WHERE plan_id = ?1 AND key = 'b'",
+        [&s.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET state = 'approved' WHERE plan_id = ?1 AND key = 'c'",
+        [&s.id],
+    )
+    .unwrap();
+    s.cancelled_in_db("a");
+    s.two_views();
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "cancelled");
+    assert_eq!(s.state("c"), "cancelled");
+}
+
+#[test]
+fn nothing_is_dropped_unless_every_cancelled_pull_request_is_closed() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 4\n  stack: true\n");
+    let s = Setup::with_config(&[("a", ""), ("x", ""), ("b", "a"), ("y", "x")], &config);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    s.two_views();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "x");
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    s.view("OPEN", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("approved", "approved")
+    );
+    s.cancelled_in_db("a");
+    s.cancelled_in_db("x");
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("approved", "approved")
+    );
+    s.view("CLOSED", "main", &s.approved_commit("x"), None);
+    assert!(s.work().ok);
+    assert_eq!(
+        (s.state("b").as_str(), s.state("y").as_str()),
+        ("cancelled", "cancelled")
+    );
+}
+
+#[test]
+fn nothing_is_dropped_while_the_cancelled_pull_request_is_open_merged_or_unreadable() {
+    let s = stacked_on_cancelled("OPEN");
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    view_file(&s, "view1", "MERGED", &head, Some(&merge));
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    assert_eq!(s.state("a"), "merged");
+    // A failing `gh` changes nothing.
+    let s = stacked_on_cancelled("CLOSED");
+    std::fs::write(s.p("fail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+}
+
+impl Setup {
+    fn set_task(&self, key: &str, state: &str, merge_commit: &str) {
+        approval::open(&self.repo)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET state = ?3, merge_commit = NULLIF(?4, '') \
+                 WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key, state, merge_commit],
+            )
+            .unwrap();
+    }
+
+    /// Branch `new` is `base` with `other` merged into it.
+    fn join(&self, new: &str, base: &str, other: &str) {
+        git(&self.repo, &["checkout", "-q", "-b", new, base]);
+        let args = ["merge", "-q", "--no-ff", "-s", "ours", "-m", "join", other];
+        git(&self.repo, &args);
+        git(&self.repo, &["checkout", "-q", "main"]);
+    }
+
+    /// Merge `branch` into `main` with a merge commit and push it.
+    fn land(&self, branch: &str) -> String {
+        git(
+            &self.repo,
+            &["merge", "-q", "--no-ff", "-m", "land", branch],
+        );
+        git(&self.repo, &["push", "-q", "origin", "main"]);
+        git(&self.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn pr_view(&self, n: u32, state: &str, base: &str, head: &str, merge: Option<&str>) {
+        self.view(state, base, head, merge);
+        std::fs::rename(self.p("view"), self.p(&format!("view{n}"))).unwrap();
+    }
+
+    fn branch(&self, key: &str) -> String {
+        format!("hm/{}", self.thread(key))
+    }
+}
+
+/// Stacked tasks `a`, `b` (on `a`) and `c` (on `b` if `chain`, else on `a`),
+/// each with a pull request (`pull/1` to `pull/3`) that the fake `gh` reads
+/// from `view1` to `view3`. All three are `pr_open`.
+fn three_pull_requests(chain: bool) -> Setup {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let c_needs = if chain { "b" } else { "a" };
+    let s = Setup::with_config(&[("a", ""), ("b", "a"), ("c", c_needs)], &config);
+    assert!(s.work().ok);
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; */2) cat \"$d/view2\";; \
+         *) cat \"$d/view3\";; esac;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    let url = |n: u32| format!("https://github.com/org/repo/pull/{n}\n");
+    let head = |k: &str| s.approved_commit(k);
+    std::fs::write(s.p("create_url"), url(1)).unwrap();
+    s.by_hand("pr", "a");
+    s.pr_view(1, "OPEN", "main", &head("a"), None);
+    assert!(s.work().ok);
+    std::fs::write(s.p("create_url"), url(2)).unwrap();
+    s.by_hand("pr", "b");
+    if chain {
+        // `a` is taken as merged for the moment, so that `b`'s open pull
+        // request is on the destination and `c` may start on it.
+        s.set_task("a", "merged", &head("a"));
+        s.pr_view(1, "MERGED", "main", &head("a"), Some(&head("a")));
+    } else {
+        s.pr_view(2, "OPEN", &s.branch("a"), &head("b"), None);
+    }
+    if chain {
+        s.pr_view(2, "OPEN", "main", &head("b"), None);
+    }
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(attempts_of(&s, "c").len(), 1, "{}", w.err);
+    std::fs::write(s.p("create_url"), url(3)).unwrap();
+    s.by_hand("pr", "c");
+    s.set_task("a", "pr_open", "");
+    s.pr_view(1, "OPEN", "main", &head("a"), None);
+    s.pr_view(2, "OPEN", &s.branch("a"), &head("b"), None);
+    let below = if chain { "b" } else { "a" };
+    s.pr_view(3, "OPEN", &s.branch(below), &head("c"), None);
+    for k in ["a", "b", "c"] {
+        assert_eq!(s.state(k), "pr_open", "{k}");
+    }
+    s
+}
+
+fn states(s: &Setup) -> Vec<String> {
+    ["a", "b", "c"].iter().map(|k| s.state(k)).collect()
+}
+
+#[test]
+fn a_chain_is_merged_as_far_as_its_commits_are_in_the_destination() {
+    // The branch of `b` goes into that of `a`, then `c`'s into `b`'s, then
+    // `a`'s into the destination: `c` is not there.
+    let s = three_pull_requests(true);
+    let (a, b, c) = (s.branch("a"), s.branch("b"), s.branch("c"));
+    s.join("ta", &a, &b);
+    s.join("tb", &b, &c);
+    let m = s.land("ta");
+    // `b` went into `a`'s branch, so the head of `a`'s request moved on.
+    let top = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "MERGED", "main", &top, Some(&m));
+    // `c` went into `b`'s branch, so the head of `b`'s request moved on.
+    let moved = git(&s.repo, &["rev-parse", "tb"]);
+    s.pr_view(2, "MERGED", &a, &moved, Some(&m));
+    s.pr_view(3, "MERGED", &b, &s.approved_commit("c"), Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(states(&s), ["merged", "merged", "needs_person"]);
+    assert_eq!(s.task("b").3, Some(s.approved_commit("b")));
+    assert!(w.err.contains(&format!(
+        "hm work: b of {} is merged: its commit is in main",
+        s.id
+    )));
+}
+
+#[test]
+fn a_chain_merged_from_the_top_down_is_merged_throughout() {
+    let s = three_pull_requests(true);
+    let (a, b, c) = (s.branch("a"), s.branch("b"), s.branch("c"));
+    s.join("tb", &b, &c);
+    s.join("ta", &a, "tb");
+    let m = s.land("ta");
+    let top = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "MERGED", "main", &top, Some(&m));
+    let moved = git(&s.repo, &["rev-parse", "tb"]);
+    s.pr_view(2, "MERGED", &a, &moved, Some(&m));
+    s.pr_view(3, "MERGED", &b, &s.approved_commit("c"), Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(states(&s), ["merged", "merged", "merged"]);
+}
+
+#[test]
+fn a_sibling_merged_into_the_lower_branch_is_not_merged_with_the_task_below() {
+    let s = three_pull_requests(false);
+    let (a, b, c) = (s.branch("a"), s.branch("b"), s.branch("c"));
+    s.join("ta", &a, &c);
+    let m = s.land(&b);
+    // `c` went into `a`'s branch, so the head of `a`'s request moved on.
+    let moved = git(&s.repo, &["rev-parse", "ta"]);
+    s.pr_view(1, "OPEN", "main", &moved, None);
+    s.pr_view(2, "MERGED", "main", &s.approved_commit("b"), Some(&m));
+    s.pr_view(3, "MERGED", &a, &s.approved_commit("c"), Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(states(&s), ["merged", "merged", "needs_person"]);
+}
+
+#[test]
+fn a_closed_pull_request_whose_commit_landed_through_another_is_merged() {
+    let s = two_pull_requests(&[("a", ""), ("b", ""), ("d", "a")], "b");
+    s.join("tb", &s.branch("b"), &s.branch("a"));
+    let m = s.land("tb");
+    let a = s.approved_commit("a");
+    view_file(&s, "view1", "CLOSED", &a, None);
+    view_file(&s, "view2", "MERGED", &s.approved_commit("b"), Some(&m));
+    assert!(attempts_of(&s, "d").is_empty());
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    assert_eq!(s.task("a").3, Some(a));
+    assert_eq!(attempts_of(&s, "d").len(), 1, "{}", w.err);
+}
+
+#[test]
+fn a_merge_into_the_destination_without_the_commit_needs_a_person() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    s.view("MERGED", "main", &head, Some(&head));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "needs_person");
+    assert_eq!(
+        reason.unwrap(),
+        format!("pull request {URL} is merged but {head} is not in main (squash or rebase?)")
+    );
+}
+
+#[test]
+fn a_cancelled_task_whose_request_was_squashed_into_the_destination_needs_a_person() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    s.cancelled_in_db("a");
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    s.view("MERGED", "main", &head, Some(&head));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn a_squash_recorded_as_merged_before_is_rechecked() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let squash = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.set_task("a", "merged", &squash);
+    s.view("MERGED", "main", &head, Some(&squash));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn a_child_sorting_before_its_squashed_parent_gets_the_retarget_diagnostic() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(&[("b", ""), ("a", "b")], &config);
+    assert!(s.work().ok);
+    s.editing_gh();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/1\n").unwrap();
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+         \"pr edit\") exit 0;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    s.by_hand("pr", "b");
+    let head_b = s.approved_commit("b");
+    view_file(&s, "view1", "OPEN", &head_b, None);
+    assert!(s.work().ok);
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "a");
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("b")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    view_file(&s, "view1", "MERGED", &head_b, Some(&head_b));
+    s.view("OPEN", &s.branch("b"), &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "needs_person");
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "needs_person");
+    assert!(reason.unwrap().starts_with("started on b at "));
+}
+
+#[test]
+fn a_request_in_another_repository_is_not_credited_with_the_commit() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let m = s.land(&s.branch("a"));
+    assert!(!m.is_empty());
+    std::fs::write(s.p("create_url"), "https://github.com/other/repo/pull/1\n").unwrap();
+    approval::open(&s.repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/other/repo/pull/1' \
+             WHERE plan_id = ?1 AND key = 'a'",
+            [&s.id],
+        )
+        .unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn without_stacking_a_squashed_pull_request_is_merged_as_before() {
+    let s = stacked(false);
+    let head = s.approved_commit("a");
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    s.view("MERGED", "main", &head, Some(&head));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "merged");
 }

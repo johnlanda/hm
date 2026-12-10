@@ -169,11 +169,13 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         halted: None,
     };
     observe(&mut sup.conn, &sup.repo)?;
+    sup.drop_stacked()?;
     sup.adopt_open(true)?;
     loop {
         // Also after reconciling and after each wake-up: a thread that
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
+        sup.drop_stacked()?;
         sup.publish()?;
         sup.dispatch()?;
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
@@ -404,6 +406,10 @@ impl Supervisor {
             if !waiting || !auto {
                 continue;
             }
+            // Nothing above a cancelled task is published, and no reason is stored.
+            if work::cancel_below(&self.conn, &t.plan_id, &t.key)? {
+                continue;
+            }
             if self.verify_or_halt().is_none() {
                 return Ok(());
             }
@@ -424,6 +430,10 @@ impl Supervisor {
                     .map_or_else(|| "hm pr failed".to_string(), |l| l.trim().to_string()),
                 Err(e) => format!("{e:#}"),
             };
+            // A cancel below that arrived meanwhile is the reason, not a failure.
+            if work::cancel_below(&self.conn, &t.plan_id, &t.key)? {
+                continue;
+            }
             eprintln!("hm work: {} of {}: publish failed: {why}", t.key, t.plan_id);
             let reason = format!("publish failed: {why}");
             work::set_reason_if_approved(&mut self.conn, &t.plan_id, &t.key, &reason)?;
@@ -739,12 +749,79 @@ impl Supervisor {
     /// Whether a task of this plan is `approved`, `pushing`, `pr_open` or
     /// `cancelling` in the database.
     fn pr_may_merge(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
+        let any: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
              AND state IN ('approved', 'pushing', 'pr_open', 'cancelling'))",
             [&self.plan_id],
             |r| r.get(0),
-        )?)
+        )?;
+        Ok(any || !self.built_on_cancelled()?.is_empty())
+    }
+
+    /// The tasks of this plan that are `needs_person`, `approved` or `pr_open`
+    /// and have a `cancelled` task below, read from the tasks table: the key,
+    /// the nearest cancelled task below, and the pull request URLs of the
+    /// cancelled ones below.
+    fn built_on_cancelled(&self) -> Result<Vec<(String, String, Vec<String>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
+        let rows = stmt
+            .query_map([&self.plan_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (key, state, _) in &rows {
+            if !matches!(state.as_str(), "needs_person" | "approved" | "pr_open") {
+                continue;
+            }
+            let dead: Vec<_> = work::below(&self.conn, &self.plan_id, key)?
+                .into_iter()
+                .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
+                .collect();
+            // One with no pull request to look at cannot be seen closed.
+            if let Some(first) = dead.first()
+                && dead.iter().all(|d| d.2.is_some())
+            {
+                let urls = dead.iter().filter_map(|d| d.2.clone()).collect();
+                out.push((key.clone(), first.0.clone(), urls));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rule S3: cancel what is built on a cancelled task, once every
+    /// cancelled task below it has a pull request GitHub shows as `CLOSED`.
+    /// A `gh` failure, or a pull request that is open or merged, drops
+    /// nothing on this pass; a task `work::cancel` refuses waits for a later one.
+    fn drop_stacked(&mut self) -> Result<()> {
+        let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
+        let owed = self.built_on_cancelled()?;
+        // Every pull request of every cancelled task below, before any drop.
+        let mut urls: Vec<&String> = owed.iter().flat_map(|o| &o.2).collect();
+        urls.sort();
+        urls.dedup();
+        if !urls
+            .iter()
+            .all(|u| pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"))
+        {
+            return Ok(());
+        }
+        for (key, below, _) in &owed {
+            match work::cancel(&mut self.conn, &self.plan_id, key) {
+                Ok(_) => eprintln!(
+                    "hm work: {key} of {} is cancelled: built on {below}, which is cancelled",
+                    self.plan_id
+                ),
+                Err(e) => eprintln!("hm work: {key} is not cancelled yet: {e:#}"),
+            }
+        }
+        Ok(())
     }
 
     /// Block until a child exits, or until the poll interval has passed and
@@ -818,7 +895,34 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     // `tasks` follows the states recorded in this pass, so a task is judged
     // against the state its parent has now.
     let mut tasks = work::observable(conn)?;
-    for (i, mut t) in tasks.clone().into_iter().enumerate() {
+    // The destination's tip, fetched at most once per pass for each branch.
+    let mut tips: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    // Tasks whose request was merged into the destination without their commit.
+    let mut landed: std::collections::BTreeSet<(String, String)> = Default::default();
+    // A task is visited after the task it is built on, whatever their keys.
+    let depths: Vec<usize> = tasks
+        .iter()
+        .map(|o| {
+            let (mut o, mut n) = (o, 0);
+            while let Some(p) = o
+                .parent_key
+                .as_deref()
+                .and_then(|p| tasks.iter().find(|q| q.plan_id == o.plan_id && q.key == p))
+            {
+                o = p;
+                n += 1;
+                if n > tasks.len() {
+                    break;
+                }
+            }
+            n
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..tasks.len()).collect();
+    order.sort_by_key(|&i| depths[i]);
+    let visits: Vec<(usize, work::Observed)> =
+        order.into_iter().map(|i| (i, tasks[i].clone())).collect();
+    for (i, mut t) in visits {
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {
@@ -855,28 +959,128 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             None => continue,
         };
         let cancelling = t.state == "cancelling";
+        let stacked =
+            Config::parse(&t.config_text, "the recorded configuration").is_ok_and(|c| c.work.stack);
+        if stacked && t.state == "merged" && t.merge_commit.as_deref() == Some(&t.approved_commit) {
+            // Recorded as merged because its commit is in the destination.
+            continue;
+        }
         // An open pull request of a stacked task targets the branch of the task
         // it needs, until that task is merged (rule S2).
+        // A task below whose request GitHub merged into the destination counts
+        // as merged here even when its commit is not there.
+        let gone = |o: &work::Observed| {
+            o.state == "merged" || landed.contains(&(o.plan_id.clone(), o.key.clone()))
+        };
         let open_base = match t.parent_key.as_deref().and_then(|p| {
             tasks
                 .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state != "merged")
+                .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
         }) {
             Some(parent) => format!("hm/{}", parent.thread_id),
             None => dest.branch.clone(),
         };
+        // The task below is merged and this pull request is still open on its
+        // branch: move it to the destination, once the commit it was started
+        // from is there (rules S2 and S8).
+        let merged_parent = t.parent_key.as_deref().and_then(|p| {
+            tasks
+                .iter()
+                .find(|o| o.plan_id == t.plan_id && o.key == p && gone(o))
+        });
+        let lower = merged_parent
+            .filter(|_| t.state == "pr_open" || t.state == "needs_person")
+            .map(|p| format!("hm/{}", p.thread_id));
+        let mut on_lower = false;
+        let mut view = None;
         let Some(mut seen) = look(
             &gh,
             repo,
             &url,
             &dest,
-            &open_base,
-            &t.approved_commit,
-            cancelling,
+            (&open_base, lower.as_deref().map(|l| (l, &mut on_lower))),
+            (&t.approved_commit, cancelling),
+            &mut view,
         ) else {
             continue;
         };
-        if t.state == "cancelled" && !matches!(seen, Observation::Merged { .. }) {
+        // Rule S7: with stacking, a task is merged when its approved commit is
+        // in the destination, however it got there, and not before.
+        let mut in_dest = false;
+        let mut squashed = false;
+        let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
+        if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
+            && in_repo
+        {
+            let into_dest = state == "MERGED" && *base == dest.branch;
+            // A task already `merged` is only rechecked for a merge into the
+            // destination that does not hold its commit.
+            if into_dest || t.state != "merged" {
+                let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
+                    continue;
+                };
+                let Ok(found) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
+                    continue;
+                };
+                if found && !into_dest {
+                    seen = Observation::Merged {
+                        commit: t.approved_commit.clone(),
+                    };
+                    in_dest = true;
+                    on_lower = false;
+                } else if found {
+                    // `look` may have reported a moved head; the commit is in.
+                    if let (false, Some(c)) =
+                        (matches!(seen, Observation::Merged { .. }), merge_oid)
+                    {
+                        seen = Observation::Merged { commit: c.clone() };
+                    }
+                } else if into_dest {
+                    squashed = true;
+                    landed.insert((t.plan_id.clone(), t.key.clone()));
+                    seen = Observation::NeedsPerson {
+                        reason: format!(
+                            "pull request {url} is merged but {} is not in {} (squash or rebase?)",
+                            t.approved_commit, dest.branch
+                        ),
+                    };
+                }
+            }
+        }
+        if let (true, Some(parent)) = (on_lower, merged_parent) {
+            // One view decided this: the pull request is open on the lower
+            // branch. A task already `needs_person` is left as it is.
+            if t.state != "pr_open" {
+                continue;
+            }
+            let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
+                continue;
+            };
+            match git::is_ancestor(repo, &t.start_commit, &tip) {
+                Err(e) => eprintln!("hm work: {}: {e:#}", t.key),
+                Ok(true) => {
+                    if edit_base(&gh, repo, &url, &dest.branch) {
+                        println!(
+                            "hm work: {} of {} now targets {}",
+                            t.key, t.plan_id, dest.branch
+                        );
+                    }
+                }
+                Ok(false) => {
+                    let reason = format!(
+                        "started on {} at {}, which is not in {} (squash or rebase?); cancel it and plan it again",
+                        parent.key, t.start_commit, dest.branch
+                    );
+                    let seen = Observation::NeedsPerson { reason };
+                    if work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
+                        tasks[i].state = "needs_person".to_string();
+                        eprintln!("hm work: {} of {} needs a person", t.key, t.plan_id);
+                    }
+                }
+            }
+            continue;
+        }
+        if t.state == "cancelled" && !squashed && !matches!(seen, Observation::Merged { .. }) {
             // Only a merge is recorded for a cancelled task; nothing is closed.
             continue;
         }
@@ -907,10 +1111,31 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         tasks[i].state = state.to_string();
         match reason {
             Some(why) => eprintln!("hm work: {} of {} needs a person: {why}", t.key, t.plan_id),
+            None if in_dest => eprintln!(
+                "hm work: {} of {} is merged: its commit is in {}",
+                t.key, t.plan_id, dest.branch
+            ),
             None => eprintln!("hm work: {} of {} is {state}", t.key, t.plan_id),
         }
     }
     Ok(())
+}
+
+/// The destination's tip for this pass: fetched on first use and kept, so
+/// every decision of the pass sees one snapshot. `None` when the fetch failed.
+fn destination_tip(
+    tips: &mut BTreeMap<(String, String), Option<String>>,
+    repo: &Path,
+    dest: &Destination,
+    key: &str,
+) -> Option<String> {
+    tips.entry((dest.push_url.clone(), dest.branch.clone()))
+        .or_insert_with(|| {
+            fetch(repo, dest)
+                .map_err(|e| eprintln!("hm work: {key}: {e:#}"))
+                .ok()
+        })
+        .clone()
 }
 
 /// The pull request recorded in the run database of an approved task's thread.
@@ -939,6 +1164,36 @@ fn recorded_pull_request(t: &work::Observed) -> Option<String> {
     }
 }
 
+/// The `state` that the view of `url` gives, or `None` when it fails.
+fn pr_state(gh: &OsString, repo: &Path, url: &str) -> Option<String> {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "view", url, "--json", "state"])
+        .current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    let done = proc::run(cmd, GH_LIMIT).ok().filter(|d| d.success())?;
+    let json: serde_json::Value = serde_json::from_str(&done.stdout).ok()?;
+    json["state"].as_str().map(str::to_string)
+}
+
+/// Run `gh pr edit` to give `url` the base `base`; whether it exited 0.
+fn edit_base(gh: &OsString, repo: &Path, url: &str, base: &str) -> bool {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "edit", url, "--base", base])
+        .current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    match proc::run(cmd, GH_LIMIT) {
+        Ok(d) if d.success() => true,
+        Ok(d) => {
+            eprintln!("hm work: gh pr edit {url} failed: {}", d.stderr.trim());
+            false
+        }
+        Err(e) => {
+            eprintln!("hm work: gh pr edit {url}: {e:#}");
+            false
+        }
+    }
+}
+
 /// Run `gh pr close` on `url`; whether it exited 0.
 fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
     let mut cmd = Command::new(gh);
@@ -957,18 +1212,24 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
     }
 }
 
+/// The state, base branch, head and merge commit that `gh pr view` reported.
+type View = (String, String, String, Option<String>);
+
 /// What `gh pr view` says about `url`, or `None` when it cannot say. With
 /// `closing`, a pull request closed without a merge and otherwise as expected
 /// is `Closed`, not a matter for a person. An `OPEN` pull request is expected
-/// on `open_base`; any other is expected on the destination branch.
+/// on `open_base`; any other is expected on the destination branch. With
+/// `lower`, an `OPEN` pull request with no other problem and that branch as
+/// base sets the flag and is `PrOpen`. `view` receives the state, base branch
+/// and head GitHub reported, once they have been read.
 fn look(
     gh: &OsString,
     repo: &Path,
     url: &str,
     dest: &Destination,
-    open_base: &str,
-    approved: &str,
-    closing: bool,
+    (open_base, lower): (&str, Option<(&str, &mut bool)>),
+    (approved, closing): (&str, bool),
+    view: &mut Option<View>,
 ) -> Option<Observation> {
     let mut cmd = Command::new(gh);
     cmd.args(["pr", "view", url, "--json"])
@@ -997,6 +1258,8 @@ fn look(
     let state = text(&json["state"])?;
     let base = text(&json["baseRefName"])?;
     let head = text(&json["headRefOid"])?;
+    let merge_oid = text(&json["mergeCommit"]["oid"]).filter(|c| !c.is_empty());
+    *view = Some((state.clone(), base.clone(), head.clone(), merge_oid));
     let mut problems = Vec::new();
     let prefix = format!("https://github.com/{}/pull/", dest.repo);
     if !url.starts_with(&prefix) {
@@ -1016,7 +1279,14 @@ fn look(
         &dest.branch
     };
     if base != want {
-        problems.push(format!("its base branch is {base}, not {want}"));
+        match lower {
+            // Open on the branch of the merged task below: the caller decides.
+            Some((l, on_lower)) if state == "OPEN" && base == l && problems.is_empty() => {
+                *on_lower = true;
+                return Some(Observation::PrOpen);
+            }
+            _ => problems.push(format!("its base branch is {base}, not {want}")),
+        }
     }
     if closing && state == "CLOSED" && problems.len() == 1 {
         return Some(Observation::Closed);

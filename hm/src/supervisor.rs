@@ -815,8 +815,10 @@ impl Supervisor {
 /// and is made again on the next pass.
 fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
-    let tasks = work::observable(conn)?;
-    for mut t in tasks.clone() {
+    // `tasks` follows the states recorded in this pass, so a task is judged
+    // against the state its parent has now.
+    let mut tasks = work::observable(conn)?;
+    for (i, mut t) in tasks.clone().into_iter().enumerate() {
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {
@@ -843,6 +845,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                         }
                         eprintln!("hm work: {} of {} is pr_open", t.key, t.plan_id);
                         t.state = "pr_open".to_string();
+                        tasks[i].state = t.state.clone();
                         t.pr_url = Some(u.clone());
                         u
                     }
@@ -901,6 +904,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         if !work::observed(conn, &t.plan_id, &t.key, &t.state, &url, &seen)? {
             continue;
         }
+        tasks[i].state = state.to_string();
         match reason {
             Some(why) => eprintln!("hm work: {} of {} needs a person: {why}", t.key, t.plan_id),
             None => eprintln!("hm work: {} of {} is {state}", t.key, t.plan_id),

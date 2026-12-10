@@ -1263,6 +1263,20 @@ fn a_stacked_pull_request_is_accepted_on_the_lower_branch_only_while_open() {
 }
 
 #[test]
+fn a_parent_merged_in_the_same_run_makes_the_open_lower_base_a_wrong_base() {
+    let s = both_open();
+    let head_a = s.approved_commit("a");
+    let lower = format!("hm/{}", s.thread("a"));
+    view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
+    s.view("OPEN", &lower, &s.approved_commit("b"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "merged");
+    let (state, reason, ..) = s.task("b");
+    assert_eq!(state, "needs_person");
+    assert!(reason.unwrap().contains("base branch is"));
+}
+
+#[test]
 fn a_task_without_a_parent_is_checked_against_the_destination_in_every_state() {
     let s = Setup::new();
     s.until_pr_is_opened();

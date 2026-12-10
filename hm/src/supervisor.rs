@@ -674,10 +674,10 @@ impl Supervisor {
                 "pull request {url} of {parent} is not open at its approved commit"
             ));
         }
-        if field("baseRefName") != dest.branch {
+        let base = open_base(&observed, t, dest, |o| o.state == "merged");
+        if field("baseRefName") != base {
             return Err(format!(
-                "pull request {url} of {parent} is not against {}",
-                dest.branch
+                "pull request {url} of {parent} is not against {base}"
             ));
         }
         Ok(t.approved_commit.clone())
@@ -885,6 +885,24 @@ impl Supervisor {
     }
 }
 
+/// The base the open pull request of `t` must have: the branch of the task
+/// it is built on while `gone` is false for that task, else the destination's.
+fn open_base(
+    tasks: &[work::Observed],
+    t: &work::Observed,
+    dest: &Destination,
+    gone: impl Fn(&work::Observed) -> bool,
+) -> String {
+    match t.parent_key.as_deref().and_then(|p| {
+        tasks
+            .iter()
+            .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
+    }) {
+        Some(below) => format!("hm/{}", below.thread_id),
+        None => dest.branch.clone(),
+    }
+}
+
 /// Look at the pull request of every task of every plan in the database and
 /// move the task to what GitHub shows. `hm work` only observes, except that it
 /// closes the pull request of a `cancelling` task: a person runs `hm pr` and
@@ -972,14 +990,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let gone = |o: &work::Observed| {
             o.state == "merged" || landed.contains(&(o.plan_id.clone(), o.key.clone()))
         };
-        let open_base = match t.parent_key.as_deref().and_then(|p| {
-            tasks
-                .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
-        }) {
-            Some(parent) => format!("hm/{}", parent.thread_id),
-            None => dest.branch.clone(),
-        };
+        let open_base = open_base(&tasks, &t, &dest, gone);
         // The task below is merged and this pull request is still open on its
         // branch: move it to the destination, once the commit it was started
         // from is there (rules S2 and S8).
@@ -1011,6 +1022,9 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
         if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
             && in_repo
+            // A cancelling task's open request is closed first, and a closed
+            // one is recorded without waiting for the destination.
+            && !(cancelling && matches!(seen, Observation::PrOpen | Observation::Closed))
         {
             let into_dest = state == "MERGED" && *base == dest.branch;
             // A task already `merged` is only rechecked for a merge into the
@@ -1273,6 +1287,14 @@ fn look(
         "MERGED" | "OPEN" => {}
         _ => return None,
     }
+    if closing && state == "OPEN" && problems.is_empty() {
+        // To be closed whatever its base or head.
+        return Some(Observation::PrOpen);
+    }
+    if closing && state == "CLOSED" && problems.len() == 1 {
+        // Closed without a merge, whatever its base.
+        return Some(Observation::Closed);
+    }
     let want = if state == "OPEN" {
         open_base
     } else {
@@ -1287,9 +1309,6 @@ fn look(
             }
             _ => problems.push(format!("its base branch is {base}, not {want}")),
         }
-    }
-    if closing && state == "CLOSED" && problems.len() == 1 {
-        return Some(Observation::Closed);
     }
     if !problems.is_empty() {
         return Some(Observation::NeedsPerson {

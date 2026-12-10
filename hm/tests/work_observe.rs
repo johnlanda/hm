@@ -126,7 +126,8 @@ impl Setup {
              if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
              else echo https://github.com/org/repo/pull/1; fi;;\n\
              \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
-             \"pr list\") echo '[]';;\n\
+             \"pr list\") [ -f \"$d/listfail\" ] && exit 1; \
+             if [ -f \"$d/list\" ]; then cat \"$d/list\"; else echo '[]'; fi;;\n\
              \"pr close\") [ -f \"$d/closefail\" ] && exit 1; \
              [ -f \"$d/closefail2\" ] && [ \"$(grep -c '^pr close' \"$d/calls\")\" -le 2 ] && exit 1; \
              exit 0;;\n\
@@ -1070,12 +1071,60 @@ fn publish_auto_skips_a_task_above_a_cancelled_one() {
     )
     .unwrap();
     drop(conn);
+    std::fs::write(s.p("listfail"), "").unwrap();
     let before = s.creates();
     let w = s.work();
     assert!(w.ok, "{}", w.err);
     assert_eq!(s.task("b").0, "approved");
     assert_eq!(s.task("b").1, None);
     assert_eq!(s.creates(), before);
+}
+
+/// `a` is cancelled with no pull request recorded; `b` is stacked on it,
+/// `approved`; the fake `gh` answers `pr list` with `answer` (`None`: fails).
+fn unpublished_below(answer: Option<&str>) -> (Setup, Done) {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    approval::open(&s.repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state = 'cancelled', pr_url = NULL WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+    match answer {
+        Some(a) => std::fs::write(s.p("list"), a).unwrap(),
+        None => std::fs::write(s.p("listfail"), "").unwrap(),
+    }
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    (s, w)
+}
+
+#[test]
+fn a_task_built_on_a_cancelled_task_with_no_pull_request_is_dropped_when_none_is_open() {
+    let (s, _) = unpublished_below(Some("[]"));
+    assert_eq!(s.state("b"), "cancelled");
+    let calls = std::fs::read_to_string(s.p("calls")).unwrap();
+    assert!(
+        calls.contains(&format!("--head hm/{}", s.thread("a"))),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_task_built_on_a_cancelled_task_is_kept_when_the_listing_is_not_empty_or_unreadable() {
+    for answer in [
+        Some("[{\"url\":\"https://github.com/org/repo/pull/9\"}]"),
+        Some("{\"url\":\"u\"}"),
+        Some("nonsense"),
+        None,
+    ] {
+        let (s, _) = unpublished_below(answer);
+        assert_eq!(s.state("b"), "approved", "{answer:?}");
+    }
 }
 
 /// The attempts of task `key`: `(start_commit, parent_key)`.

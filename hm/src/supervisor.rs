@@ -760,9 +760,10 @@ impl Supervisor {
 
     /// The tasks of this plan that are `needs_person`, `approved` or `pr_open`
     /// and have a `cancelled` task below, read from the tasks table: the key,
-    /// the nearest cancelled task below, and the pull request URLs of the
-    /// cancelled ones below.
-    fn built_on_cancelled(&self) -> Result<Vec<(String, String, Vec<String>)>> {
+    /// the nearest cancelled task below, and the key and pull request URL (if
+    /// any) of each cancelled one below.
+    #[allow(clippy::type_complexity)]
+    fn built_on_cancelled(&self) -> Result<Vec<(String, String, Vec<(String, Option<String>)>)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
@@ -784,12 +785,9 @@ impl Supervisor {
                 .into_iter()
                 .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
                 .collect();
-            // One with no pull request to look at cannot be seen closed.
-            if let Some(first) = dead.first()
-                && dead.iter().all(|d| d.2.is_some())
-            {
-                let urls = dead.iter().filter_map(|d| d.2.clone()).collect();
-                out.push((key.clone(), first.0.clone(), urls));
+            if let Some(first) = dead.first() {
+                let below = dead.iter().map(|d| (d.0.clone(), d.2.clone())).collect();
+                out.push((key.clone(), first.0.clone(), below));
             }
         }
         Ok(out)
@@ -802,14 +800,14 @@ impl Supervisor {
     fn drop_stacked(&mut self) -> Result<()> {
         let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
         let owed = self.built_on_cancelled()?;
-        // Every pull request of every cancelled task below, before any drop.
-        let mut urls: Vec<&String> = owed.iter().flat_map(|o| &o.2).collect();
-        urls.sort();
-        urls.dedup();
-        if !urls
-            .iter()
-            .all(|u| pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"))
-        {
+        // Every cancelled task below, before any drop.
+        let mut dead: Vec<&(String, Option<String>)> = owed.iter().flat_map(|o| &o.2).collect();
+        dead.sort();
+        dead.dedup();
+        if !dead.iter().all(|(key, url)| match url {
+            Some(u) => pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"),
+            None => self.unpublished_closed(&gh, key),
+        }) {
             return Ok(());
         }
         for (key, below, _) in &owed {
@@ -822,6 +820,37 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    /// Whether a cancelled task with no recorded pull request has none open
+    /// in the repository of its recorded destination. A task that never had
+    /// an attempt has no branch. A failed or unreadable answer is `false`.
+    fn unpublished_closed(&self, gh: &OsString, key: &str) -> bool {
+        let row = self.conn.query_row(
+            "SELECT thread_id, publish_json FROM attempts WHERE plan_id = ?1 AND key = ?2 \
+             ORDER BY number DESC LIMIT 1",
+            [&self.plan_id, key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        );
+        let (thread, publish) = match row {
+            Ok(r) => r,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return true,
+            Err(_) => return false,
+        };
+        let Ok(dest) = serde_json::from_str::<Destination>(&publish) else {
+            return false;
+        };
+        let mut cmd = Command::new(gh);
+        cmd.args(["pr", "list", "--repo", &dest.repo, "--head"])
+            .arg(format!("hm/{thread}"))
+            .args(["--state", "open", "--json", "url"])
+            .current_dir(&self.repo);
+        git::clear_repo_env(&mut cmd);
+        let Some(done) = proc::run(cmd, GH_LIMIT).ok().filter(|d| d.success()) else {
+            return false;
+        };
+        // Only an empty array is "closed"; anything else, valid or not, is not.
+        serde_json::from_str::<Vec<serde_json::Value>>(&done.stdout).is_ok_and(|v| v.is_empty())
     }
 
     /// Block until a child exits, or until the poll interval has passed and

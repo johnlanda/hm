@@ -795,7 +795,9 @@ pub struct Ready {
     pub waiting: Vec<(String, String)>,
 }
 
-pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>]) -> Ready {
+/// With `stack`, a task is also ready when every task it needs is `merged`
+/// but one, which is `pr_open` (rule S1).
+pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>], stack: bool) -> Ready {
     let state = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.state.as_str());
     let mut chosen: Option<String> = None;
     let mut waiting = Vec::new();
@@ -804,7 +806,13 @@ pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>]) -> 
         .iter()
         .filter(|t| state(&t.key) == Some("planned"))
     {
-        let reason = if let Some(why) = blocked_by_needs(&t.needs, state) {
+        let unmerged: Vec<_> = t
+            .needs
+            .iter()
+            .filter(|n| state(n) != Some("merged"))
+            .collect();
+        let stacked = stack && unmerged.len() == 1 && state(unmerged[0]) == Some("pr_open");
+        let reason = if let Some(why) = blocked_by_needs(&t.needs, state).filter(|_| !stacked) {
             Some(why)
         } else if open_paths.iter().any(|p| overlaps(&t.paths, p)) {
             Some("its paths overlap an open attempt".to_string())
@@ -1219,7 +1227,7 @@ mod tests {
         assert_eq!(state(&c, "a").0, "cancelled");
         assert_eq!(state(&c, "b"), ("planned".into(), None));
         let rows = task_rows(&c, "p3", &plan).unwrap();
-        let r = next_ready(&plan, &rows, &[]);
+        let r = next_ready(&plan, &rows, &[], false);
         assert_eq!(r.key, None);
         assert_eq!(
             r.waiting,
@@ -1352,7 +1360,7 @@ mod tests {
             row("d", "planned"),
             row("e", "planned"),
         ];
-        let r = next_ready(&plan, &rows, &[s(&["x"])]);
+        let r = next_ready(&plan, &rows, &[s(&["x"])], false);
         assert_eq!(r.key.as_deref(), Some("c"));
         let why = |k: &str| r.waiting.iter().find(|w| w.0 == k).unwrap().1.clone();
         assert_eq!(why("b"), "needs a, which is running");
@@ -1360,9 +1368,35 @@ mod tests {
         assert_eq!(why("e"), "ready, but c goes first");
         assert_eq!(r.waiting.len(), 3);
         let rows = [row("a", "merged"), row("b", "planned")];
-        assert_eq!(next_ready(&plan, &rows, &[]).key.as_deref(), Some("b"));
+        assert_eq!(
+            next_ready(&plan, &rows, &[], false).key.as_deref(),
+            Some("b")
+        );
         let rows = [row("a", "planned")];
-        assert!(next_ready(&plan, &rows, &[s(&["x"])]).key.is_none());
+        assert!(next_ready(&plan, &rows, &[s(&["x"])], false).key.is_none());
+    }
+
+    #[test]
+    fn next_ready_with_stacking_starts_on_one_open_pull_request() {
+        let plan = plan_of(&[
+            ("a", &["x"], &[]),
+            ("c", &["z"], &[]),
+            ("b", &["y"], &["a", "c"]),
+        ]);
+        let ready = |a: &str, c: &str, stack: bool| {
+            let rows = [row("a", a), row("c", c), row("b", "planned")];
+            next_ready(&plan, &rows, &[], stack).key
+        };
+        assert_eq!(ready("pr_open", "merged", true).as_deref(), Some("b"));
+        assert_eq!(ready("merged", "pr_open", true).as_deref(), Some("b"));
+        assert_eq!(ready("pr_open", "pr_open", true), None);
+        for st in ["approved", "pushing", "cancelling"] {
+            assert_eq!(ready(st, "merged", true), None, "{st}");
+        }
+        assert_eq!(ready("pr_open", "merged", false), None);
+        let rows = [row("a", "pr_open"), row("c", "merged"), row("b", "planned")];
+        let r = next_ready(&plan, &rows, &[], false);
+        assert_eq!(r.waiting[0].1, "needs a, which is pr_open");
     }
 
     #[test]

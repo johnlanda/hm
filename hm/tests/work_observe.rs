@@ -1048,3 +1048,68 @@ fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
     assert_eq!(std::fs::read_to_string(&pushes).unwrap().lines().count(), 1);
     assert_eq!(s.creates(), 0);
 }
+
+/// The attempts of task `key`: `(start_commit, parent_key)`.
+fn attempts_of(s: &Setup, key: &str) -> Vec<(String, Option<String>)> {
+    let conn = approval::open(&s.repo).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT start_commit, parent_key FROM attempts WHERE plan_id = ?1 AND key = ?2")
+        .unwrap();
+    stmt.query_map([&s.id, key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `a` is `pr_open`-to-be with its pull request recorded; `b` needs it.
+fn stacked(stack: bool) -> Setup {
+    let config = CONFIG.replace(
+        "max_parallel: 2\n",
+        &format!("max_parallel: 2\n  stack: {stack}\n"),
+    );
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], &config);
+    s.until_pr_is_opened();
+    s
+}
+
+#[test]
+fn with_stacking_a_task_starts_on_the_open_pull_request_of_the_task_it_needs() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(attempts_of(&s, "b"), [(head, Some("a".to_string()))]);
+    assert_eq!(s.state("a"), "pr_open");
+}
+
+#[test]
+fn a_parent_pull_request_that_is_not_open_at_its_approved_commit_leaves_the_task_planned() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    let other = "0".repeat(40);
+    for (state, h) in [("CLOSED", head.as_str()), ("OPEN", other.as_str())] {
+        s.view(state, "main", h, None);
+        let w = s.work();
+        assert!(w.ok, "{}", w.err);
+        assert!(attempts_of(&s, "b").is_empty(), "{state}");
+        assert_eq!(s.state("b"), "planned");
+    }
+    s.view("OPEN", "main", &head, None);
+    std::fs::write(s.p("fail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(s.state("b"), "planned");
+}
+
+#[test]
+fn without_stacking_an_open_pull_request_starts_nothing() {
+    let s = stacked(false);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(s.state("b"), "planned");
+}

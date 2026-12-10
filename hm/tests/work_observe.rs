@@ -1216,3 +1216,84 @@ fn without_stacking_an_open_pull_request_starts_nothing() {
     assert!(attempts_of(&s, "b").is_empty());
     assert_eq!(s.state("b"), "planned");
 }
+
+/// `b` needs `a`; both have an open pull request (`pull/1`, `pull/2`).
+fn both_open() -> Setup {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "b");
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    s
+}
+
+#[test]
+fn a_stacked_pull_request_is_accepted_on_the_lower_branch_only_while_open() {
+    let s = both_open();
+    let head = s.approved_commit("b");
+    let lower = format!("hm/{}", s.thread("a"));
+    s.view("OPEN", &lower, &head, None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "needs_person");
+    s.view("OPEN", &lower, &head, None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    s.view("MERGED", &lower, &head, Some(&head));
+    assert!(s.work().ok);
+    let (state, reason, _, merge) = s.task("b");
+    assert_eq!((state.as_str(), merge), ("needs_person", None));
+    assert!(
+        reason
+            .unwrap()
+            .contains(&format!("base branch is {lower}, not main"))
+    );
+}
+
+#[test]
+fn a_parent_merged_in_the_same_run_makes_the_open_lower_base_a_wrong_base() {
+    let s = both_open();
+    let head_a = s.approved_commit("a");
+    let lower = format!("hm/{}", s.thread("a"));
+    view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
+    s.view("OPEN", &lower, &s.approved_commit("b"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "merged");
+    let (state, reason, ..) = s.task("b");
+    assert_eq!(state, "needs_person");
+    assert!(reason.unwrap().contains("base branch is"));
+}
+
+#[test]
+fn a_task_without_a_parent_is_checked_against_the_destination_in_every_state() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "hm/other", &head, None);
+    s.work();
+    assert_eq!(s.state("a"), "needs_person");
+    s.view("OPEN", "main", &head, None);
+    s.work();
+    assert_eq!(s.state("a"), "pr_open");
+    s.view("MERGED", "hm/other", &head, Some(&head));
+    s.work();
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), merge), ("needs_person", None));
+    assert!(
+        reason
+            .unwrap()
+            .contains("base branch is hm/other, not main")
+    );
+}

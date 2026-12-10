@@ -1628,12 +1628,12 @@ mod tests {
     }
 
     /// `c` on `b` on `a`, each with an approved attempt; the run of `c`.
-    fn chain() -> (Connection, PathBuf, PathBuf) {
+    fn chain(tag: &str) -> (Connection, PathBuf, PathBuf) {
         let mut c = conn();
         let plan = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &[]), ("c", &["z"], &[])]);
         ensure_tasks(&mut c, "p3", &plan).unwrap();
         let id = approve(&c, "p3");
-        let root = std::env::temp_dir().join(format!("hm-chain-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hm-chain-{tag}-{}", std::process::id()));
         let run = root.join("p3-c-1");
         std::fs::create_dir_all(&run).unwrap();
         for (k, parent) in [("a", None), ("b", Some("a")), ("c", Some("b"))] {
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn below_and_above_are_transitive() {
-        let (c, _, root) = chain();
+        let (c, _, root) = chain("transitive");
         assert_eq!(below(&c, "p3", "c").unwrap(), ["b", "a"]);
         assert!(below(&c, "p3", "a").unwrap().is_empty());
         assert_eq!(above(&c, "p3", "a").unwrap(), ["b", "c"]);
@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn begin_push_is_refused_above_a_cancel_unless_already_pushing() {
-        let (mut c, run, root) = chain();
+        let (mut c, run, root) = chain("push");
         for (st, msg) in [
             ("cancelling", "c waits: a is being cancelled"),
             (
@@ -1689,7 +1689,7 @@ mod tests {
 
     #[test]
     fn cancel_is_refused_while_a_task_above_is_pushing() {
-        let (mut c, _, root) = chain();
+        let (mut c, _, root) = chain("cancel");
         set(&c, "c", "pushing");
         let err = cancel(&mut c, "p3", "a").unwrap_err();
         assert_eq!(

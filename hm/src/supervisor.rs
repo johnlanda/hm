@@ -330,6 +330,7 @@ impl Supervisor {
     /// Start tasks while fewer than `max_parallel` attempts are open in the
     /// repository, and a task is ready.
     fn dispatch(&mut self) -> Result<()> {
+        let mut skipped: Vec<String> = Vec::new();
         loop {
             self.adopt_open(true)?;
             if self.halted.is_some() || self.verify_or_halt().is_none() {
@@ -351,12 +352,16 @@ impl Supervisor {
                 return Ok(());
             }
             work::ensure_tasks(&mut self.conn, &self.plan_id, &snap.plan)?;
-            let rows = work::task_rows(&self.conn, &self.plan_id, &snap.plan)?;
+            let mut rows = work::task_rows(&self.conn, &self.plan_id, &snap.plan)?;
+            for r in rows.iter_mut().filter(|r| skipped.contains(&r.key)) {
+                r.state = "waiting".to_string();
+            }
             let mut open_paths = Vec::new();
             for a in &open {
                 open_paths.push(self.paths_of(a, &snap.plan)?);
             }
-            let Some(key) = work::next_ready(&snap.plan, &rows, &open_paths).key else {
+            let ready = work::next_ready(&snap.plan, &rows, &open_paths, snap.config.work.stack);
+            let Some(key) = ready.key else {
                 return Ok(());
             };
             let task = snap
@@ -365,7 +370,10 @@ impl Supervisor {
                 .iter()
                 .find(|t| t.key == key)
                 .ok_or_else(|| anyhow!("no task {key}"))?;
-            self.start_task(&snap, &rows, task)?;
+            if !self.start_task(&snap, &rows, task)? {
+                // It stays planned: not chosen again in this pass.
+                skipped.push(key);
+            }
         }
     }
 
@@ -488,10 +496,11 @@ impl Supervisor {
     }
 
     /// Check the approval, take the start commit from the remote, and either
-    /// send the task to a person or record its attempt and start it.
-    fn start_task(&mut self, snap: &Snapshot, rows: &[TaskRow], task: &Task) -> Result<()> {
+    /// send the task to a person or record its attempt and start it. False
+    /// when the task stays `planned` and nothing is stored.
+    fn start_task(&mut self, snap: &Snapshot, rows: &[TaskRow], task: &Task) -> Result<bool> {
         let Some(approval) = self.verify_or_halt() else {
-            return Ok(());
+            return Ok(true);
         };
         // What is about to be run is what was approved, not a later edit.
         if approval.plan_hash != snap.plan_hash || approval.config_hash != snap.config_hash {
@@ -501,20 +510,50 @@ impl Supervisor {
             );
             eprintln!("hm work: no further task will start: {why}");
             self.halted = Some(why);
-            return Ok(());
+            return Ok(true);
         }
         let dest = &approval.destination;
-        let start = match fetch(&self.repo, dest) {
+        let mut start = match fetch(&self.repo, dest) {
             Ok(start) => start,
             Err(e) => {
                 let why = format!("{e:#}");
                 eprintln!("hm work: no further task will start: {why}");
                 self.halted = Some(why);
-                return Ok(());
+                return Ok(true);
             }
         };
+        // A needed task with an open pull request is the parent (rule S1).
+        let mut parent = None;
+        if snap.config.work.stack
+            && let Some(p) = task
+                .needs
+                .iter()
+                .find(|n| rows.iter().any(|r| &r.key == *n && r.state == "pr_open"))
+        {
+            match self.parent_commit(p, dest) {
+                Ok(commit) => {
+                    start = commit;
+                    parent = Some(p.as_str());
+                }
+                Err(why) => return Ok(self.stays_planned(task, &why)),
+            }
+            // A sibling merged after the parent branched: wait for the
+            // parent to be rebased, as for the parent itself.
+            for need in task.needs.iter().filter(|n| Some(n.as_str()) != parent) {
+                let merged = rows
+                    .iter()
+                    .find(|r| &r.key == need)
+                    .and_then(|r| r.merge_commit.as_deref());
+                if let Some(m) = merged
+                    && !git::is_ancestor(&self.repo, m, &start)?
+                {
+                    let why = format!("{start} does not contain {m}, the merge commit of {need}");
+                    return Ok(self.stays_planned(task, &why));
+                }
+            }
+        }
         let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
-        let mut refused = self.refusal(snap, rows, task, &start, &thread)?;
+        let mut refused = self.refusal(snap, rows, task, &start, &thread, parent)?;
         // A run folder that already exists is not ours.
         let dir = self.run_root.join(&thread);
         if refused.is_none() {
@@ -528,7 +567,8 @@ impl Supervisor {
         }
         if let Some(why) = refused {
             eprintln!("hm work: {} needs a person: {why}", task.key);
-            return work::needs_person(&mut self.conn, &self.plan_id, &task.key, approval.id, &why);
+            work::needs_person(&mut self.conn, &self.plan_id, &task.key, approval.id, &why)?;
+            return Ok(true);
         }
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
@@ -546,7 +586,7 @@ impl Supervisor {
                 config_text: &snap.config_text,
                 publish_json: &serde_json::to_string(dest)?,
                 max_starts: snap.config.work.max_starts,
-                parent_key: None,
+                parent_key: parent,
             },
         )?;
         match fs::create_dir(&attempt.run_dir)
@@ -558,7 +598,7 @@ impl Supervisor {
                 let why = format!("run folder {} already exists", attempt.run_dir.display());
                 work::abandon_attempt(&mut self.conn, &attempt.thread_id, &why)?;
                 eprintln!("hm work: {}: {why}", attempt.thread_id);
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => {
                 return Err(e).with_context(|| format!("create {}", attempt.run_dir.display()));
@@ -575,10 +615,66 @@ impl Supervisor {
                 failures: 0,
             },
         );
-        self.resolve(&thread, true)
+        self.resolve(&thread, true)?;
+        Ok(true)
+    }
+
+    /// Print the one line saying why `task` is not started; always false.
+    fn stays_planned(&self, task: &Task, why: &str) -> bool {
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        eprintln!("hm work: {} stays planned: {why}", task.key);
+        false
+    }
+
+    /// The approved commit of the `pr_open` task `parent`, when its pull
+    /// request is still open at that commit and the destination it was
+    /// approved for is the one approved now; else why not.
+    fn parent_commit(&self, parent: &str, dest: &Destination) -> Result<String, String> {
+        let observed = work::observable(&self.conn).map_err(|e| format!("{e:#}"))?;
+        let t = observed
+            .iter()
+            .find(|t| t.plan_id == self.plan_id && t.key == parent)
+            .filter(|t| t.state == "pr_open")
+            .ok_or_else(|| format!("{parent} is not pr_open"))?;
+        let url = t
+            .pr_url
+            .as_deref()
+            .ok_or_else(|| format!("{parent} has no pull request recorded"))?;
+        if serde_json::from_str::<Destination>(&t.publish_json)
+            .ok()
+            .as_ref()
+            != Some(dest)
+        {
+            return Err(format!("{parent} was approved for another destination"));
+        }
+        let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
+        let mut cmd = Command::new(gh);
+        cmd.args(["pr", "view", url, "--json", "state,baseRefName,headRefOid"])
+            .current_dir(&self.repo);
+        git::clear_repo_env(&mut cmd);
+        let done = proc::run(cmd, GH_LIMIT).map_err(|e| format!("gh pr view {url}: {e:#}"))?;
+        if !done.success() {
+            return Err(format!("gh pr view {url} failed: {}", done.stderr.trim()));
+        }
+        let json: serde_json::Value = serde_json::from_str(&done.stdout)
+            .map_err(|e| format!("gh pr view {url} printed no JSON: {e}"))?;
+        let field = |k: &str| json[k].as_str().unwrap_or_default();
+        if field("state") != "OPEN" || field("headRefOid") != t.approved_commit {
+            return Err(format!(
+                "pull request {url} of {parent} is not open at its approved commit"
+            ));
+        }
+        if field("baseRefName") != dest.branch {
+            return Err(format!(
+                "pull request {url} of {parent} is not against {}",
+                dest.branch
+            ));
+        }
+        Ok(t.approved_commit.clone())
     }
 
     /// Why `task` cannot start from `start` as thread `thread`, if it cannot.
+    /// `parent` is the needed task whose open pull request `start` is.
     fn refusal(
         &self,
         snap: &Snapshot,
@@ -586,6 +682,7 @@ impl Supervisor {
         task: &Task,
         start: &str,
         thread: &str,
+        parent: Option<&str>,
     ) -> Result<Option<String>> {
         if let Some(planned) = &snap.plan.planned_at {
             match git::resolve(&self.repo, planned)? {
@@ -602,7 +699,7 @@ impl Supervisor {
                 }
             }
         }
-        for need in &task.needs {
+        for need in task.needs.iter().filter(|n| Some(n.as_str()) != parent) {
             let merged = rows
                 .iter()
                 .find(|r| &r.key == need)
@@ -692,7 +789,8 @@ impl Supervisor {
     fn report(&self) -> Result<ExitCode> {
         let plan = plan::load_stored(&self.plan_id, &self.repo)?;
         let rows = work::task_rows(&self.conn, &self.plan_id, &plan)?;
-        let ready = work::next_ready(&plan, &rows, &[]);
+        let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
+        let ready = work::next_ready(&plan, &rows, &[], stack);
         for r in &rows {
             let reason = r.reason.clone().or_else(|| {
                 ready

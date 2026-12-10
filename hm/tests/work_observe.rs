@@ -1048,3 +1048,170 @@ fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
     assert_eq!(std::fs::read_to_string(&pushes).unwrap().lines().count(), 1);
     assert_eq!(s.creates(), 0);
 }
+
+/// The attempts of task `key`: `(start_commit, parent_key)`.
+fn attempts_of(s: &Setup, key: &str) -> Vec<(String, Option<String>)> {
+    let conn = approval::open(&s.repo).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT start_commit, parent_key FROM attempts WHERE plan_id = ?1 AND key = ?2")
+        .unwrap();
+    stmt.query_map([&s.id, key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `a` is `pr_open`-to-be with its pull request recorded; `b` needs it.
+fn stacked(stack: bool) -> Setup {
+    let config = CONFIG.replace(
+        "max_parallel: 2\n",
+        &format!("max_parallel: 2\n  stack: {stack}\n"),
+    );
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], &config);
+    s.until_pr_is_opened();
+    s
+}
+
+#[test]
+fn with_stacking_a_task_starts_on_the_open_pull_request_of_the_task_it_needs() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(attempts_of(&s, "b"), [(head, Some("a".to_string()))]);
+    assert_eq!(s.state("a"), "pr_open");
+}
+
+#[test]
+fn a_parent_pull_request_that_is_not_open_at_its_approved_commit_leaves_the_task_planned() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    let other = "0".repeat(40);
+    for (state, h) in [("CLOSED", head.as_str()), ("OPEN", other.as_str())] {
+        s.view(state, "main", h, None);
+        let w = s.work();
+        assert!(w.ok, "{}", w.err);
+        assert!(attempts_of(&s, "b").is_empty(), "{state}");
+        assert_eq!(s.state("b"), "planned");
+    }
+    s.view("OPEN", "main", &head, None);
+    std::fs::write(s.p("fail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(s.state("b"), "planned");
+}
+
+/// A stacked setup in which tasks `a` and `second` each have a pull request
+/// (`pull/1` and `pull/2`) and the fake `gh` prints `view1` or `view2` for them.
+fn two_pull_requests(tasks: &[(&str, &str)], second: &str) -> Setup {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(tasks, &config);
+    assert!(s.work().ok);
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view2\";; esac;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/1\n").unwrap();
+    s.by_hand("pr", "a");
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", second);
+    s
+}
+
+fn view_file(s: &Setup, file: &str, state: &str, head: &str, merge: Option<&str>) {
+    s.view(state, "main", head, merge);
+    std::fs::rename(s.p("view"), s.p(file)).unwrap();
+}
+
+/// Merge the branch of task `key` into `main` on `origin`.
+fn merge(s: &Setup, key: &str) -> String {
+    git(
+        &s.repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge",
+            &format!("hm/{}", s.thread(key)),
+        ],
+    );
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    git(&s.repo, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_sibling_merged_after_the_parent_branched_leaves_the_task_planned() {
+    let s = two_pull_requests(&[("a", ""), ("c", ""), ("b", "a, c")], "c");
+    let merged = merge(&s, "c");
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    view_file(
+        &s,
+        "view2",
+        "MERGED",
+        &s.approved_commit("c"),
+        Some(&merged),
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("c"), "merged");
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(s.task("b"), ("planned".into(), None, None, None));
+    assert!(w.err.contains("b stays planned"), "{}", w.err);
+}
+
+#[test]
+fn a_waiting_stacked_task_does_not_hold_back_a_later_ready_task() {
+    let s = two_pull_requests(&[("a", ""), ("b", "a"), ("e", ""), ("c", "e")], "e");
+    let merged = merge(&s, "e");
+    view_file(&s, "view1", "OPEN", &"0".repeat(40), None);
+    view_file(
+        &s,
+        "view2",
+        "MERGED",
+        &s.approved_commit("e"),
+        Some(&merged),
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(attempts_of(&s, "c").len(), 1, "{}", w.err);
+    // `hm queue` shows the waiting task as planned with no reason.
+    assert_eq!(queued(&s, "b")["waits_on"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_multiline_gh_error_is_printed_on_one_line() {
+    let s = stacked(true);
+    script(
+        &s.p("gh"),
+        "case \"$1 $2\" in\n\"pr view\") printf 'first\\nsecond\\n' >&2; exit 1;; esac\nexit 9\n",
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(
+        w.err
+            .lines()
+            .any(|l| l.contains("b stays planned") && l.contains("first second")),
+        "{}",
+        w.err
+    );
+    assert!(attempts_of(&s, "b").is_empty());
+}
+
+#[test]
+fn without_stacking_an_open_pull_request_starts_nothing() {
+    let s = stacked(false);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "b").is_empty());
+    assert_eq!(s.state("b"), "planned");
+}

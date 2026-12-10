@@ -1050,6 +1050,30 @@ fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
     assert_eq!(s.creates(), 0);
 }
 
+#[test]
+fn publish_auto_skips_a_task_above_a_cancelled_one() {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    let auto = AUTO.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let conn = approval::open(&s.repo).unwrap();
+    conn.execute(
+        "UPDATE attempts SET config_text = ?1 WHERE key = 'b'",
+        [&auto],
+    )
+    .unwrap();
+    conn.execute("UPDATE tasks SET state = 'cancelled' WHERE key = 'a'", [])
+        .unwrap();
+    drop(conn);
+    let before = s.creates();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("b").0, "approved");
+    assert_eq!(s.task("b").1, None);
+    assert_eq!(s.creates(), before);
+}
+
 /// The attempts of task `key`: `(start_commit, parent_key)`.
 fn attempts_of(s: &Setup, key: &str) -> Vec<(String, Option<String>)> {
     let conn = approval::open(&s.repo).unwrap();

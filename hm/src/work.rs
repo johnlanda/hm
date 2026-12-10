@@ -685,6 +685,46 @@ pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str
     Ok(changed == 1)
 }
 
+/// The `parent_key` of the newest attempt of each task of `plan_id` that has one.
+fn parents(conn: &Connection, plan_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.key, a.parent_key FROM attempts a
+         WHERE a.plan_id = ?1 AND a.parent_key IS NOT NULL
+           AND a.number = (SELECT MAX(b.number) FROM attempts b
+                           WHERE b.plan_id = a.plan_id AND b.key = a.key)",
+    )?;
+    let rows = stmt.query_map(params![plan_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn below_in(parents: &[(String, String)], key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut at = key;
+    while let Some((_, p)) = parents.iter().find(|(k, _)| k == at) {
+        if p == key || out.contains(p) {
+            break;
+        }
+        out.push(p.clone());
+        at = p;
+    }
+    out
+}
+
+/// The tasks below `key`: its parent, that task's parent, and so on, nearest
+/// first, by the `parent_key` of each task's newest attempt.
+pub fn below(conn: &Connection, plan_id: &str, key: &str) -> Result<Vec<String>> {
+    Ok(below_in(&parents(conn, plan_id)?, key))
+}
+
+/// The tasks above `key`: every task that has it below.
+pub fn above(conn: &Connection, plan_id: &str, key: &str) -> Result<Vec<String>> {
+    let p = parents(conn, plan_id)?;
+    Ok(p.iter()
+        .filter(|(k, _)| below_in(&p, k).iter().any(|b| b == key))
+        .map(|(k, _)| k.clone())
+        .collect())
+}
+
 /// Record that a push is starting. For the task whose newest approved attempt
 /// ran in `run_dir`: `approved` becomes `pushing` (reason cleared) and
 /// `pushing` stays; returns the plan id, the key and whether the task was
@@ -733,6 +773,17 @@ pub fn begin_push(conn: &mut Connection, run_dir: &Path) -> Result<Option<(Strin
     };
     let was_pushing = match state.as_str() {
         "approved" => {
+            // Nothing built on a cancelled task is published (rule S3); a
+            // `pushing` task is finished, as its push may be on the remote.
+            for b in below(&tx, &plan_id, &key)? {
+                match task_state(&tx, &plan_id, &b)?.as_deref() {
+                    Some("cancelling") => bail!("{key} waits: {b} is being cancelled"),
+                    Some("cancelled") => {
+                        bail!("{key} is built on {b}, which is cancelled; nothing was pushed")
+                    }
+                    _ => {}
+                }
+            }
             tx.execute(
                 "UPDATE tasks SET state = 'pushing', reason = NULL WHERE plan_id = ?1 AND key = ?2",
                 params![plan_id, key],
@@ -772,6 +823,13 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancell
         }
         Some(s) => s.to_string(),
     };
+    for up in above(&tx, plan_id, key)? {
+        if task_state(&tx, plan_id, &up)?.as_deref() == Some("pushing") {
+            bail!(
+                "task {up} is being pushed on top of {key}; run hm cancel again when it has finished"
+            );
+        }
+    }
     // Pushed work is cancelled by a request: `hm work` closes the pull
     // request first.
     let pending = was == "pr_open";
@@ -1566,6 +1624,79 @@ mod tests {
             err.to_string(),
             "task a of p3 is cancelled; nothing was pushed"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `c` on `b` on `a`, each with an approved attempt; the run of `c`.
+    fn chain() -> (Connection, PathBuf, PathBuf) {
+        let mut c = conn();
+        let plan = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &[]), ("c", &["z"], &[])]);
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        let id = approve(&c, "p3");
+        let root = std::env::temp_dir().join(format!("hm-chain-{}", std::process::id()));
+        let run = root.join("p3-c-1");
+        std::fs::create_dir_all(&run).unwrap();
+        for (k, parent) in [("a", None), ("b", Some("a")), ("c", Some("b"))] {
+            let mut n = new(k, id, 2);
+            n.run_root = &root;
+            n.parent_key = parent;
+            record_attempt(&mut c, &n).unwrap();
+            finish_attempt(&mut c, &format!("p3-{k}-1"), Outcome::Approved, Some("abc")).unwrap();
+        }
+        (c, run, root)
+    }
+
+    fn set(c: &Connection, key: &str, st: &str) {
+        c.execute(
+            "UPDATE tasks SET state = ?2 WHERE key = ?1",
+            params![key, st],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn below_and_above_are_transitive() {
+        let (c, _, root) = chain();
+        assert_eq!(below(&c, "p3", "c").unwrap(), ["b", "a"]);
+        assert!(below(&c, "p3", "a").unwrap().is_empty());
+        assert_eq!(above(&c, "p3", "a").unwrap(), ["b", "c"]);
+        assert_eq!(above(&c, "p3", "b").unwrap(), ["c"]);
+        assert!(above(&c, "p3", "c").unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn begin_push_is_refused_above_a_cancel_unless_already_pushing() {
+        let (mut c, run, root) = chain();
+        for (st, msg) in [
+            ("cancelling", "c waits: a is being cancelled"),
+            (
+                "cancelled",
+                "c is built on a, which is cancelled; nothing was pushed",
+            ),
+        ] {
+            set(&c, "a", st);
+            assert_eq!(begin_push(&mut c, &run).unwrap_err().to_string(), msg);
+            assert_eq!(state(&c, "c").0, "approved");
+        }
+        set(&c, "c", "pushing");
+        assert_eq!(
+            begin_push(&mut c, &run).unwrap(),
+            Some(("p3".into(), "c".into(), true))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cancel_is_refused_while_a_task_above_is_pushing() {
+        let (mut c, _, root) = chain();
+        set(&c, "c", "pushing");
+        let err = cancel(&mut c, "p3", "a").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "task c is being pushed on top of a; run hm cancel again when it has finished"
+        );
+        assert_eq!(state(&c, "a").0, "approved");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -815,7 +815,8 @@ impl Supervisor {
 /// and is made again on the next pass.
 fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
-    for mut t in work::observable(conn)? {
+    let tasks = work::observable(conn)?;
+    for mut t in tasks.clone() {
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {
@@ -851,7 +852,25 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             None => continue,
         };
         let cancelling = t.state == "cancelling";
-        let Some(mut seen) = look(&gh, repo, &url, &dest, &t.approved_commit, cancelling) else {
+        // An open pull request of a stacked task targets the branch of the task
+        // it needs, until that task is merged (rule S2).
+        let open_base = match t.parent_key.as_deref().and_then(|p| {
+            tasks
+                .iter()
+                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state != "merged")
+        }) {
+            Some(parent) => format!("hm/{}", parent.thread_id),
+            None => dest.branch.clone(),
+        };
+        let Some(mut seen) = look(
+            &gh,
+            repo,
+            &url,
+            &dest,
+            &open_base,
+            &t.approved_commit,
+            cancelling,
+        ) else {
             continue;
         };
         if t.state == "cancelled" && !matches!(seen, Observation::Merged { .. }) {
@@ -936,12 +955,14 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
 
 /// What `gh pr view` says about `url`, or `None` when it cannot say. With
 /// `closing`, a pull request closed without a merge and otherwise as expected
-/// is `Closed`, not a matter for a person.
+/// is `Closed`, not a matter for a person. An `OPEN` pull request is expected
+/// on `open_base`; any other is expected on the destination branch.
 fn look(
     gh: &OsString,
     repo: &Path,
     url: &str,
     dest: &Destination,
+    open_base: &str,
     approved: &str,
     closing: bool,
 ) -> Option<Observation> {
@@ -985,8 +1006,13 @@ fn look(
         "MERGED" | "OPEN" => {}
         _ => return None,
     }
-    if base != dest.branch {
-        problems.push(format!("its base branch is {base}, not {}", dest.branch));
+    let want = if state == "OPEN" {
+        open_base
+    } else {
+        &dest.branch
+    };
+    if base != want {
+        problems.push(format!("its base branch is {base}, not {want}"));
     }
     if closing && state == "CLOSED" && problems.len() == 1 {
         return Some(Observation::Closed);

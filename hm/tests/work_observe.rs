@@ -1325,3 +1325,128 @@ fn a_task_without_a_parent_is_checked_against_the_destination_in_every_state() {
             .contains("base branch is hm/other, not main")
     );
 }
+
+impl Setup {
+    /// Task `key` is `cancelled` in the work database, its pull request kept.
+    fn cancelled_in_db(&self, key: &str) {
+        approval::open(&self.repo)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET state = 'cancelled' WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key],
+            )
+            .unwrap();
+    }
+
+    /// A fake `gh` that answers `pr view` of pull request 1 from `view1`,
+    /// any other from `view`, and `pr close` with success.
+    fn two_views(&self) {
+        script(
+            &self.p("gh"),
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+             case \"$1 $2\" in\n\
+             \"pr view\") [ -f \"$d/fail\" ] && exit 1; \
+             case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
+             \"pr create\") cat \"$d/create_url\";;\n\
+             \"pr close\") [ -f \"$d/closefail\" ] && exit 1; exit 0;;\n\
+             *) exit 9;;\nesac\n",
+        );
+    }
+}
+
+/// `a` is cancelled with a pull request that `view1` shows as `state`; `b`
+/// is stacked on it, `approved`.
+fn stacked_on_cancelled(state: &str) -> Setup {
+    let s = stacked(true);
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    s.cancelled_in_db("a");
+    s.two_views();
+    view_file(&s, "view1", state, &s.approved_commit("a"), None);
+    s
+}
+
+#[test]
+fn a_task_built_on_a_cancelled_task_with_a_closed_pull_request_is_cancelled() {
+    let s = stacked_on_cancelled("CLOSED");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(
+        w.err
+            .contains("is cancelled: built on a, which is cancelled"),
+        "{}",
+        w.err
+    );
+    assert_eq!(s.state("b"), "cancelled");
+}
+
+#[test]
+fn a_pr_open_task_built_on_a_cancelled_task_is_closed_then_cancelled() {
+    let s = both_open();
+    s.cancelled_in_db("a");
+    s.two_views();
+    let lower = format!("hm/{}", s.thread("a"));
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", &lower, &s.approved_commit("b"), None);
+    std::fs::write(s.p("closefail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "cancelling");
+    std::fs::remove_file(s.p("closefail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "cancelled", "{}", w.err);
+}
+
+#[test]
+fn a_chain_above_a_cancelled_task_is_cancelled_whole() {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(&[("a", ""), ("b", "a"), ("c", "b")], &config);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    // Stacking is one level deep, so `c`, built on `b`, is recorded by hand.
+    let conn = approval::open(&s.repo).unwrap();
+    conn.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit, \
+         task_text, config_text, publish_json, approval_id, outcome, approved_commit, \
+         created_at, parent_key) \
+         SELECT plan_id, 'c', 1, plan_id || '-c-1', run_dir, start_commit, task_text, \
+         config_text, publish_json, approval_id, outcome, approved_commit, created_at, 'b' \
+         FROM attempts WHERE plan_id = ?1 AND key = 'b'",
+        [&s.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET state = 'approved' WHERE plan_id = ?1 AND key = 'c'",
+        [&s.id],
+    )
+    .unwrap();
+    s.cancelled_in_db("a");
+    s.two_views();
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "cancelled");
+    assert_eq!(s.state("c"), "cancelled");
+}
+
+#[test]
+fn nothing_is_dropped_while_the_cancelled_pull_request_is_open_merged_or_unreadable() {
+    let s = stacked_on_cancelled("OPEN");
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    view_file(&s, "view1", "MERGED", &head, Some(&merge));
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    assert_eq!(s.state("a"), "merged");
+    // A failing `gh` changes nothing.
+    let s = stacked_on_cancelled("CLOSED");
+    std::fs::write(s.p("fail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+}

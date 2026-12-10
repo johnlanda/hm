@@ -169,11 +169,13 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         halted: None,
     };
     observe(&mut sup.conn, &sup.repo)?;
+    sup.drop_stacked()?;
     sup.adopt_open(true)?;
     loop {
         // Also after reconciling and after each wake-up: a thread that
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
+        sup.drop_stacked()?;
         sup.publish()?;
         sup.dispatch()?;
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
@@ -747,12 +749,73 @@ impl Supervisor {
     /// Whether a task of this plan is `approved`, `pushing`, `pr_open` or
     /// `cancelling` in the database.
     fn pr_may_merge(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
+        let any: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
              AND state IN ('approved', 'pushing', 'pr_open', 'cancelling'))",
             [&self.plan_id],
             |r| r.get(0),
-        )?)
+        )?;
+        Ok(any || !self.built_on_cancelled()?.is_empty())
+    }
+
+    /// The tasks of this plan that are `needs_person`, `approved` or `pr_open`
+    /// and have a `cancelled` task below, read from the tasks table: the key,
+    /// the nearest cancelled task below, and the pull request URLs of the
+    /// cancelled ones below.
+    fn built_on_cancelled(&self) -> Result<Vec<(String, String, Vec<String>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
+        let rows = stmt
+            .query_map([&self.plan_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (key, state, _) in &rows {
+            if !matches!(state.as_str(), "needs_person" | "approved" | "pr_open") {
+                continue;
+            }
+            let dead: Vec<_> = work::below(&self.conn, &self.plan_id, key)?
+                .into_iter()
+                .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
+                .collect();
+            // One with no pull request to look at cannot be seen closed.
+            if let Some(first) = dead.first()
+                && dead.iter().all(|d| d.2.is_some())
+            {
+                let urls = dead.iter().filter_map(|d| d.2.clone()).collect();
+                out.push((key.clone(), first.0.clone(), urls));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rule S3: cancel what is built on a cancelled task, once every
+    /// cancelled task below it has a pull request GitHub shows as `CLOSED`.
+    /// A `gh` failure, or a pull request that is open or merged, drops
+    /// nothing on this pass; a task `work::cancel` refuses waits for a later one.
+    fn drop_stacked(&mut self) -> Result<()> {
+        let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
+        let mut closed = BTreeMap::new();
+        for (key, below, urls) in self.built_on_cancelled()? {
+            let all_closed = urls.iter().all(|u| {
+                *closed
+                    .entry(u.clone())
+                    .or_insert_with(|| pr_state(&gh, &self.repo, u).as_deref() == Some("CLOSED"))
+            });
+            if all_closed && work::cancel(&mut self.conn, &self.plan_id, &key).is_ok() {
+                eprintln!(
+                    "hm work: {key} of {} is cancelled: built on {below}, which is cancelled",
+                    self.plan_id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Block until a child exits, or until the poll interval has passed and
@@ -945,6 +1008,17 @@ fn recorded_pull_request(t: &work::Observed) -> Option<String> {
             None
         }
     }
+}
+
+/// The `state` that the view of `url` gives, or `None` when it fails.
+fn pr_state(gh: &OsString, repo: &Path, url: &str) -> Option<String> {
+    let mut cmd = Command::new(gh);
+    cmd.args(["pr", "view", url, "--json", "state"])
+        .current_dir(repo);
+    git::clear_repo_env(&mut cmd);
+    let done = proc::run(cmd, GH_LIMIT).ok().filter(|d| d.success())?;
+    let json: serde_json::Value = serde_json::from_str(&done.stdout).ok()?;
+    json["state"].as_str().map(str::to_string)
 }
 
 /// Run `gh pr close` on `url`; whether it exited 0.

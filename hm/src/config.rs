@@ -49,6 +49,11 @@ pub struct WorkLimits {
     pub max_parallel: i64,
     pub max_starts: i64,
     pub max_tasks: i64,
+    /// Whether a task starts on the open pull request of the task it needs.
+    /// Left out of the rendering when false, so the configuration hash of an
+    /// approved plan from before this key existed does not change.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,6 +85,7 @@ impl Default for WorkLimits {
             max_parallel: 4,
             max_starts: 2,
             max_tasks: 8,
+            stack: false,
         }
     }
 }
@@ -365,8 +371,9 @@ impl Config {
                 source,
                 "work",
                 v,
-                &["max_parallel", "max_starts", "max_tasks"],
+                &["max_parallel", "max_starts", "max_tasks", "stack"],
             )?;
+            work.stack = w.boolean("stack")?.unwrap_or(false);
             work.max_parallel = w.int("max_parallel")?.unwrap_or(work.max_parallel);
             work.max_starts = w.int("max_starts")?.unwrap_or(work.max_starts);
             work.max_tasks = w.int("max_tasks")?.unwrap_or(work.max_tasks);
@@ -680,6 +687,25 @@ publish:
             parse(&Config::new("true").render().unwrap()).unwrap().gate,
             "true"
         );
+    }
+
+    #[test]
+    fn work_stack_defaults_to_false_and_must_be_a_boolean() {
+        let text = |stack: &str| format!("version: 1\ngate: g\nwork:\n  max_tasks: 8\n{stack}");
+        assert!(!parse(&text("")).unwrap().work.stack);
+        assert!(parse(&text("  stack: true\n")).unwrap().work.stack);
+        assert!(!parse(&text("  stack: false\n")).unwrap().work.stack);
+        for bad in ["1", "\"true\"", "[true]"] {
+            let e = err(&text(&format!("  stack: {bad}\n")));
+            assert!(e.contains("work.stack"), "{e}");
+        }
+        let mut c = parse(&text("  stack: true\n")).unwrap();
+        assert!(c.render().unwrap().contains("stack: true"));
+        assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
+        c.work.stack = false;
+        let rendered = c.render().unwrap();
+        assert!(!rendered.contains("stack"), "{rendered}");
+        assert_eq!(rendered, Config::new("g").render().unwrap());
     }
 
     #[test]

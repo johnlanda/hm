@@ -126,6 +126,7 @@ impl Setup {
              if [ -f \"$d/create_url\" ]; then cat \"$d/create_url\"; \
              else echo https://github.com/org/repo/pull/1; fi;;\n\
              \"pr view\") [ -f \"$d/fail\" ] && exit 1; [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
+             \"pr list\") echo '[]';;\n\
              \"pr close\") [ -f \"$d/closefail\" ] && exit 1; \
              [ -f \"$d/closefail2\" ] && [ \"$(grep -c '^pr close' \"$d/calls\")\" -le 2 ] && exit 1; \
              exit 0;;\n\

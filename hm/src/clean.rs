@@ -169,6 +169,49 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
         );
     }
 
+    // A pull request that targets this branch is closed by GitHub when the
+    // branch goes, so none may be open. Checked before anything is removed.
+    if !keep_remote {
+        let slug = match crate::pr::recorded_destination(cfg)? {
+            Some(dest) => Some(dest.repo),
+            None => pr
+                .url
+                .split_once("/pull/")
+                .and_then(|(head, _)| {
+                    let mut parts = head.rsplit('/');
+                    let (name, owner) = (parts.next()?, parts.next()?);
+                    Some(format!("{owner}/{name}"))
+                })
+                .filter(|s| !s.starts_with('/') && !s.contains(':')),
+        };
+        let mut args = vec!["pr", "list"];
+        if let Some(s) = &slug {
+            args.extend(["--repo", s]);
+        }
+        let base = format!("hm/{id}");
+        args.extend(["--base", &base, "--state", "open", "--json", "url"]);
+        let listed = run(&gh, repo, &args)?;
+        if !listed.success() {
+            bail!(
+                "gh pr list failed: {}; nothing was changed",
+                one_line(&listed.stderr)
+            );
+        }
+        let open: Value =
+            serde_json::from_str(&listed.stdout).context("gh pr list printed no JSON")?;
+        let urls: Vec<&str> = open
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| p["url"].as_str()).collect())
+            .unwrap_or_default();
+        if !urls.is_empty() {
+            bail!(
+                "open pull requests target {branch}: {}; GitHub closes a pull request whose base \
+                 branch is deleted; nothing was changed (--keep-remote finishes without deleting it)",
+                urls.join(", ")
+            );
+        }
+    }
+
     // Git's own protections apply. A commit added since the read above is
     // not protected (see "Known limits" in the README).
     remove_local(repo, worktree, &branch, Some(local_tip.is_some()))?;

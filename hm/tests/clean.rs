@@ -131,6 +131,11 @@ fn fixture(record_pr: bool) -> Fixture {
     let script = r#"#!/bin/sh
 d=$(dirname "$0")
 { printf '%s\n' "$@"; echo ---; } >> "$d/calls"
+if [ "$1 $2" = "pr list" ]; then
+  if [ -f "$d/listfail" ]; then echo "list broke" >&2; exit 1; fi
+  if [ -f "$d/list" ]; then cat "$d/list"; else echo '[]'; fi
+  exit 0
+fi
 if [ -f "$d/head" ]; then
   printf '{"state":"%s","headRefOid":"%s"}\n' "$(cat "$d/state")" "$(cat "$d/head")"
 elif [ -f "$d/nohead" ]; then
@@ -261,6 +266,41 @@ fn keep_remote_leaves_the_remote_branch() {
         format!("refs/heads/hm/t1 {}", f.commit)
     );
     assert!(f.store().cleaned("t1").unwrap().is_some());
+}
+
+#[test]
+fn an_open_pull_request_on_the_branch_is_refused_and_nothing_is_removed() {
+    let f = fixture(true);
+    let other = "https://example.test/pull/7";
+    std::fs::write(f.tmp.0.join("list"), format!(r#"[{{"url":"{other}"}}]"#)).unwrap();
+    let out = f.hm(&[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains(other), "{}", stderr(&out));
+    assert!(f.calls().contains("pr\nlist\n"), "{}", f.calls());
+    assert!(
+        f.calls()
+            .contains("--base\nhm/t1\n--state\nopen\n--json\nurl")
+    );
+    assert_kept(&f);
+}
+
+#[test]
+fn a_failing_pr_list_is_refused_and_nothing_is_removed() {
+    let f = fixture(true);
+    std::fs::write(f.tmp.0.join("listfail"), "").unwrap();
+    let out = f.hm(&[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("list broke"), "{}", stderr(&out));
+    assert_kept(&f);
+}
+
+#[test]
+fn keep_remote_does_not_list_pull_requests() {
+    let f = fixture(true);
+    std::fs::write(f.tmp.0.join("listfail"), "").unwrap();
+    let out = f.hm(&["--keep-remote"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.calls().contains("pr\nlist"), "{}", f.calls());
 }
 
 #[test]

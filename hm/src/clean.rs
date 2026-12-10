@@ -173,23 +173,30 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
     // branch goes, so none may be open. Checked before anything is removed.
     if !keep_remote {
         let slug = match crate::pr::recorded_destination(cfg)? {
-            Some(dest) => Some(dest.repo),
+            Some(dest) => dest.repo,
+            // `<scheme>://<host>/<owner>/<name>/pull/<number>`, read from the right.
             None => pr
                 .url
-                .split_once("/pull/")
-                .and_then(|(head, _)| {
-                    let mut parts = head.rsplit('/');
-                    let (name, owner) = (parts.next()?, parts.next()?);
-                    Some(format!("{owner}/{name}"))
+                .rsplit_once("/pull/")
+                .and_then(|(head, _)| head.split_once("://"))
+                .map(|(_, rest)| rest)
+                .filter(|rest| {
+                    let parts: Vec<&str> = rest.split('/').collect();
+                    parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
                 })
-                .filter(|s| !s.starts_with('/') && !s.contains(':')),
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot tell the repository of pull request {}; nothing was changed \
+                         (--keep-remote finishes without deleting the remote branch)",
+                        pr.url
+                    )
+                })?,
         };
-        let mut args = vec!["pr", "list"];
-        if let Some(s) = &slug {
-            args.extend(["--repo", s]);
-        }
         let base = format!("hm/{id}");
-        args.extend(["--base", &base, "--state", "open", "--json", "url"]);
+        let args = [
+            "pr", "list", "--repo", &slug, "--base", &base, "--state", "open", "--json", "url",
+        ];
         let listed = run(&gh, repo, &args)?;
         if !listed.success() {
             bail!(
@@ -199,10 +206,23 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
         }
         let open: Value =
             serde_json::from_str(&listed.stdout).context("gh pr list printed no JSON")?;
+        let unusable = || {
+            anyhow!(
+                "gh pr list gave an answer that is not a list of pull request URLs; \
+                 nothing was changed"
+            )
+        };
         let urls: Vec<&str> = open
             .as_array()
-            .map(|a| a.iter().filter_map(|p| p["url"].as_str()).collect())
-            .unwrap_or_default();
+            .ok_or_else(unusable)?
+            .iter()
+            .map(|p| {
+                p["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(unusable)
+            })
+            .collect::<Result<_>>()?;
         if !urls.is_empty() {
             bail!(
                 "open pull requests target {branch}: {}; GitHub closes a pull request whose base \

@@ -674,10 +674,19 @@ impl Supervisor {
                 "pull request {url} of {parent} is not open at its approved commit"
             ));
         }
-        if field("baseRefName") != dest.branch {
+        // The base `observe` expects: the branch of the parent's own parent
+        // while that is not merged, else the destination's.
+        let base = match t.parent_key.as_deref().and_then(|p| {
+            observed
+                .iter()
+                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state != "merged")
+        }) {
+            Some(below) => format!("hm/{}", below.thread_id),
+            None => dest.branch.clone(),
+        };
+        if field("baseRefName") != base {
             return Err(format!(
-                "pull request {url} of {parent} is not against {}",
-                dest.branch
+                "pull request {url} of {parent} is not against {base}"
             ));
         }
         Ok(t.approved_commit.clone())

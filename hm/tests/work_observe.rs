@@ -1597,26 +1597,17 @@ fn a_chain_above_a_cancelled_task_is_cancelled_whole() {
     s.view("OPEN", "main", &s.approved_commit("a"), None);
     assert!(s.work().ok);
     assert_eq!(s.state("b"), "approved");
-    // Stacking is one level deep, so `c`, built on `b`, is recorded by hand.
-    let conn = approval::open(&s.repo).unwrap();
-    conn.execute(
-        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit, \
-         task_text, config_text, publish_json, approval_id, outcome, approved_commit, \
-         created_at, parent_key) \
-         SELECT plan_id, 'c', 1, plan_id || '-c-1', run_dir, start_commit, task_text, \
-         config_text, publish_json, approval_id, outcome, approved_commit, created_at, 'b' \
-         FROM attempts WHERE plan_id = ?1 AND key = 'b'",
-        [&s.id],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE tasks SET state = 'approved' WHERE plan_id = ?1 AND key = 'c'",
-        [&s.id],
-    )
-    .unwrap();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "b");
+    s.two_views();
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    s.view("OPEN", &s.branch("a"), &s.approved_commit("b"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("c"), "approved");
     s.cancelled_in_db("a");
     s.two_views();
     view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", &s.branch("a"), &s.approved_commit("b"), None);
     assert!(s.work().ok);
     assert_eq!(s.state("b"), "cancelled");
     assert_eq!(s.state("c"), "cancelled");
@@ -1738,24 +1729,12 @@ fn three_pull_requests(chain: bool) -> Setup {
     assert!(s.work().ok);
     std::fs::write(s.p("create_url"), url(2)).unwrap();
     s.by_hand("pr", "b");
-    if chain {
-        // `a` is taken as merged for the moment, so that `b`'s open pull
-        // request is on the destination and `c` may start on it.
-        s.set_task("a", "merged", &head("a"));
-        s.pr_view(1, "MERGED", "main", &head("a"), Some(&head("a")));
-    } else {
-        s.pr_view(2, "OPEN", &s.branch("a"), &head("b"), None);
-    }
-    if chain {
-        s.pr_view(2, "OPEN", "main", &head("b"), None);
-    }
+    s.pr_view(2, "OPEN", &s.branch("a"), &head("b"), None);
     let w = s.work();
     assert!(w.ok, "{}", w.err);
     assert_eq!(attempts_of(&s, "c").len(), 1, "{}", w.err);
     std::fs::write(s.p("create_url"), url(3)).unwrap();
     s.by_hand("pr", "c");
-    s.set_task("a", "pr_open", "");
-    s.pr_view(1, "OPEN", "main", &head("a"), None);
     s.pr_view(2, "OPEN", &s.branch("a"), &head("b"), None);
     let below = if chain { "b" } else { "a" };
     s.pr_view(3, "OPEN", &s.branch(below), &head("c"), None);
@@ -1767,6 +1746,52 @@ fn three_pull_requests(chain: bool) -> Setup {
 
 fn states(s: &Setup) -> Vec<String> {
     ["a", "b", "c"].iter().map(|k| s.state(k)).collect()
+}
+
+/// `c` needs `b` needs `a`; `a` is `pr_open` and `b` is started on it,
+/// approved with its pull request (`pull/2`) recorded. `c` waits.
+fn chain_with_b_open() -> Setup {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(&[("a", ""), ("b", "a"), ("c", "b")], &config);
+    assert!(s.work().ok);
+    s.two_views();
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/1\n").unwrap();
+    s.by_hand("pr", "a");
+    view_file(&s, "view1", "OPEN", &s.approved_commit("a"), None);
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "approved");
+    std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
+    s.by_hand("pr", "b");
+    s
+}
+
+#[test]
+fn a_task_starts_on_a_parent_that_is_itself_stacked() {
+    let s = chain_with_b_open();
+    assert_eq!(
+        attempts_of(&s, "b"),
+        [(s.approved_commit("a"), Some("a".to_string()))]
+    );
+    s.view("OPEN", &s.branch("a"), &s.approved_commit("b"), None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "pr_open");
+    assert_eq!(
+        attempts_of(&s, "c"),
+        [(s.approved_commit("b"), Some("b".to_string()))],
+        "{}",
+        w.err
+    );
+}
+
+#[test]
+fn a_parent_on_the_destination_while_its_own_parent_is_open_leaves_the_task_planned() {
+    let s = chain_with_b_open();
+    s.view("OPEN", "main", &s.approved_commit("b"), None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(attempts_of(&s, "c").is_empty(), "{}", w.err);
+    assert_eq!(s.state("c"), "planned");
 }
 
 #[test]

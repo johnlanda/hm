@@ -1113,9 +1113,11 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         _ => None,
     };
     let dry = opts.contains_key("dry-run");
-    if dry
-        && let Some(conn) = &conn
-        && let Some((plan_id, key, state)) = hm::work::task_of_run(conn, &run_dir)?
+    let task_now = match &conn {
+        Some(conn) => hm::work::task_of_run(conn, &run_dir)?,
+        None => None,
+    };
+    if let Some((plan_id, key, state)) = &task_now
         && matches!(state.as_str(), "cancelled" | "cancelling")
     {
         let what = if state == "cancelled" {
@@ -1125,10 +1127,42 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         };
         bail!("task {key} of {plan_id} is {what}; nothing was pushed");
     }
+    // A stacked task's pull request goes against the branch below it. An
+    // error here changes no state.
+    let approved =
+        store.thread(cfg["id"].as_str().unwrap_or_default())?.phase == hm::model::Phase::Approved;
+    let stack = match &conn {
+        Some(conn) if approved => hm::pr::stack_base(&store, conn, &cfg, &run_dir)?,
+        _ => hm::pr::StackBase::Unstacked,
+    };
+    let stack_base = match stack {
+        hm::pr::StackBase::Unstacked => None,
+        hm::pr::StackBase::Recorded(url) => {
+            if dry {
+                println!("{url}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            None
+        }
+        hm::pr::StackBase::Branch(b) => Some(b),
+        hm::pr::StackBase::Refused(msg) => {
+            if !dry
+                && let (Some((plan_id, key, state)), Some(conn)) = (&task_now, &mut conn)
+                && state == "pushing"
+                && let Err(e) = hm::work::abandon_push(conn, plan_id, key)
+            {
+                eprintln!("hm: could not move {plan_id} {key} back to approved: {e:#}");
+            }
+            bail!("{msg}");
+        }
+    };
     if dry {
         let text = hm::pr::dry_run(&store, &cfg)?;
         if let Some(dest) = &recorded {
             println!("Destination:\n{}\n", dest.describe());
+        }
+        if let Some(base) = &stack_base {
+            println!("Base: {base}\n");
         }
         println!("Title: {}\n\n{}", text.title, text.body);
         return Ok(ExitCode::SUCCESS);
@@ -1148,6 +1182,7 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             base: opts.get("base").map(String::as_str),
             draft: opts.contains_key("draft"),
             repo: opts.get("repo").map(String::as_str),
+            stack_base: stack_base.as_deref(),
         },
         system_clock(),
         &mut pushed,

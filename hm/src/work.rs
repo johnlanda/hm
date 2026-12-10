@@ -544,6 +544,80 @@ pub fn task_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<(String, 
     Ok(None)
 }
 
+/// The newest attempt that ran in a run folder, with its task's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAttempt {
+    pub plan_id: String,
+    pub key: String,
+    pub state: String,
+    pub start_commit: String,
+    pub parent_key: Option<String>,
+}
+
+/// The attempt whose `run_dir` is `run_dir`, whatever its outcome and its
+/// task's state. Paths are compared as `task_of_run` does.
+pub fn attempt_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<RunAttempt>> {
+    let Ok(want) = std::fs::canonicalize(run_dir) else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT t.plan_id, t.key, t.state, a.start_commit, a.parent_key, a.run_dir
+         FROM attempts a JOIN tasks t ON t.plan_id = a.plan_id AND t.key = a.key
+         ORDER BY a.id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            RunAttempt {
+                plan_id: r.get(0)?,
+                key: r.get(1)?,
+                state: r.get(2)?,
+                start_commit: r.get(3)?,
+                parent_key: r.get(4)?,
+            },
+            PathBuf::from(OsString::from_vec(r.get(5)?)),
+        ))
+    })?;
+    for row in rows {
+        let (attempt, dir) = row?;
+        if std::fs::canonicalize(&dir).ok().as_ref() == Some(&want) {
+            return Ok(Some(attempt));
+        }
+    }
+    Ok(None)
+}
+
+/// The state of a task and the thread id of its newest approved attempt (the
+/// one whose branch `hm/<thread id>` was pushed), if it has one.
+pub fn task_branch_thread(
+    conn: &Connection,
+    plan_id: &str,
+    key: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    let Some(state) = task_state_of(conn, plan_id, key)? else {
+        return Ok(None);
+    };
+    let thread = conn
+        .query_row(
+            "SELECT thread_id FROM attempts
+             WHERE plan_id = ?1 AND key = ?2 AND outcome = 'approved'
+             ORDER BY number DESC LIMIT 1",
+            params![plan_id, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some((state, thread)))
+}
+
+fn task_state_of(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT state FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![plan_id, key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// What was seen of a task's pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {

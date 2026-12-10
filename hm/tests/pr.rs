@@ -663,3 +663,257 @@ fn the_run_of_a_cancelled_task_is_refused_before_any_push() {
     let o = f.hm(&["--dry-run"]);
     assert!(o.status.success(), "{o:?}");
 }
+
+/// A stacked task `k` (run folder `f.run_dir`, started at `start`) on parent `a`
+/// in `parent_state`, with the recorded destination `main` on the bare remote.
+/// `outcome` is the outcome of k's attempt.
+fn stacked(f: &Fixture, parent_state: &str, start: &str, state: &str, outcome: Option<&str>) {
+    let conn = hm::approval::open(&f.repo).unwrap();
+    for (key, st) in [("a", parent_state), ("k", state)] {
+        conn.execute(
+            "INSERT INTO tasks (plan_id, key, state) VALUES ('p1', ?1, ?2)",
+            rusqlite::params![key, st],
+        )
+        .unwrap();
+    }
+    let attempt =
+        |key: &str, dir: &Path, start: &str, outcome: Option<&str>, parent: Option<&str>| {
+            conn.execute(
+                "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+                 task_text, config_text, publish_json, approval_id, outcome, approved_commit,
+                 created_at, parent_key)
+             VALUES ('p1', ?1, 1, ?2, ?3, ?4, 't', '{}', '{}', 1, ?5, ?6, 0, ?7)",
+                rusqlite::params![
+                    key,
+                    format!("p1-{key}-1"),
+                    dir.to_str().unwrap().as_bytes(),
+                    start,
+                    outcome,
+                    outcome.map(|_| f.approved.clone()),
+                    parent
+                ],
+            )
+            .unwrap();
+        };
+    attempt(
+        "a",
+        &f.path("parent-run"),
+        &f.approved,
+        Some("approved"),
+        None,
+    );
+    attempt("k", &f.run_dir, start, outcome, Some("a"));
+    set_publish(f, f.remote.to_str().unwrap());
+}
+
+fn set_publish(f: &Fixture, push_url: &str) {
+    let path = f.run_dir.join("run.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["publish"] = serde_json::json!({
+        "remote": "origin", "push_url": push_url, "repo": "org/repo", "branch": "main",
+    });
+    std::fs::write(&path, cfg.to_string()).unwrap();
+}
+
+fn task_state(f: &Fixture, key: &str) -> String {
+    hm::approval::open(&f.repo)
+        .unwrap()
+        .query_row(
+            "SELECT state FROM tasks WHERE plan_id = 'p1' AND key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn set_parent(f: &Fixture, state: &str) {
+    hm::approval::open(&f.repo)
+        .unwrap()
+        .execute("UPDATE tasks SET state = ?1 WHERE key = 'a'", [state])
+        .unwrap();
+}
+
+/// A commit on the remote's `main` that holds `later`'s tree but not `later`.
+fn squash_into_main(f: &Fixture) {
+    let squash = sh(
+        &f.repo,
+        &[
+            "commit-tree",
+            &format!("{}^{{tree}}", f.later),
+            "-p",
+            &f.approved,
+            "-m",
+            "squash",
+        ],
+    );
+    sh(
+        &f.repo,
+        &[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("{squash}:refs/heads/main"),
+        ],
+    );
+}
+
+fn fetched(f: &Fixture) -> String {
+    sh(&f.repo, &["for-each-ref", "refs/hm"])
+}
+
+#[test]
+fn a_stacked_run_with_an_open_parent_gets_the_parents_branch_as_base() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    let o = f.hm_no_repo(&["--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(stdout(&o).contains("Base: hm/p1-a-1"), "{o:?}");
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(f.calls().contains("--base\nhm/p1-a-1"), "{}", f.calls());
+    assert_eq!(task_state(&f, "k"), "pr_open");
+    assert_eq!(fetched(&f), "");
+}
+
+#[test]
+fn a_stacked_run_whose_attempt_has_no_outcome_still_gets_the_parents_branch() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", None);
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(f.calls().contains("--base\nhm/p1-a-1"), "{}", f.calls());
+}
+
+#[test]
+fn a_parent_in_the_destination_with_the_start_commit_gives_its_branch() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "merged", &f.later, "approved", Some("approved"));
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(f.calls().contains("--base\nmain"), "{}", f.calls());
+}
+
+#[test]
+fn a_parent_squashed_into_the_destination_refuses_and_pushes_nothing() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    squash_into_main(&f);
+    stacked(&f, "merged", &f.later, "approved", Some("approved"));
+    let before = f.remote_branches();
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    let want = format!(
+        "k was started on a at {}, which is not in main (squash or rebase?); \
+         cancel it and plan it again",
+        f.later
+    );
+    assert!(err.contains(&want), "{err}");
+    assert_eq!(f.remote_branches(), before);
+    assert_eq!(f.calls(), "");
+    assert_eq!(task_state(&f, "k"), "approved");
+}
+
+#[test]
+fn a_recorded_url_is_printed_after_the_parent_was_squashed() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    assert!(f.hm_no_repo(&[]).status.success());
+    let calls = f.calls();
+    squash_into_main(&f);
+    set_parent(&f, "merged");
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let o = f.hm_no_repo(extra);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(stdout(&o), URL);
+    }
+    assert_eq!(f.calls(), calls);
+}
+
+#[test]
+fn a_cancelled_stacked_run_is_refused_as_cancelled_without_a_fetch() {
+    let f = fixture(true);
+    stacked(&f, "merged", &f.later, "cancelled", Some("approved"));
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let o = f.hm_no_repo(extra);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("task k of p1 is cancelled"), "{err}");
+    }
+    assert_eq!(fetched(&f), "");
+    assert_eq!(f.calls(), "");
+}
+
+/// Leave k `pushing`: the push is made and `gh pr create` fails.
+fn left_pushing(f: &Fixture) {
+    std::fs::write(&f.gh, "#!/bin/sh\nexit 1\n").unwrap();
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(task_state(f, "k"), "pushing");
+}
+
+#[test]
+fn a_pushing_task_whose_parent_was_squashed_goes_back_to_approved_and_cancels() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    // Every push to the remote is logged by a hook.
+    let log = f.path("pushes");
+    let hook = f.remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho push >> '{}'\ncat >/dev/null\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pushes = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    left_pushing(&f);
+    assert!(f.remote_branches().contains("refs/heads/hm/t1"));
+    assert_eq!(pushes(), 1);
+    squash_into_main(&f);
+    set_parent(&f, "merged");
+    let before = f.remote_branches();
+    let count = pushes();
+    let o = f.hm_no_repo(&[]);
+    assert_eq!(pushes(), count);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("(squash or rebase?)"),
+        "{o:?}"
+    );
+    assert_eq!(task_state(&f, "k"), "approved");
+    let mut conn = hm::approval::open(&f.repo).unwrap();
+    assert!(hm::work::cancel(&mut conn, "p1", "k").is_ok());
+    assert_eq!(task_state(&f, "k"), "cancelled");
+    assert_eq!(f.remote_branches(), before);
+}
+
+#[test]
+fn a_failed_fetch_leaves_a_pushing_task_pushing() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    left_pushing(&f);
+    set_parent(&f, "merged");
+    set_publish(&f, "/nonexistent");
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("cannot fetch"),
+        "{o:?}"
+    );
+    assert_eq!(task_state(&f, "k"), "pushing");
+}

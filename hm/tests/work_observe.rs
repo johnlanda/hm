@@ -1532,8 +1532,10 @@ fn a_stacked_cancelling_task_with_its_commit_in_the_destination_has_its_open_req
     s.cancel_a();
     s.merge_a();
     assert!(s.work().ok);
-    assert_eq!(s.state("a"), "cancelled");
+    // The request is closed first. The fake `gh` goes on reporting it `OPEN`,
+    // so the later look in the same run finds the commit in the destination.
     assert_eq!(s.closes().len(), 1);
+    assert_eq!(s.state("a"), "merged");
 }
 
 #[test]

@@ -169,6 +169,69 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
         );
     }
 
+    // A pull request that targets this branch is closed by GitHub when the
+    // branch goes, so none may be open. Checked before anything is removed.
+    if !keep_remote {
+        let slug = match crate::pr::recorded_destination(cfg)? {
+            Some(dest) => dest.repo,
+            // `<scheme>://<host>/<owner>/<name>/pull/<number>`, read from the right.
+            None => pr
+                .url
+                .rsplit_once("/pull/")
+                .and_then(|(head, _)| head.split_once("://"))
+                .map(|(_, rest)| rest)
+                .filter(|rest| {
+                    let parts: Vec<&str> = rest.split('/').collect();
+                    parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
+                })
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot tell the repository of pull request {}; nothing was changed \
+                         (--keep-remote finishes without deleting the remote branch)",
+                        pr.url
+                    )
+                })?,
+        };
+        let base = format!("hm/{id}");
+        let args = [
+            "pr", "list", "--repo", &slug, "--base", &base, "--state", "open", "--json", "url",
+        ];
+        let listed = run(&gh, repo, &args)?;
+        if !listed.success() {
+            bail!(
+                "gh pr list failed: {}; nothing was changed",
+                one_line(&listed.stderr)
+            );
+        }
+        let open: Value =
+            serde_json::from_str(&listed.stdout).context("gh pr list printed no JSON")?;
+        let unusable = || {
+            anyhow!(
+                "gh pr list gave an answer that is not a list of pull request URLs; \
+                 nothing was changed"
+            )
+        };
+        let urls: Vec<&str> = open
+            .as_array()
+            .ok_or_else(unusable)?
+            .iter()
+            .map(|p| {
+                p["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(unusable)
+            })
+            .collect::<Result<_>>()?;
+        if !urls.is_empty() {
+            bail!(
+                "open pull requests target {branch}: {}; GitHub closes a pull request whose base \
+                 branch is deleted; nothing was changed (--keep-remote finishes without deleting it)",
+                urls.join(", ")
+            );
+        }
+    }
+
     // Git's own protections apply. A commit added since the read above is
     // not protected (see "Known limits" in the README).
     remove_local(repo, worktree, &branch, Some(local_tip.is_some()))?;

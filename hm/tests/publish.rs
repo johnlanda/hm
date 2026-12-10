@@ -95,6 +95,7 @@ impl Setup {
             &root.0.join("gh"),
             "d=$(dirname \"$0\")\n{ printf '%s\\n' \"$@\"; echo ---; } >> \"$d/calls\"\n\
              if [ \"$1 $2\" = \"pr create\" ]; then echo https://example.test/pull/1\n\
+             elif [ \"$1 $2\" = \"pr list\" ]; then echo '[]'\n\
              else [ -f \"$d/head\" ] || git rev-parse --verify -q refs/heads/hm/t1 > \"$d/head\"\n\
              echo \"{\\\"state\\\":\\\"MERGED\\\",\\\"headRefOid\\\":\\\"$(cat \"$d/head\")\\\"}\"; fi\n",
         );

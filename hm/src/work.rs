@@ -716,6 +716,20 @@ pub fn below(conn: &Connection, plan_id: &str, key: &str) -> Result<Vec<String>>
     Ok(below_in(&parents(conn, plan_id)?, key))
 }
 
+/// Whether a task below `key` is `cancelling` or `cancelled`, read from the
+/// tasks table (not from the observable tasks, which omit some).
+pub fn cancel_below(conn: &Connection, plan_id: &str, key: &str) -> Result<bool> {
+    for b in below(conn, plan_id, key)? {
+        if matches!(
+            task_state_of(conn, plan_id, &b)?.as_deref(),
+            Some("cancelling" | "cancelled")
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The tasks above `key`: every task that has it below.
 pub fn above(conn: &Connection, plan_id: &str, key: &str) -> Result<Vec<String>> {
     let p = parents(conn, plan_id)?;

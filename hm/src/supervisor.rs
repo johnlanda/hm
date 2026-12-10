@@ -405,14 +405,7 @@ impl Supervisor {
                 continue;
             }
             // Nothing above a cancelled task is published, and no reason is stored.
-            let cancelled_below = work::below(&self.conn, &t.plan_id, &t.key)?
-                .iter()
-                .any(|b| {
-                    tasks.iter().any(|o| {
-                        o.key == *b && matches!(o.state.as_str(), "cancelling" | "cancelled")
-                    })
-                });
-            if cancelled_below {
+            if work::cancel_below(&self.conn, &t.plan_id, &t.key)? {
                 continue;
             }
             if self.verify_or_halt().is_none() {
@@ -435,6 +428,10 @@ impl Supervisor {
                     .map_or_else(|| "hm pr failed".to_string(), |l| l.trim().to_string()),
                 Err(e) => format!("{e:#}"),
             };
+            // A cancel below that arrived meanwhile is the reason, not a failure.
+            if work::cancel_below(&self.conn, &t.plan_id, &t.key)? {
+                continue;
+            }
             eprintln!("hm work: {} of {}: publish failed: {why}", t.key, t.plan_id);
             let reason = format!("publish failed: {why}");
             work::set_reason_if_approved(&mut self.conn, &t.plan_id, &t.key, &reason)?;

@@ -1063,8 +1063,12 @@ fn publish_auto_skips_a_task_above_a_cancelled_one() {
         [&auto],
     )
     .unwrap();
-    conn.execute("UPDATE tasks SET state = 'cancelled' WHERE key = 'a'", [])
-        .unwrap();
+    // Cancelled with no pull request URL, which `observable` leaves out.
+    conn.execute(
+        "UPDATE tasks SET state = 'cancelled', pr_url = NULL WHERE key = 'a'",
+        [],
+    )
+    .unwrap();
     drop(conn);
     let before = s.creates();
     let w = s.work();

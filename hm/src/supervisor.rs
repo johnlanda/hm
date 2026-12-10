@@ -674,16 +674,7 @@ impl Supervisor {
                 "pull request {url} of {parent} is not open at its approved commit"
             ));
         }
-        // The base `observe` expects: the branch of the parent's own parent
-        // while that is not merged, else the destination's.
-        let base = match t.parent_key.as_deref().and_then(|p| {
-            observed
-                .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && o.state != "merged")
-        }) {
-            Some(below) => format!("hm/{}", below.thread_id),
-            None => dest.branch.clone(),
-        };
+        let base = open_base(&observed, t, dest, |o| o.state == "merged");
         if field("baseRefName") != base {
             return Err(format!(
                 "pull request {url} of {parent} is not against {base}"
@@ -894,6 +885,24 @@ impl Supervisor {
     }
 }
 
+/// The base the open pull request of `t` must have: the branch of the task
+/// it is built on while `gone` is false for that task, else the destination's.
+fn open_base(
+    tasks: &[work::Observed],
+    t: &work::Observed,
+    dest: &Destination,
+    gone: impl Fn(&work::Observed) -> bool,
+) -> String {
+    match t.parent_key.as_deref().and_then(|p| {
+        tasks
+            .iter()
+            .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
+    }) {
+        Some(below) => format!("hm/{}", below.thread_id),
+        None => dest.branch.clone(),
+    }
+}
+
 /// Look at the pull request of every task of every plan in the database and
 /// move the task to what GitHub shows. `hm work` only observes, except that it
 /// closes the pull request of a `cancelling` task: a person runs `hm pr` and
@@ -981,14 +990,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let gone = |o: &work::Observed| {
             o.state == "merged" || landed.contains(&(o.plan_id.clone(), o.key.clone()))
         };
-        let open_base = match t.parent_key.as_deref().and_then(|p| {
-            tasks
-                .iter()
-                .find(|o| o.plan_id == t.plan_id && o.key == p && !gone(o))
-        }) {
-            Some(parent) => format!("hm/{}", parent.thread_id),
-            None => dest.branch.clone(),
-        };
+        let open_base = open_base(&tasks, &t, &dest, gone);
         // The task below is merged and this pull request is still open on its
         // branch: move it to the destination, once the commit it was started
         // from is there (rules S2 and S8).

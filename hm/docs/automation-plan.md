@@ -187,10 +187,15 @@ specification of the supervisor (four review rounds, kept beside it).
 The build, in slices planned from the specification, each a plan for
 `hm work`:
 
-1. A supervisor that stays up and keeps observing pull requests.
-2. Derived dependents and pending cancel (R2, R3, R8).
-3. Recorded push intent and automatic publish per repository (R1, R4, R9).
-4. Automatic cleanup (R7).
-5. Stop, continue and hold (R4, R5, R6).
-6. The planner.
-7. The panel.
+1. A supervisor that stays up and keeps observing pull requests. Done.
+2. Derived dependents and pending cancel (R2, R3, R8). Done.
+3. Recorded push intent and automatic publish per repository (R1, R9).
+   Done; the stop-hold of R4 comes with slice 6.
+4. Stacking (S1 to S8): a task starts on the open pull request of the task
+   it needs, so a plan becomes a stack of small pull requests merged
+   bottom-up. A setting of the repository, for merge commits only.
+5. Automatic cleanup (R7), including closing the backlog entries a merged
+   task names.
+6. Stop, continue and hold (R4, R5, R6).
+7. The planner.
+8. The panel.

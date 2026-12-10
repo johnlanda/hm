@@ -1273,6 +1273,10 @@ fn look(
         "MERGED" | "OPEN" => {}
         _ => return None,
     }
+    if closing && state == "OPEN" && problems.is_empty() {
+        // To be closed whatever its base or head.
+        return Some(Observation::PrOpen);
+    }
     let want = if state == "OPEN" {
         open_base
     } else {

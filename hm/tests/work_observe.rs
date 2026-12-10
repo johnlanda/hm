@@ -1496,6 +1496,64 @@ fn a_pr_open_task_built_on_a_cancelled_task_is_closed_then_cancelled() {
 }
 
 #[test]
+fn a_cancelling_task_has_an_open_pull_request_closed_whatever_its_base() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    s.view("OPEN", "elsewhere", &s.approved_commit("a"), None);
+    s.cancel_a();
+    std::fs::write(s.p("closefail"), "").unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelling");
+    assert!(!s.closes().is_empty());
+    std::fs::remove_file(s.p("closefail")).unwrap();
+    let before = s.closes().len();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.closes().len(), before + 1);
+    assert_eq!(s.state("a"), "cancelled");
+}
+
+#[test]
+fn a_cancelling_task_merged_into_the_destination_is_merged_not_closed() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "elsewhere", &head, None);
+    s.cancel_a();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "merged");
+    assert!(s.closes().is_empty());
+}
+
+#[test]
+fn a_needs_person_task_built_on_a_cancelled_task_has_its_pull_request_closed() {
+    let s = both_open();
+    approval::open(&s.repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state = 'needs_person', reason = 'x' \
+             WHERE plan_id = ?1 AND key = 'b'",
+            [&s.id],
+        )
+        .unwrap();
+    s.cancelled_in_db("a");
+    s.two_views();
+    view_file(&s, "view1", "CLOSED", &s.approved_commit("a"), None);
+    s.view("OPEN", "main", &s.approved_commit("b"), None);
+    assert!(s.work().ok);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "cancelled", "{}", w.err);
+    assert!(
+        s.closes().iter().any(|c| c.ends_with("/2")),
+        "{:?}",
+        s.closes()
+    );
+}
+
+#[test]
 fn a_chain_above_a_cancelled_task_is_cancelled_whole() {
     let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
     let s = Setup::with_config(&[("a", ""), ("b", "a"), ("c", "b")], &config);

@@ -846,7 +846,12 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancell
     }
     // Pushed work is cancelled by a request: `hm work` closes the pull
     // request first.
-    let pending = was == "pr_open";
+    let has_pr: bool = tx.query_row(
+        "SELECT pr_url IS NOT NULL FROM tasks WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?;
+    let pending = was == "pr_open" || (was == "needs_person" && has_pr);
     let to = if pending { "cancelling" } else { "cancelled" };
     tx.execute(
         "UPDATE tasks SET state = ?3, reason = NULL WHERE plan_id = ?1 AND key = ?2",
@@ -1381,6 +1386,28 @@ mod tests {
             r.waiting,
             vec![("b".to_string(), "needs a, which is cancelled".to_string())]
         );
+    }
+
+    #[test]
+    fn cancel_of_a_needs_person_task_is_a_request_only_with_a_pull_request() {
+        let (mut c, _, _) = setup();
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', pr_url = 'https://x/pr/1' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        let done = cancel(&mut c, "p3", "a").unwrap();
+        assert!(done.pending);
+        assert_eq!(done.was, "needs_person");
+        assert_eq!(state(&c, "a").0, "cancelling");
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', pr_url = NULL WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+        let done = cancel(&mut c, "p3", "a").unwrap();
+        assert!(!done.pending);
+        assert_eq!(state(&c, "a").0, "cancelled");
     }
 
     #[test]

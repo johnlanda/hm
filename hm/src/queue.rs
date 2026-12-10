@@ -308,11 +308,20 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             let p = loaded.as_ref().ok()?;
             Some(&p.tasks.iter().find(|t| t.key == key)?.needs)
         };
+        let stack = crate::config::load(repo)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.work.stack);
         let waits: Vec<Option<String>> = listed
             .iter()
             .map(|(_, (row, pr_url))| match needs_of(&row.key) {
                 Some(needs) if row.state == "planned" => {
-                    work::blocked_by_needs(needs, |k| states.get(k).copied())
+                    let state = |k: &str| states.get(k).copied();
+                    if stack && work::stackable(needs, state) {
+                        None
+                    } else {
+                        work::blocked_by_needs(needs, state)
+                    }
                 }
                 _ => row.reason.clone().or_else(|| pr_url.clone()),
             })

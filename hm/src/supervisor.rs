@@ -330,6 +330,7 @@ impl Supervisor {
     /// Start tasks while fewer than `max_parallel` attempts are open in the
     /// repository, and a task is ready.
     fn dispatch(&mut self) -> Result<()> {
+        let mut skipped: Vec<String> = Vec::new();
         loop {
             self.adopt_open(true)?;
             if self.halted.is_some() || self.verify_or_halt().is_none() {
@@ -351,7 +352,10 @@ impl Supervisor {
                 return Ok(());
             }
             work::ensure_tasks(&mut self.conn, &self.plan_id, &snap.plan)?;
-            let rows = work::task_rows(&self.conn, &self.plan_id, &snap.plan)?;
+            let mut rows = work::task_rows(&self.conn, &self.plan_id, &snap.plan)?;
+            for r in rows.iter_mut().filter(|r| skipped.contains(&r.key)) {
+                r.state = "waiting".to_string();
+            }
             let mut open_paths = Vec::new();
             for a in &open {
                 open_paths.push(self.paths_of(a, &snap.plan)?);
@@ -366,9 +370,9 @@ impl Supervisor {
                 .iter()
                 .find(|t| t.key == key)
                 .ok_or_else(|| anyhow!("no task {key}"))?;
-            // A task that stays planned would be chosen again at once.
             if !self.start_task(&snap, &rows, task)? {
-                return Ok(());
+                // It stays planned: not chosen again in this pass.
+                skipped.push(key);
             }
         }
     }
@@ -531,9 +535,20 @@ impl Supervisor {
                     start = commit;
                     parent = Some(p.as_str());
                 }
-                Err(why) => {
-                    eprintln!("hm work: {} stays planned: {why}", task.key);
-                    return Ok(false);
+                Err(why) => return Ok(self.stays_planned(task, &why)),
+            }
+            // A sibling merged after the parent branched: wait for the
+            // parent to be rebased, as for the parent itself.
+            for need in task.needs.iter().filter(|n| Some(n.as_str()) != parent) {
+                let merged = rows
+                    .iter()
+                    .find(|r| &r.key == need)
+                    .and_then(|r| r.merge_commit.as_deref());
+                if let Some(m) = merged
+                    && !git::is_ancestor(&self.repo, m, &start)?
+                {
+                    let why = format!("{start} does not contain {m}, the merge commit of {need}");
+                    return Ok(self.stays_planned(task, &why));
                 }
             }
         }
@@ -604,6 +619,13 @@ impl Supervisor {
         Ok(true)
     }
 
+    /// Print the one line saying why `task` is not started; always false.
+    fn stays_planned(&self, task: &Task, why: &str) -> bool {
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        eprintln!("hm work: {} stays planned: {why}", task.key);
+        false
+    }
+
     /// The approved commit of the `pr_open` task `parent`, when its pull
     /// request is still open at that commit and the destination it was
     /// approved for is the one approved now; else why not.
@@ -612,7 +634,8 @@ impl Supervisor {
         let t = observed
             .iter()
             .find(|t| t.plan_id == self.plan_id && t.key == parent)
-            .ok_or_else(|| format!("{parent} has no approved attempt"))?;
+            .filter(|t| t.state == "pr_open")
+            .ok_or_else(|| format!("{parent} is not pr_open"))?;
         let url = t
             .pr_url
             .as_deref()

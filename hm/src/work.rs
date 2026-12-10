@@ -795,6 +795,13 @@ pub struct Ready {
     pub waiting: Vec<(String, String)>,
 }
 
+/// Whether all of `needs` are `merged` but one, which is `pr_open`: a task
+/// may start on that one's pull request when `work.stack` is on.
+pub fn stackable<'a>(needs: &[String], state: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let mut unmerged = needs.iter().filter(|n| state(n) != Some("merged"));
+    matches!((unmerged.next(), unmerged.next()), (Some(n), None) if state(n) == Some("pr_open"))
+}
+
 /// With `stack`, a task is also ready when every task it needs is `merged`
 /// but one, which is `pr_open` (rule S1).
 pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>], stack: bool) -> Ready {
@@ -806,12 +813,7 @@ pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>], sta
         .iter()
         .filter(|t| state(&t.key) == Some("planned"))
     {
-        let unmerged: Vec<_> = t
-            .needs
-            .iter()
-            .filter(|n| state(n) != Some("merged"))
-            .collect();
-        let stacked = stack && unmerged.len() == 1 && state(unmerged[0]) == Some("pr_open");
+        let stacked = stack && stackable(&t.needs, state);
         let reason = if let Some(why) = blocked_by_needs(&t.needs, state).filter(|_| !stacked) {
             Some(why)
         } else if open_paths.iter().any(|p| overlaps(&t.paths, p)) {
@@ -1397,6 +1399,13 @@ mod tests {
         let rows = [row("a", "pr_open"), row("c", "merged"), row("b", "planned")];
         let r = next_ready(&plan, &rows, &[], false);
         assert_eq!(r.waiting[0].1, "needs a, which is pr_open");
+        let sole = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &["a"])]);
+        let rows = [row("a", "pr_open"), row("b", "planned")];
+        assert_eq!(
+            next_ready(&sole, &rows, &[], true).key.as_deref(),
+            Some("b")
+        );
+        assert_eq!(next_ready(&sole, &rows, &[], false).key, None);
     }
 
     #[test]

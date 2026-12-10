@@ -14,6 +14,7 @@ work:
   max_parallel: 4
   max_starts: 2
   max_tasks: 8
+  stack: true
 
 publish:
   repo: johnlanda/hm

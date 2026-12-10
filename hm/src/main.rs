@@ -1137,6 +1137,13 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     };
     let stack_base = match stack {
         hm::pr::StackBase::Unstacked => None,
+        hm::pr::StackBase::Recorded(url) => {
+            if dry {
+                println!("{url}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            None
+        }
         hm::pr::StackBase::Branch(b) => Some(b),
         hm::pr::StackBase::Refused(msg) => {
             if !dry

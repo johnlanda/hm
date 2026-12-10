@@ -188,8 +188,10 @@ const FETCH_LIMIT: Duration = Duration::from_secs(300);
 /// What a run's pull request is based on.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackBase {
-    /// The run has no parent, or its pull request is already recorded.
+    /// The run has no parent.
     Unstacked,
+    /// The run database already records a pull request, with this URL.
+    Recorded(String),
     /// The branch to pass to `gh pr create --base`.
     Branch(String),
     /// The start commit is not in the destination; the message says so.
@@ -197,8 +199,8 @@ pub enum StackBase {
 }
 
 /// The base of the pull request of the run in `run_dir`. A run with a
-/// recorded pull request, or whose attempt has no `parent_key`, is
-/// `Unstacked`. Otherwise it is `hm/<parent's thread>` while the parent is not
+/// recorded pull request is `Recorded`, and one whose attempt has no
+/// `parent_key` is `Unstacked`. Otherwise it is `hm/<parent's thread>` while the parent is not
 /// `merged`; once it is, the destination is fetched and the start commit must
 /// be an ancestor of its tip. A failed fetch or Git call is an error.
 pub fn stack_base(
@@ -207,8 +209,8 @@ pub fn stack_base(
     cfg: &Value,
     run_dir: &Path,
 ) -> Result<StackBase> {
-    if store.pull_request(cfg_str(cfg, "id")?)?.is_some() {
-        return Ok(StackBase::Unstacked);
+    if let Some(pr) = store.pull_request(cfg_str(cfg, "id")?)? {
+        return Ok(StackBase::Recorded(pr.url));
     }
     let Some(at) = crate::work::attempt_of_run(conn, run_dir)? else {
         return Ok(StackBase::Unstacked);

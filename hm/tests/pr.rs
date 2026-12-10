@@ -829,9 +829,8 @@ fn a_recorded_url_is_printed_after_the_parent_was_squashed() {
     for extra in [&[][..], &["--dry-run"][..]] {
         let o = f.hm_no_repo(extra);
         assert!(o.status.success(), "{o:?}");
+        assert_eq!(stdout(&o), URL);
     }
-    let o = f.hm_no_repo(&[]);
-    assert_eq!(stdout(&o), URL);
     assert_eq!(f.calls(), calls);
 }
 
@@ -862,12 +861,34 @@ fn a_pushing_task_whose_parent_was_squashed_goes_back_to_approved_and_cancels() 
     let f = fixture(true);
     sh(&f.repo, &["push", "-q", "origin", "main"]);
     stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    // Every push to the remote is logged by a hook.
+    let log = f.path("pushes");
+    let hook = f.remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho push >> '{}'\ncat >/dev/null\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pushes = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
     left_pushing(&f);
     assert!(f.remote_branches().contains("refs/heads/hm/t1"));
+    assert_eq!(pushes(), 1);
     squash_into_main(&f);
     set_parent(&f, "merged");
     let before = f.remote_branches();
+    let count = pushes();
     let o = f.hm_no_repo(&[]);
+    assert_eq!(pushes(), count);
     assert!(!o.status.success(), "{o:?}");
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("(squash or rebase?)"),

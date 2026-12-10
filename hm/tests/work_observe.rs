@@ -1098,6 +1098,8 @@ fn unpublished_below(answer: Option<&str>) -> (Setup, Done) {
         Some(a) => std::fs::write(s.p("list"), a).unwrap(),
         None => std::fs::write(s.p("listfail"), "").unwrap(),
     }
+    // Only the calls of the run under test.
+    std::fs::remove_file(s.p("calls")).unwrap();
     let w = s.work();
     assert!(w.ok, "{}", w.err);
     (s, w)
@@ -1108,9 +1110,18 @@ fn a_task_built_on_a_cancelled_task_with_no_pull_request_is_dropped_when_none_is
     let (s, _) = unpublished_below(Some("[]"));
     assert_eq!(s.state("b"), "cancelled");
     let calls = std::fs::read_to_string(s.p("calls")).unwrap();
+    let lists: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("pr list "))
+        .collect();
+    assert_eq!(lists.len(), 1, "{calls}");
     assert!(
-        calls.contains(&format!("--head hm/{}", s.thread("a"))),
-        "{calls}"
+        lists[0].ends_with(&format!(
+            "--head hm/{} --state open --json url",
+            s.thread("a")
+        )),
+        "{}",
+        lists[0]
     );
 }
 

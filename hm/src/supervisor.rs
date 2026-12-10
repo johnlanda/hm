@@ -1011,8 +1011,9 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
         if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
             && in_repo
-            // An open pull request of a cancelling task is closed first.
-            && !(cancelling && seen == Observation::PrOpen)
+            // A cancelling task's open request is closed first, and a closed
+            // one is recorded without waiting for the destination.
+            && !(cancelling && matches!(seen, Observation::PrOpen | Observation::Closed))
         {
             let into_dest = state == "MERGED" && *base == dest.branch;
             // A task already `merged` is only rechecked for a merge into the

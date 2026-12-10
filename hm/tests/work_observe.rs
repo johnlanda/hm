@@ -1525,6 +1525,16 @@ fn a_cancelling_task_whose_pull_request_was_closed_on_another_base_is_cancelled(
 }
 
 #[test]
+fn a_stacked_cancelling_task_whose_pull_request_was_closed_is_cancelled() {
+    let s = stacked(true);
+    s.view("CLOSED", "elsewhere", &s.approved_commit("a"), None);
+    s.cancel_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    assert!(s.closes().is_empty());
+}
+
+#[test]
 fn a_stacked_cancelling_task_with_its_commit_in_the_destination_has_its_open_request_closed() {
     let s = stacked(true);
     let head = s.approved_commit("a");

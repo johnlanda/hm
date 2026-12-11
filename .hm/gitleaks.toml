@@ -1,0 +1,19 @@
+# Rules for the scan hm pr runs before it pushes (publish.scan).
+# Generic patterns only: this file is public, so it names no person, path or address.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "home-path"
+description = "A path inside a person's home folder"
+regex = '''(?:/Users|/home)/[A-Za-z0-9._-]+/'''
+[[rules.allowlists]]
+regexes = ['''(?:/Users|/home)/(?:me|you|user|name|example|alice|bob|runner|Shared)/''']
+
+[[rules]]
+id = "email-address"
+description = "An email address"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
+[[rules.allowlists]]
+# Reserved test domains, GitHub no-reply and remote addresses, and the commit co-author line.
+regexes = ['''@(?:[A-Za-z0-9.-]+\.)?(?:example\.(?:com|org|net)|example|invalid|test)$''', '''@(?:users\.noreply\.)?github\.com$''', '''^noreply@anthropic\.com$''']

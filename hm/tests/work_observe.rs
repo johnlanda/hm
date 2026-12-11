@@ -2626,6 +2626,10 @@ fn an_earlier_attempt_is_kept_while_the_task_is_not_finished() {
     });
     assert_eq!(s.state("a"), "running");
     s.first_is_kept();
+    // While the second attempt is held, no cleanup pass may select the task.
+    let conn = approval::open(&s.repo).unwrap();
+    let owed = hm::work::cleanable(&conn, &s.id).unwrap();
+    assert!(owed.iter().all(|c| c.key != "a"));
     std::fs::remove_file(s.p("hold-a2")).unwrap();
     assert!(child.wait().unwrap().success());
 

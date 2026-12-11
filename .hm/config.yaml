@@ -20,3 +20,5 @@ publish:
   repo: johnlanda/hm
   remote: origin
   branch: main
+  scan: gitleaks git --no-banner --no-color --redact --config .hm/gitleaks.toml --log-opts="-m $HM_SCAN_BASE..$HM_SCAN_HEAD" .
+  auto: true

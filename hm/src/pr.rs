@@ -409,12 +409,16 @@ pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
     let log = run_dir.join("scan.log");
     let seen = format!("nothing was pushed; see {}", log.display());
     let _ = std::fs::remove_file(&log);
-    let file = std::fs::OpenOptions::new()
+    let opened = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&log)
-        .with_context(|| format!("creating {}", log.display()))?;
+        .and_then(|f| f.try_clone().map(|g| (f, g)));
+    let (file, file_err) = match opened {
+        Ok(pair) => pair,
+        Err(e) => bail!("the scan could not be run: {e}; {seen}"),
+    };
     let mut cmd = Command::new("sh");
     cmd.args(["-c", command])
         .current_dir(worktree)
@@ -424,8 +428,8 @@ pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
         // Its own process group, so the whole pipeline can be stopped.
         .process_group(0)
         .stdin(std::process::Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
+        .stdout(file)
+        .stderr(file_err);
     git::clear_repo_env(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,

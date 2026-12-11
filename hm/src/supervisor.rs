@@ -6,9 +6,10 @@
 //! sequences them and runs children. An attempt is recorded before its child
 //! exists, with everything needed to start it, so a supervisor that dies leaves
 //! children running and the next one adopts them. It ends a task at `approved`
-//! or `needs_person`; it cleans no pull request and merges none. It observes
+//! or `needs_person`; it merges no pull request. It observes
 //! them (`observe`) and, when the recorded configuration has `publish.auto`,
-//! runs `hm pr` for an approved task (`publish`); people merge.
+//! runs `hm pr` for an approved task (`publish`); people merge. It runs
+//! `hm clean` for a merged or unpublished cancelled task (`clean_threads`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -44,6 +45,8 @@ const FETCH_LIMIT: Duration = Duration::from_secs(300);
 const GH_LIMIT: Duration = Duration::from_secs(60);
 /// How long one `hm pr` run by the supervisor may take.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
+/// How long one `hm clean` run by the supervisor may take.
+const CLEAN_LIMIT: Duration = Duration::from_secs(120);
 /// Where a fetch lands: a ref only the supervisor writes.
 const FETCH_REF: &str = "refs/hm/work-fetch";
 
@@ -123,6 +126,8 @@ struct Supervisor {
     /// this process, and this is the error to exit with once no attempt is
     /// open.
     halted: Option<String>,
+    /// Threads whose clean failed on the latest pass, with the last line said.
+    uncleaned: BTreeMap<String, String>,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -167,6 +172,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         last_poll: Instant::now(),
         slots: BTreeMap::new(),
         halted: None,
+        uncleaned: BTreeMap::new(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.drop_stacked()?;
@@ -177,6 +183,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         observe(&mut sup.conn, &sup.repo)?;
         sup.drop_stacked()?;
         sup.publish()?;
+        sup.clean_threads()?;
         sup.dispatch()?;
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
             break;
@@ -437,6 +444,57 @@ impl Supervisor {
             eprintln!("hm work: {} of {}: publish failed: {why}", t.key, t.plan_id);
             let reason = format!("publish failed: {why}");
             work::set_reason_if_approved(&mut self.conn, &t.plan_id, &t.key, &reason)?;
+        }
+        Ok(())
+    }
+
+    /// Run `hm clean` for each task of this plan, in plan order, that is
+    /// `merged`, or `cancelled` with no pull request, whose newest attempt's
+    /// run folder is not yet recorded as cleaned. `hm clean` decides; a
+    /// failure changes nothing and is tried again on the next pass.
+    fn clean_threads(&mut self) -> Result<()> {
+        let plan = plan::load_stored(&self.plan_id, &self.repo)?;
+        let owed = work::cleanable(&self.conn, &self.plan_id)?;
+        let before = std::mem::take(&mut self.uncleaned);
+        for task in &plan.tasks {
+            let Some((_, merged, thread, run_dir)) = owed.iter().find(|o| o.0 == task.key) else {
+                continue;
+            };
+            let db = run_dir.join("run.db");
+            if !db.is_file() {
+                continue;
+            }
+            let store = Store::open(&db)?;
+            if store.cleaned(thread)?.is_some()
+                || (!merged && store.pull_request(thread)?.is_some())
+            {
+                continue;
+            }
+            drop(store);
+            let mut cmd = Command::new(&self.exe);
+            cmd.arg("clean").arg("--run-dir").arg(run_dir);
+            if !merged {
+                cmd.arg("--abandon");
+            }
+            git::clear_repo_env(&mut cmd);
+            let why = match proc::run(cmd, CLEAN_LIMIT) {
+                Ok(d) if d.success() => {
+                    eprintln!("hm work: {thread} is cleaned");
+                    continue;
+                }
+                Ok(d) if d.timed_out => format!("hm clean ran longer than {CLEAN_LIMIT:?}"),
+                Ok(d) => d
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
+                Err(e) => format!("{e:#}"),
+            };
+            if before.get(thread) != Some(&why) {
+                eprintln!("hm work: {thread} is not cleaned: {why}");
+            }
+            self.uncleaned.insert(thread.clone(), why);
         }
         Ok(())
     }
@@ -909,6 +967,9 @@ impl Supervisor {
                 Some(why) => println!("{}  {}  {why}", r.key, r.state),
                 None => println!("{}  {}", r.key, r.state),
             }
+        }
+        for (thread, why) in &self.uncleaned {
+            println!("not cleaned  {thread}  {why}");
         }
         Ok(ExitCode::SUCCESS)
     }

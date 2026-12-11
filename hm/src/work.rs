@@ -188,6 +188,57 @@ fn task_state(tx: &Transaction, plan_id: &str, key: &str) -> Result<Option<Strin
         .optional()?)
 }
 
+/// The hold on new starts: one row while the repository's starts are held. A
+/// database from before the table existed has none, which reads as not held,
+/// so the table is made when a hold or a release first writes.
+const HOLDS_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS holds (id INTEGER PRIMARY KEY CHECK (id = 1))";
+
+/// Whether starts are held for the repository whose work database `conn` is.
+/// Reads only, so it works on a read-only connection.
+pub fn is_held(conn: &Connection) -> Result<bool> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'holds')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM holds)", [], |r| r.get(0))?)
+}
+
+/// Hold (`true`) or release (`false`) starts. Repeating either changes nothing.
+pub fn set_held(conn: &mut Connection, held: bool) -> Result<()> {
+    let tx = immediate(conn)?;
+    tx.execute_batch(HOLDS_TABLE)?;
+    if held {
+        tx.execute("INSERT OR IGNORE INTO holds (id) VALUES (1)", [])?;
+    } else {
+        tx.execute("DELETE FROM holds", [])?;
+    }
+    Ok(tx.commit()?)
+}
+
+/// The error of `record_attempt` when starts are held: nothing was recorded.
+#[derive(Debug)]
+pub struct Held;
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("starts are held")
+    }
+}
+
+impl std::error::Error for Held {}
+
+/// Whether a planned task with this waiting reason from `next_ready` (none
+/// when it is the one to start) would start but for a hold: it waits on no
+/// needed task and no open attempt, only on the order of starting.
+pub fn startable(waiting: Option<&str>) -> bool {
+    waiting.is_none_or(|w| w.starts_with("ready, but "))
+}
+
 /// Insert a `planned` row for each task of `plan` that has none.
 pub fn ensure_tasks(conn: &mut Connection, plan_id: &str, plan: &Plan) -> Result<()> {
     let tx = immediate(conn)?;
@@ -297,6 +348,11 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
 /// Record a started attempt and set its task to running, or change nothing.
 pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> {
     let tx = immediate(conn)?;
+    // Under the write lock, so a hold made while the start was prepared
+    // (the fetch, say) still stops it.
+    if is_held(&tx)? {
+        return Err(Held.into());
+    }
     let newest: Option<i64> = tx.query_row(
         "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
         params![a.plan_id],
@@ -1030,6 +1086,70 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    fn temp_db(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hm-hold-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn starts_are_not_held_in_a_new_database_or_one_from_before() {
+        assert!(!is_held(&conn()).unwrap());
+        // From before the change: no `holds` table at all.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        assert!(!is_held(&old).unwrap());
+    }
+
+    #[test]
+    fn hold_sets_and_release_clears_each_idempotently() {
+        let mut c = conn();
+        set_held(&mut c, false).unwrap();
+        assert!(!is_held(&c).unwrap());
+        set_held(&mut c, true).unwrap();
+        set_held(&mut c, true).unwrap();
+        assert!(is_held(&c).unwrap());
+        set_held(&mut c, false).unwrap();
+        assert!(!is_held(&c).unwrap());
+        set_held(&mut c, false).unwrap();
+        assert!(!is_held(&c).unwrap());
+    }
+
+    #[test]
+    fn a_hold_survives_reopening_the_database() {
+        let path = temp_db("reopen");
+        let mut c = Connection::open(&path).unwrap();
+        set_held(&mut c, true).unwrap();
+        drop(c);
+        let mut c = Connection::open(&path).unwrap();
+        assert!(is_held(&c).unwrap());
+        set_held(&mut c, false).unwrap();
+        drop(c);
+        assert!(!is_held(&Connection::open(&path).unwrap()).unwrap());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_held_database_records_no_attempt() {
+        let (mut c, _, id) = setup();
+        set_held(&mut c, true).unwrap();
+        let e = record_attempt(&mut c, &new("a", id, 3)).unwrap_err();
+        assert!(e.downcast_ref::<Held>().is_some(), "{e:#}");
+        assert_eq!(attempts(&c), 0);
+        assert_eq!(state(&c, "a").0, "planned");
+        set_held(&mut c, false).unwrap();
+        record_attempt(&mut c, &new("a", id, 3)).unwrap();
+        assert_eq!(state(&c, "a").0, "running");
+    }
+
+    #[test]
+    fn only_a_task_that_waits_on_order_would_start() {
+        assert!(startable(None));
+        assert!(startable(Some("ready, but a goes first")));
+        assert!(!startable(Some("needs a, which is planned")));
+        assert!(!startable(Some("its paths overlap an open attempt")));
     }
 
     fn plan_of(spec: &[(&str, &[&str], &[&str])]) -> Plan {

@@ -128,6 +128,9 @@ struct Supervisor {
     halted: Option<String>,
     /// Threads whose clean failed on the latest pass, with the last line said.
     uncleaned: BTreeMap<String, String>,
+    /// Whether the hold on starts was set when last looked at, so that the
+    /// message is said once per change.
+    held: bool,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -173,6 +176,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         slots: BTreeMap::new(),
         halted: None,
         uncleaned: BTreeMap::new(),
+        held: false,
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.drop_stacked()?;
@@ -344,6 +348,20 @@ impl Supervisor {
         loop {
             self.adopt_open(true)?;
             if self.halted.is_some() || self.verify_or_halt().is_none() {
+                return Ok(());
+            }
+            // Read on every pass, so a hold or a release made meanwhile counts.
+            let held = work::is_held(&self.conn)?;
+            if held != self.held {
+                self.held = held;
+                if held {
+                    eprintln!("hm work: starts are held; no task will start");
+                }
+            }
+            if held {
+                // So the final report lists the tasks that are being held.
+                let plan = plan::load_stored(&self.plan_id, &self.repo)?;
+                work::ensure_tasks(&mut self.conn, &self.plan_id, &plan)?;
                 return Ok(());
             }
             let open = work::open_attempts(&self.conn)?;
@@ -666,7 +684,7 @@ impl Supervisor {
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
         // The rendered configuration is stored as the text that was hashed.
-        let attempt = work::record_attempt(
+        let recorded = work::record_attempt(
             &mut self.conn,
             &NewAttempt {
                 plan_id: &self.plan_id,
@@ -681,7 +699,14 @@ impl Supervisor {
                 max_starts: snap.config.work.max_starts,
                 parent_key: parent,
             },
-        )?;
+        );
+        let attempt = match recorded {
+            Ok(a) => a,
+            // Held since the pass began: nothing was recorded, the task stays
+            // planned, and the next look at the flag says so.
+            Err(e) if e.downcast_ref::<work::Held>().is_some() => return Ok(false),
+            Err(e) => return Err(e),
+        };
         match fs::create_dir(&attempt.run_dir)
             .and_then(|()| fs::set_permissions(&attempt.run_dir, fs::Permissions::from_mode(0o700)))
         {
@@ -1047,14 +1072,18 @@ impl Supervisor {
         let rows = work::task_rows(&self.conn, &self.plan_id, &plan)?;
         let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
         let ready = work::next_ready(&plan, &rows, &[], stack);
+        let held = work::is_held(&self.conn)?;
         for r in &rows {
-            let reason = r.reason.clone().or_else(|| {
-                ready
-                    .waiting
-                    .iter()
-                    .find(|(k, _)| *k == r.key)
-                    .map(|(_, why)| why.clone())
-            });
+            let waiting = ready
+                .waiting
+                .iter()
+                .find(|(k, _)| *k == r.key)
+                .map(|(_, why)| why.clone());
+            let reason = if held && r.state == "planned" && work::startable(waiting.as_deref()) {
+                Some("starts are held".to_string())
+            } else {
+                r.reason.clone().or(waiting)
+            };
             match reason {
                 Some(why) => println!("{}  {}  {why}", r.key, r.state),
                 None => println!("{}  {}", r.key, r.state),

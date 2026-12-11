@@ -247,6 +247,16 @@ fn snapshot(db: &Path) -> Result<Snapshot> {
     Ok(s)
 }
 
+/// Whether starts are held for the repository. Reads only; a repository with
+/// no work database is not held.
+pub fn held(repo: &Path) -> Result<bool> {
+    let db = git::common_dir(repo)?.join("hm").join("work.db");
+    if !db.is_file() {
+        return Ok(false);
+    }
+    work::is_held(&open_read_only(&db)?)
+}
+
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
 pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {

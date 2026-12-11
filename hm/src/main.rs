@@ -59,6 +59,14 @@ USAGE
       (pr_open, or needs_person with one) becomes cancelling: hm work
       closes the pull request, then it is cancelled. Prints what changed.
 
+  hm hold    [--repo <dir>]
+  hm release [--repo <dir>]
+      Hold (or release) new starts for the repository: while held, hm work
+      starts no new attempt of any task. Running threads, publishing and
+      cleanup go on; nothing is cancelled. The flag is stored in the work
+      database. Both are idempotent and print `starts are held` or
+      `starts are released`.
+
   hm work <plan id> [--repo <path>] [--run-root <path>] [--watch]
       Supervise the approved plan: start its tasks as threads, up to the
       configuration's work.max_parallel for the repository, until every task
@@ -287,8 +295,23 @@ fn real_main() -> Result<ExitCode> {
         if json {
             println!("{}", hm::queue::to_json(&plans));
         } else {
+            if hm::queue::held(&repo)? {
+                println!("starts are held");
+            }
             print!("{}", hm::queue::to_text(&plans));
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "hold" || command == "release" {
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm {command}`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let hold = command == "hold";
+        hm::work::set_held(&mut hm::approval::open(&repo)?, hold)?;
+        println!("starts are {}", if hold { "held" } else { "released" });
         return Ok(ExitCode::SUCCESS);
     }
     if command == "cancel" {

@@ -1013,3 +1013,36 @@ fn run_takes_a_configuration_file_and_a_push_address() {
     let o = run(&["--config", "/nonexistent.yaml"], "r2");
     assert!(!o.status.success());
 }
+
+#[test]
+fn a_hold_starts_nothing_and_a_release_lets_the_same_command_start_it() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let run = |cmd: &str| {
+        let o = s.hm(&[cmd, "--repo"]).arg(&s.repo).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    assert_eq!(run("hold"), "starts are held\n");
+    assert_eq!(run("hold"), "starts are held\n");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  planned  starts are held"]);
+    assert_eq!(
+        f.err
+            .matches("hm work: starts are held; no task will start")
+            .count(),
+        1,
+        "{}",
+        f.err
+    );
+    assert!(s.lines("starts").is_empty());
+    assert_eq!(s.attempts(), 0);
+    assert_eq!(s.task(&id, "a").0, "planned");
+    assert_eq!(run("release"), "starts are released\n");
+    assert_eq!(run("release"), "starts are released\n");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    assert_eq!(s.lines("starts").len(), 1);
+}

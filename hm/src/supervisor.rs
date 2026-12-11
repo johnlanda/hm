@@ -513,9 +513,11 @@ impl Supervisor {
     }
 
     /// Run `hm clean` for each task of this plan, in plan order, that is
-    /// `merged`, or `cancelled` with no pull request, whose newest attempt's
-    /// run folder is not yet recorded as cleaned. `hm clean` decides; a
-    /// failure changes nothing and is tried again on the next pass.
+    /// `merged`, or `cancelled` with no pull request: its newest attempt's
+    /// thread, then each earlier attempt's, newest first, as an abandoned
+    /// thread. A thread already recorded as cleaned is skipped on its own.
+    /// `hm clean` decides; a failure changes nothing, does not stop the other
+    /// threads, and is tried again on the next pass.
     fn clean_threads(&mut self) -> Result<()> {
         let plan = plan::load_stored(&self.plan_id, &self.repo)?;
         let owed = work::cleanable(&self.conn, &self.plan_id)?;

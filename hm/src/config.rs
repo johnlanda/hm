@@ -66,6 +66,10 @@ pub struct Publish {
     /// approved plan from before this key existed does not change.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// A shell command a local scanner runs before a change is published.
+    /// Left out of the rendering when absent. Nothing runs it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<String>,
 }
 
 impl Default for ThreadLimits {
@@ -267,6 +271,11 @@ impl Config {
             }
             check_allow_item(item).map_err(|e| anyhow!("allow[{i}]: {e}"))?;
         }
+        if let Some(scan) = self.publish.as_ref().and_then(|p| p.scan.as_ref())
+            && scan.trim().is_empty()
+        {
+            bail!("publish.scan: must not be empty");
+        }
         let numbers = [
             ("thread.rounds", self.thread.rounds, false),
             ("thread.deadline_mins", self.thread.deadline_mins, true),
@@ -381,7 +390,12 @@ impl Config {
         let publish = match top.get("publish")? {
             None => None,
             Some(v) => {
-                let p = Table::new(source, "publish", v, &["repo", "remote", "branch", "auto"])?;
+                let p = Table::new(
+                    source,
+                    "publish",
+                    v,
+                    &["repo", "remote", "branch", "auto", "scan"],
+                )?;
                 Some(Publish {
                     repo: p
                         .string("repo")?
@@ -389,6 +403,7 @@ impl Config {
                     remote: p.string("remote")?.unwrap_or_else(|| "origin".to_string()),
                     branch: p.string("branch")?.unwrap_or_else(|| "main".to_string()),
                     auto: p.boolean("auto")?.unwrap_or(false),
+                    scan: p.string("scan")?,
                 })
             }
         };
@@ -507,7 +522,8 @@ publish:
                 repo: "owner/name".into(),
                 remote: "origin".into(),
                 branch: "main".into(),
-                auto: false
+                auto: false,
+                scan: None
             })
         );
     }
@@ -678,6 +694,7 @@ publish:
             remote: "up".into(),
             branch: "dev".into(),
             auto: true,
+            scan: Some("sh scan.sh".into()),
         });
         assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
         // Every default is written out.
@@ -732,6 +749,32 @@ work:
                 .unwrap(),
             BEFORE
         );
+    }
+
+    #[test]
+    fn publish_scan_parses_renders_and_refuses_blank_or_non_string() {
+        let text = |scan: &str| format!("version: 1\ngate: g\npublish:\n  repo: a/b\n{scan}");
+        let plain = parse(&text("")).unwrap();
+        assert_eq!(plain.publish.as_ref().unwrap().scan, None);
+        // Byte for byte what a configuration without the key rendered before.
+        assert_eq!(
+            plain.render().unwrap(),
+            "version: 1\ngate: g\nallow: []\nthread:\n  rounds: 3\n  deadline_mins: 90\n  \
+             turn_mins: 25\nwork:\n  max_parallel: 4\n  max_starts: 2\n  max_tasks: 8\n\
+             publish:\n  repo: a/b\n  remote: origin\n  branch: main\n"
+        );
+        let c = parse(&text("  scan: sh scan.sh --strict\n")).unwrap();
+        assert_eq!(
+            c.publish.as_ref().unwrap().scan.as_deref(),
+            Some("sh scan.sh --strict")
+        );
+        let rendered = c.render().unwrap();
+        assert!(rendered.contains("scan: sh scan.sh --strict"), "{rendered}");
+        assert_eq!(parse(&rendered).unwrap(), c);
+        for bad in ["\"\"", "\"  \"", "5", "true", "[a]"] {
+            let e = err(&text(&format!("  scan: {bad}\n")));
+            assert!(e.contains("publish.scan"), "{bad}: {e}");
+        }
     }
 
     #[test]

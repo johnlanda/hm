@@ -691,6 +691,13 @@ fn run(
     }
     if let Some(dest) = &publish {
         cfg["publish"] = serde_json::to_value(dest)?;
+        if let Some(scan) = file
+            .as_ref()
+            .and_then(|c| c.publish.as_ref())
+            .and_then(|p| p.scan.as_ref())
+        {
+            cfg["scan"] = json!(scan);
+        }
     }
     // Written once and never modified: whole or absent, by renaming a
     // temporary file into place.
@@ -742,6 +749,7 @@ fn init(opts: &Options, repo: PathBuf) -> Result<ExitCode> {
                     .unwrap_or_else(|| "origin".into()),
                 branch: opts.get("branch").cloned().unwrap_or_else(|| "main".into()),
                 auto: false,
+                scan: None,
             })
         }
         None if opts.contains_key("remote") || opts.contains_key("branch") => {
@@ -1130,6 +1138,11 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         };
         bail!("task {key} of {plan_id} is {what}; nothing was pushed");
     }
+    // Before the base is looked up (which may fetch) and before the push
+    // intent is recorded: a refusal touches nothing and changes no state.
+    if !dry {
+        hm::pr::scan(&store, &run_dir, &cfg)?;
+    }
     // A stacked task's pull request goes against the branch below it. An
     // error here changes no state.
     let approved =
@@ -1143,6 +1156,9 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         hm::pr::StackBase::Recorded(url) => {
             if dry {
                 println!("{url}");
+                if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
+                    println!("Scan: {scan} (not run)");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             None
@@ -1166,6 +1182,9 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         }
         if let Some(base) = &stack_base {
             println!("Base: {base}\n");
+        }
+        if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
+            println!("Scan: {scan} (not run)\n");
         }
         println!("Title: {}\n\n{}", text.title, text.body);
         return Ok(ExitCode::SUCCESS);

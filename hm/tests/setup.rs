@@ -428,3 +428,88 @@ fn a_run_json_from_before_repeatable_setup_resumes_only_with_its_row() {
         stderr(&out)
     );
 }
+
+/// A second commit on `main`, built on the first.
+fn second_commit(s: &Setup) -> String {
+    std::fs::write(s.repo.join("b.txt"), "b\n").unwrap();
+    git(&s.repo, &["add", "b.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "second"]);
+    git(&s.repo, &["rev-parse", "HEAD"])
+}
+
+fn run_json(s: &Setup) -> serde_json::Value {
+    let text = std::fs::read_to_string(s.run_dir().join("run.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn from_starts_the_worktree_at_that_commit_and_keeps_the_base() {
+    let s = Setup::new();
+    let base = git(&s.repo, &["rev-parse", "HEAD"]);
+    let from = second_commit(&s);
+    let seen = s.root.0.join("seen");
+    let seen_review = s.root.0.join("seen-review");
+    let bin = s.root.0.join("bin");
+    script(
+        &bin.join("claude"),
+        &format!(
+            "git rev-parse HEAD > {}\necho work >> work.txt\ngit add work.txt\n\
+             git commit -q -m work\n\
+             printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n",
+            seen.display()
+        ),
+    );
+    script(
+        &bin.join("codex"),
+        &format!(
+            "printf '%s\\n' \"$@\" > {}\n\
+             while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+             c=$(git rev-parse HEAD)\n\
+             printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}}' \
+             \"$c\" > \"$out\"\n",
+            seen_review.display()
+        ),
+    );
+    let out = s.run(&["--base", &base, "--from", &from]);
+    s.assert_approved(&out);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), from);
+    let cfg = run_json(&s);
+    assert_eq!(cfg["base_commit"], base.as_str());
+    assert_eq!(cfg["from_commit"], from.as_str());
+    let review = std::fs::read_to_string(&seen_review).unwrap();
+    assert!(review.contains(&base), "{review}");
+    assert!(!review.contains(&from), "{review}");
+}
+
+#[test]
+fn from_not_built_on_the_base_is_refused_and_creates_nothing() {
+    let s = Setup::new();
+    let first = git(&s.repo, &["rev-parse", "HEAD"]);
+    let second = second_commit(&s);
+    git(&s.repo, &["checkout", "-q", "--orphan", "other"]);
+    std::fs::write(s.repo.join("c.txt"), "c\n").unwrap();
+    git(&s.repo, &["add", "c.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "other"]);
+    let other = git(&s.repo, &["rev-parse", "HEAD"]);
+    for (base, from) in [
+        (second.as_str(), first.as_str()),
+        (first.as_str(), other.as_str()),
+        (first.as_str(), "no-such-ref"),
+        (first.as_str(), "--first"),
+    ] {
+        let out = s.run(&["--base", base, "--from", from]);
+        assert!(!out.status.success());
+        let want = format!("--from {from} is not built on the base {base}");
+        assert!(stderr(&out).contains(&want), "{}", stderr(&out));
+        assert_eq!(s.branches(), "");
+        assert!(!s.worktree().exists());
+        assert!(!s.run_dir().exists());
+    }
+}
+
+#[test]
+fn a_run_without_from_has_no_from_commit() {
+    let s = Setup::new();
+    s.assert_approved(&s.run(&[]));
+    assert!(run_json(&s).get("from_commit").is_none());
+}

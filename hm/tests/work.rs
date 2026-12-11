@@ -126,12 +126,15 @@ impl Setup {
             &format!(
                 "D={d}\nt=$(basename \"$(dirname \"$PWD\")\")\nmkdir -p \"$D/live\"\n\
                  : > \"$D/live/$t\"\necho \"$t\" >> \"$D/starts\"\n\
+                 git rev-parse HEAD > \"$D/head-$t\"\n\
                  ls \"$D/live\" | wc -l | tr -d ' ' >> \"$D/counts\"\n\
                  echo \"$(ls \"$D/live\" | tr '\\n' ' ')\" >> \"$D/together\"\n\
                  [ -f \"$D/hold\" ] && case \"$t\" in *-a-1) while [ -f \"$D/hold\" ]; do sleep 0.1; done;; esac\n\
                  sleep {sleep}\n\
                  echo work >> work.txt\ngit add work.txt\n\
-                 [ -f \"$D/protect\" ] && {{ mkdir -p .hm; echo x > .hm/x; git add .hm/x; }}\ngit commit -q -m work\n\
+                 [ -f \"$D/protect\" ] && {{ mkdir -p .hm; echo x > .hm/x; git add .hm/x; }}\n\
+                 [ -f \"$D/protect1\" ] && case \"$t\" in *-1) mkdir -p .hm; echo x > .hm/x; git add .hm/x;; esac\n\
+                 git commit -q -m work\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
@@ -1045,4 +1048,229 @@ fn a_hold_starts_nothing_and_a_release_lets_the_same_command_start_it() {
     assert!(f.ok, "{}", f.err);
     assert_eq!(lines_of(&f), ["a  approved"]);
     assert_eq!(s.lines("starts").len(), 1);
+}
+
+impl Setup {
+    fn cont(&self, id: &str, key: &str) -> std::process::Output {
+        self.hm(&["continue", id, key, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap()
+    }
+
+    /// `(start_commit, parent_key, from_commit)` of attempt `n` of `key`.
+    fn attempt_row(&self, key: &str, n: i64) -> (String, Option<String>, Option<String>) {
+        self.db()
+            .query_row(
+                "SELECT start_commit, parent_key, from_commit FROM attempts
+                 WHERE key = ?1 AND number = ?2",
+                rusqlite::params![key, n],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn run_json(&self, thread: &str) -> serde_json::Value {
+        let text = std::fs::read_to_string(self.runs().join(thread).join("run.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A stalled first attempt of `key` started at a commit `x` that is not
+    /// on the remote, with parent `parent`; its branch holds one commit on
+    /// `x` when `branch` is `Built`, a commit that is not built on `x` when
+    /// `Unrelated`, and does not exist when `Missing`. Returns `(x, tip)`.
+    fn stalled_attempt(
+        &self,
+        id: &str,
+        key: &str,
+        parent: Option<&str>,
+        branch: Branch,
+    ) -> (String, String) {
+        let main = git(&self.repo, &["rev-parse", "main"]);
+        let tree = git(&self.repo, &["rev-parse", "main^{tree}"]);
+        let x = git(&self.repo, &["commit-tree", &tree, "-p", &main, "-m", "x"]);
+        let plan = hm::plan::load_stored(id, &self.repo).unwrap();
+        let approval = approval::latest(&self.repo, id).unwrap().unwrap();
+        let task = plan.tasks.iter().find(|t| t.key == key).unwrap();
+        let cfg = hm::config::load(&self.repo).unwrap().unwrap();
+        let mut conn = self.db();
+        work::ensure_tasks(&mut conn, id, &plan).unwrap();
+        let at = work::record_attempt(
+            &mut conn,
+            &work::NewAttempt {
+                plan_id: id,
+                key,
+                approval_id: approval.id,
+                run_root: &self.runs(),
+                start_commit: &x,
+                task_text: &hm::plan::render(task),
+                task_hash: &hm::plan::task_hash(task).unwrap(),
+                config_text: &cfg.render().unwrap(),
+                publish_json: &serde_json::to_string(&approval.destination).unwrap(),
+                max_starts: 2,
+                parent_key: parent,
+            },
+        )
+        .unwrap();
+        work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None).unwrap();
+        let tip = match branch {
+            Branch::Built => git(&self.repo, &["commit-tree", &tree, "-p", &x, "-m", "y"]),
+            Branch::Unrelated | Branch::Missing => main,
+        };
+        if !matches!(branch, Branch::Missing) {
+            git(
+                &self.repo,
+                &["branch", &format!("hm/{}", at.thread_id), &tip],
+            );
+        }
+        (x, tip)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Branch {
+    Built,
+    Unrelated,
+    Missing,
+}
+
+#[test]
+fn a_stalled_task_is_continued_on_its_kept_commit_and_approved() {
+    let s = Setup::new(&config(1, 1), 0, "-a-1");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        s.task(&id, "a"),
+        ("needs_person".into(), Some("stalled".into()))
+    );
+    let first = git(&s.repo, &["rev-parse", &format!("hm/{id}-a-1")]);
+    let base = s.attempt_row("a", 1).0;
+    let o = s.cont(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("a of {id} will continue from {id}-a-1\n")
+    );
+    assert_eq!(s.task(&id, "a"), ("planned".into(), None));
+    assert_eq!(s.attempts(), 1);
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{id}-a-1"), format!("{id}-a-2")]
+    );
+    // The second thread began at the first one's last commit, based on the
+    // first attempt's start commit.
+    let head = std::fs::read_to_string(s.p(&format!("head-{id}-a-2"))).unwrap();
+    assert_eq!(head.trim(), first);
+    assert_eq!(s.run_json(&format!("{id}-a-2"))["base_commit"], base);
+    assert_eq!(s.attempt_row("a", 2), (base, None, Some(first.clone())));
+    let approved: String = s
+        .db()
+        .query_row(
+            "SELECT approved_commit FROM attempts WHERE number = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(approved, first);
+    git(&s.repo, &["merge-base", "--is-ancestor", &first, &approved]);
+    assert_eq!(s.task(&id, "a"), ("approved".into(), None));
+}
+
+#[test]
+fn a_protected_path_touched_by_a_kept_commit_still_refuses_the_continued_task() {
+    let s = Setup::new(&config(1, 1), 0, "-a-1");
+    std::fs::write(s.p("protect1"), "").unwrap();
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.task(&id, "a").1.as_deref(), Some("stalled"));
+    let o = s.cont(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    let why = "approved commit changes protected paths: .hm/x";
+    assert_eq!(s.task(&id, "a"), ("needs_person".into(), Some(why.into())));
+    assert!(
+        f.err.contains(&format!("hm work: {id}-a-2: {why}")),
+        "{}",
+        f.err
+    );
+}
+
+#[test]
+fn a_continued_stacked_task_keeps_its_parent_and_start_commit() {
+    let s = Setup::new(&config(1, 1), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let (x, tip) = s.stalled_attempt(&id, "b", Some("a"), Branch::Built);
+    let o = s.cont(&id, "b");
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["b  approved"]);
+    assert_eq!(
+        s.attempt_row("b", 2),
+        (x.clone(), Some("a".into()), Some(tip.clone()))
+    );
+    assert_eq!(s.run_json(&format!("{id}-b-2"))["base_commit"], x);
+    let head = std::fs::read_to_string(s.p(&format!("head-{id}-b-2"))).unwrap();
+    assert_eq!(head.trim(), tip);
+}
+
+#[test]
+fn work_that_cannot_be_found_or_is_not_built_on_the_start_commit_goes_to_a_person() {
+    for (branch, why) in [
+        (Branch::Missing, "branch hm/p1-b-1 does not exist"),
+        (Branch::Unrelated, "is not built on"),
+    ] {
+        let s = Setup::new(&config(1, 1), 0, "NEVER");
+        let id = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+        s.stalled_attempt(&id, "b", None, branch);
+        let o = s.cont(&id, "b");
+        assert!(o.status.success(), "{o:?}");
+        let f = s.work(&id);
+        assert!(f.ok, "{}", f.err);
+        let (state, reason) = s.task(&id, "b");
+        assert_eq!(state, "needs_person");
+        let reason = reason.unwrap();
+        let head = format!("the work of {id}-b-1 cannot be continued: ");
+        assert!(
+            reason.starts_with(&head) && reason.contains(why),
+            "{reason}"
+        );
+        assert_eq!(s.attempts(), 1);
+        assert!(s.lines("starts").is_empty());
+        assert!(!s.runs().join(format!("{id}-b-2")).exists());
+    }
+}
+
+#[test]
+fn a_second_stall_leaves_continue_refusing_with_the_starts_message() {
+    let s = Setup::new(&config(1, 1), 0, "-a-");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    let o = s.cont(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        s.task(&id, "a"),
+        ("needs_person".into(), Some("stalled".into()))
+    );
+    assert_eq!(s.attempts(), 2);
+    let o = s.cont(&id, "a");
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("a has used its 2 starts"),
+        "{o:?}"
+    );
+    assert_eq!(
+        s.task(&id, "a"),
+        ("needs_person".into(), Some("stalled".into()))
+    );
+    assert_eq!(s.attempts(), 2);
 }

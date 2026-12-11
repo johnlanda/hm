@@ -328,6 +328,9 @@ impl Supervisor {
                 .arg(&config)
                 .arg("--push-url")
                 .arg(&dest.push_url);
+            if let Some(from) = &a.from_commit {
+                cmd.arg("--from").arg(from);
+            }
             eprintln!("hm work: starting {} at {}", a.thread_id, a.start_commit);
         }
         git::clear_repo_env(&mut cmd);
@@ -624,18 +627,25 @@ impl Supervisor {
             return Ok(true);
         }
         let dest = &approval.destination;
-        let mut start = match fetch(&self.repo, dest) {
-            Ok(start) => start,
-            Err(e) => {
-                let why = format!("{e:#}");
-                eprintln!("hm work: no further task will start: {why}");
-                self.halted = Some(why);
-                return Ok(true);
-            }
+        // A task that has an attempt is continued: it keeps the first
+        // attempt's start commit and parent, and no fetch decides them.
+        let earlier = work::earlier_attempts(&self.conn, &self.plan_id, &task.key)?;
+        let mut start = match &earlier {
+            Some(e) => e.start_commit.clone(),
+            None => match fetch(&self.repo, dest) {
+                Ok(start) => start,
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    eprintln!("hm work: no further task will start: {why}");
+                    self.halted = Some(why);
+                    return Ok(true);
+                }
+            },
         };
         // A needed task with an open pull request is the parent (rule S1).
-        let mut parent = None;
-        if snap.config.work.stack
+        let mut parent = earlier.as_ref().and_then(|e| e.parent_key.as_deref());
+        if earlier.is_none()
+            && snap.config.work.stack
             && let Some(p) = task
                 .needs
                 .iter()
@@ -676,6 +686,32 @@ impl Supervisor {
                 Err(e) => return Err(e).with_context(|| format!("look at {}", dir.display())),
             }
         }
+        // The tip of the newest earlier attempt's branch, which must be built
+        // on the start commit. A task with no starts left is refused when its
+        // attempt is recorded, as before.
+        let mut from_commit = None;
+        if refused.is_none()
+            && let Some(e) = &earlier
+            && e.attempts < snap.config.work.max_starts
+        {
+            let branch = format!("hm/{}", e.newest_thread);
+            let kept = match git::branch_tip(&self.repo, &branch)? {
+                None => Err(format!("branch {branch} does not exist")),
+                Some(tip) if git::is_ancestor(&self.repo, &start, &tip)? => Ok(tip),
+                Some(tip) => Err(format!(
+                    "{branch} is at {tip}, which is not built on {start}"
+                )),
+            };
+            match kept {
+                Ok(tip) => from_commit = Some(tip),
+                Err(why) => {
+                    refused = Some(format!(
+                        "the work of {} cannot be continued: {why}",
+                        e.newest_thread
+                    ));
+                }
+            }
+        }
         if let Some(why) = refused {
             eprintln!("hm work: {} needs a person: {why}", task.key);
             work::needs_person(&mut self.conn, &self.plan_id, &task.key, approval.id, &why)?;
@@ -684,7 +720,7 @@ impl Supervisor {
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
         // The rendered configuration is stored as the text that was hashed.
-        let recorded = work::record_attempt(
+        let recorded = work::record_attempt_from(
             &mut self.conn,
             &NewAttempt {
                 plan_id: &self.plan_id,
@@ -699,6 +735,7 @@ impl Supervisor {
                 max_starts: snap.config.work.max_starts,
                 parent_key: parent,
             },
+            from_commit.as_deref(),
         );
         let attempt = match recorded {
             Ok(a) => a,

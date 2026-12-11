@@ -59,6 +59,11 @@ USAGE
       (pr_open, or needs_person with one) becomes cancelling: hm work
       closes the pull request, then it is cancelled. Prints what changed.
 
+  hm continue <plan id> <key> [--repo <path>]
+      Return a stalled task (needs_person, reason stalled or stopped) to
+      planned with its commits kept; hm work then starts it. Refused when
+      its starts are used up. Starts nothing itself.
+
   hm hold    [--repo <dir>]
   hm release [--repo <dir>]
       Hold (or release) new starts for the repository: while held, hm work
@@ -328,6 +333,21 @@ fn real_main() -> Result<ExitCode> {
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         print!("{}", hm::queue::cancel(&repo, &plan_id, &key)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "continue" {
+        const CONTINUE_USAGE: &str = "usage: hm continue <plan id> <key> [--repo <dir>]";
+        let mut word = || args.next().and_then(|s| s.into_string().ok());
+        let (Some(plan_id), Some(key)) = (word(), word()) else {
+            bail!(CONTINUE_USAGE);
+        };
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm continue`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        print!("{}", hm::queue::continue_task(&repo, &plan_id, &key)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {

@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     created_at      INTEGER NOT NULL,
     task_hash       TEXT,
     parent_key      TEXT,
+    from_commit     TEXT,
     UNIQUE (plan_id, key, number)
 );
 ";
@@ -68,6 +69,13 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has(&tx, "parent_key")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN parent_key TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if !has(conn, "from_commit")? {
+        let tx = immediate(conn)?;
+        if !has(&tx, "from_commit")? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN from_commit TEXT")?;
         }
         tx.commit()?;
     }
@@ -159,6 +167,9 @@ pub struct Attempt {
     pub approval_id: i64,
     /// The key of the task of the same plan this attempt was started on.
     pub parent_key: Option<String>,
+    /// The commit a continued attempt's worktree starts at; null for a first
+    /// attempt and for one recorded before the column existed.
+    pub from_commit: Option<String>,
 }
 
 /// A task's stored state.
@@ -347,6 +358,16 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
 
 /// Record a started attempt and set its task to running, or change nothing.
 pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> {
+    record_attempt_from(conn, a, None)
+}
+
+/// `record_attempt` for an attempt that continues earlier work: its worktree
+/// starts at `from_commit`.
+pub fn record_attempt_from(
+    conn: &mut Connection,
+    a: &NewAttempt,
+    from_commit: Option<&str>,
+) -> Result<Attempt> {
     let tx = immediate(conn)?;
     // Under the write lock, so a hold made while the start was prepared
     // (the fetch, say) still stops it.
@@ -386,8 +407,8 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
     tx.execute(
         "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
              task_text, config_text, publish_json, approval_id, created_at, task_hash,
-             parent_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             parent_key, from_commit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             a.plan_id,
             a.key,
@@ -401,7 +422,8 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
             a.approval_id,
             system_clock(),
             a.task_hash,
-            a.parent_key
+            a.parent_key,
+            from_commit
         ],
     )?;
     tx.execute(
@@ -422,6 +444,7 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
         publish_json: a.publish_json.to_string(),
         approval_id: a.approval_id,
         parent_key: a.parent_key.map(str::to_string),
+        from_commit: from_commit.map(str::to_string),
     })
 }
 
@@ -473,7 +496,7 @@ pub fn finish_attempt(
 pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
     let mut stmt = conn.prepare(
         "SELECT plan_id, key, number, thread_id, run_dir, start_commit, task_text,
-                config_text, publish_json, approval_id, task_hash, parent_key FROM attempts
+                config_text, publish_json, approval_id, task_hash, parent_key, from_commit FROM attempts
          WHERE outcome IS NULL ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -490,9 +513,112 @@ pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
             approval_id: r.get(9)?,
             task_hash: r.get(10)?,
             parent_key: r.get(11)?,
+            from_commit: r.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What a task's earlier attempts say a new one starts from: the first
+/// attempt's `start_commit` and `parent_key`, and the thread of the newest
+/// attempt.
+pub struct Earlier {
+    pub start_commit: String,
+    pub parent_key: Option<String>,
+    pub newest_thread: String,
+    /// How many attempts the task has.
+    pub attempts: i64,
+}
+
+/// `None` for a task with no attempt.
+pub fn earlier_attempts(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<Earlier>> {
+    let first: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT start_commit, parent_key FROM attempts
+             WHERE plan_id = ?1 AND key = ?2 ORDER BY number LIMIT 1",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((start_commit, parent_key)) = first else {
+        return Ok(None);
+    };
+    let (newest_thread, attempts) = conn.query_row(
+        "SELECT thread_id, (SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2)
+         FROM attempts WHERE plan_id = ?1 AND key = ?2 ORDER BY number DESC LIMIT 1",
+        params![plan_id, key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Some(Earlier {
+        start_commit,
+        parent_key,
+        newest_thread,
+        attempts,
+    }))
+}
+
+/// Return a task that stalled to `planned`, keeping its attempts, and give
+/// the thread of its newest attempt; or change nothing and say why not.
+/// `approval_id` is the approval that verified; a newer one refuses.
+pub fn continue_task(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    approval_id: i64,
+    max_starts: i64,
+) -> Result<String> {
+    let tx = immediate(conn)?;
+    let newest: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+        params![plan_id],
+        |r| r.get(0),
+    )?;
+    if newest != Some(approval_id) {
+        bail!("approval {approval_id} is not the newest approval of {plan_id}");
+    }
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, reason)) = row else {
+        bail!("{plan_id} has no task {key}");
+    };
+    if state != "needs_person" || !matches!(reason.as_deref(), Some("stalled" | "stopped")) {
+        match reason {
+            Some(r) => bail!("{key} is {state} ({r}), which cannot be continued"),
+            None => bail!("{key} is {state}, which cannot be continued"),
+        }
+    }
+    let used: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?;
+    if used >= max_starts {
+        bail!("{key} has used its {used} starts");
+    }
+    let last: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT thread_id, outcome FROM attempts WHERE plan_id = ?1 AND key = ?2
+             ORDER BY number DESC LIMIT 1",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let thread = match last {
+        Some((thread, Some(o))) if o == "stalled" => thread,
+        Some((thread, _)) => bail!("the newest attempt of {key}, {thread}, did not stall"),
+        None => bail!("{key} has no attempt to continue"),
+    };
+    tx.execute(
+        "UPDATE tasks SET state = 'planned', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+    )?;
+    tx.commit()?;
+    Ok(thread)
 }
 
 /// A task that has an approved attempt and is at or past `approved`, with what
@@ -1991,5 +2117,133 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].parent_key.as_deref(), Some("up"));
         assert_eq!(seen[0].start_commit, "abc");
+    }
+
+    /// Every row of both tables, to compare before and after a refusal.
+    fn rows(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT key || state || IFNULL(reason, '-') FROM tasks ORDER BY key",
+            "SELECT thread_id || IFNULL(outcome, '-') || IFNULL(from_commit, '-') FROM attempts ORDER BY id",
+        ] {
+            let mut stmt = c.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out
+    }
+
+    /// Task `a` with `n` attempts, the last one with `outcome`, and its task
+    /// `needs_person` with `reason`.
+    fn stalled(n: i64, outcome: &str, reason: &str) -> (Connection, i64) {
+        let (mut c, _, id) = setup();
+        for i in 1..=n {
+            record_attempt(&mut c, &new("a", id, 9)).unwrap();
+            let o = if i == n { outcome } else { "stalled" };
+            c.execute(
+                "UPDATE attempts SET outcome = ?1 WHERE number = ?2",
+                params![o, i],
+            )
+            .unwrap();
+            c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'a'", [])
+                .unwrap();
+        }
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', reason = ?1 WHERE key = 'a'",
+            params![reason],
+        )
+        .unwrap();
+        (c, id)
+    }
+
+    fn refused(mut c: Connection, id: i64, key: &str, max: i64, says: &str) {
+        let before = rows(&c);
+        let e = continue_task(&mut c, "p3", key, id, max).unwrap_err();
+        assert!(format!("{e:#}").contains(says), "{e:#}");
+        assert_eq!(rows(&c), before);
+    }
+
+    #[test]
+    fn a_stalled_or_stopped_task_continues_and_keeps_its_attempts() {
+        for reason in ["stalled", "stopped"] {
+            let (mut c, id) = stalled(1, "stalled", reason);
+            let thread = continue_task(&mut c, "p3", "a", id, 2).unwrap();
+            assert_eq!(thread, "p3-a-1");
+            assert_eq!(state(&c, "a"), ("planned".into(), None));
+            assert_eq!(attempts(&c), 1);
+        }
+    }
+
+    #[test]
+    fn continue_refuses_a_task_in_another_state_and_changes_nothing() {
+        for s in ["planned", "running", "approved", "pr_open", "cancelled"] {
+            let (c, id) = stalled(1, "stalled", "stalled");
+            c.execute(
+                "UPDATE tasks SET state = ?1, reason = NULL WHERE key = 'a'",
+                params![s],
+            )
+            .unwrap();
+            refused(
+                c,
+                id,
+                "a",
+                2,
+                &format!("a is {s}, which cannot be continued"),
+            );
+        }
+        let (c, id) = stalled(1, "stalled", "stalled");
+        refused(c, id, "zz", 2, "has no task zz");
+    }
+
+    #[test]
+    fn continue_refuses_another_reason_and_changes_nothing() {
+        for reason in [
+            "approved commit changes protected paths: .hm/x",
+            "could not be started",
+            "pull request https://x/pull/1 is CLOSED",
+        ] {
+            let (c, id) = stalled(1, "stalled", reason);
+            let says = format!("a is needs_person ({reason}), which cannot be continued");
+            refused(c, id, "a", 2, &says);
+        }
+    }
+
+    #[test]
+    fn continue_refuses_a_task_with_no_starts_left_and_changes_nothing() {
+        let (c, id) = stalled(2, "stalled", "stalled");
+        refused(c, id, "a", 2, "a has used its 2 starts");
+    }
+
+    #[test]
+    fn continue_refuses_when_the_newest_attempt_did_not_stall_and_changes_nothing() {
+        let (c, id) = stalled(1, "approved", "stalled");
+        refused(c, id, "a", 2, "did not stall");
+    }
+
+    #[test]
+    fn continue_refuses_an_approval_that_is_not_the_newest_and_changes_nothing() {
+        let (c, id) = stalled(1, "stalled", "stalled");
+        approve(&c, "p3");
+        refused(c, id, "a", 2, "is not the newest approval");
+    }
+
+    #[test]
+    fn a_database_from_before_from_commit_reads_it_as_absent() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, task_hash TEXT, parent_key TEXT);",
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        c.execute("INSERT INTO attempts (plan_id, key) VALUES ('p', 'k')", [])
+            .unwrap();
+        let from: Option<String> = c
+            .query_row("SELECT from_commit FROM attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(from, None);
     }
 }

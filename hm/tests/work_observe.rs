@@ -2419,8 +2419,9 @@ fn a_task_whose_pull_request_is_on_another_base_cannot_be_continued() {
     s.refused_continue("a", "a is needs_person (pull request");
 }
 
-#[test]
-fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
+/// `b` started on the open pull request of `a`, then stalled and was
+/// continued. Returns `a`'s approved commit.
+fn stacked_b_continued() -> (Setup, String) {
     let s = stacked(true);
     let head = s.approved_commit("a");
     s.view("OPEN", "main", &head, None);
@@ -2441,6 +2442,30 @@ fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
     .unwrap();
     let o = s.cont("b");
     assert!(o.status.success(), "{o:?}");
+    (s, head)
+}
+
+#[test]
+fn a_parent_merged_between_attempts_is_checked_like_any_merged_need() {
+    let (s, head) = stacked_b_continued();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    let (state, reason, ..) = s.task("b");
+    assert_eq!(state, "needs_person");
+    let reason = reason.unwrap();
+    assert!(
+        reason.contains("does not contain") && reason.contains(&merge),
+        "{reason}"
+    );
+    assert_eq!(attempts_of(&s, "b").len(), 1);
+}
+
+#[test]
+fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
+    let (s, head) = stacked_b_continued();
     // The parent's pull request cannot be looked at: the task stays planned
     // and no start is used.
     std::fs::write(s.p("fail"), "").unwrap();

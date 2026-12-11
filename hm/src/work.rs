@@ -2256,13 +2256,15 @@ mod tests {
             "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, task_hash TEXT, parent_key TEXT);",
         )
         .unwrap();
-        migrate(&mut c).unwrap();
-        migrate(&mut c).unwrap();
         c.execute("INSERT INTO attempts (plan_id, key) VALUES ('p', 'k')", [])
             .unwrap();
-        let from: Option<String> = c
-            .query_row("SELECT from_commit FROM attempts", [], |r| r.get(0))
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let row: (String, Option<String>) = c
+            .query_row("SELECT key, from_commit FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(from, None);
+        assert_eq!(row, ("k".to_string(), None));
     }
 }

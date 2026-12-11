@@ -693,7 +693,13 @@ impl Supervisor {
             }
         }
         let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
-        let mut refused = self.refusal(snap, rows, task, &start, &thread, parent)?;
+        // A continued task's recorded parent is exempt from the merge-commit
+        // check only while its pull request is open (verified above); once it
+        // is anything else it is checked like any other need.
+        let exempt = parent.filter(|p| {
+            earlier.is_none() || rows.iter().any(|r| r.key == *p && r.state == "pr_open")
+        });
+        let mut refused = self.refusal(snap, rows, task, &start, &thread, exempt)?;
         // A run folder that already exists is not ours.
         let dir = self.run_root.join(&thread);
         if refused.is_none() {

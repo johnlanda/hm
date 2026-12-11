@@ -177,6 +177,8 @@ struct Snapshot {
     rows: HashMap<String, Vec<TaskRecord>>,
     /// The newest attempt of each task: thread, run folder, outcome.
     last: HashMap<(String, String), (String, PathBuf, Option<String>)>,
+    /// The tasks with a stop request.
+    stops: Vec<(String, String)>,
 }
 
 fn snapshot(db: &Path) -> Result<Snapshot> {
@@ -223,6 +225,13 @@ fn snapshot(db: &Path) -> Result<Snapshot> {
             let id = id?;
             s.plan_ids.push(id.clone());
             s.approved.push(id);
+        }
+    }
+    if has("stop_requests") {
+        let mut stmt = conn.prepare("SELECT plan_id, key FROM stop_requests")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            s.stops.push(row?);
         }
     }
     if has("attempts") {
@@ -332,6 +341,11 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
                     } else {
                         work::blocked_by_needs(needs, state)
                     }
+                }
+                _ if row.state == "running"
+                    && snap.stops.contains(&(id.clone(), row.key.clone())) =>
+                {
+                    Some("stop requested".to_string())
                 }
                 _ => row.reason.clone().or_else(|| pr_url.clone()),
             })
@@ -488,6 +502,20 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Ask a running task's thread to stop, and say so. Needs no approval check:
+/// stopping must work whatever has changed since.
+pub fn stop_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+    // A plan that no longer loads does not stop a running task from stopping.
+    if let Ok(plan) = plan::load_stored(plan_id, repo)
+        && !plan.tasks.iter().any(|t| t.key == key)
+    {
+        bail!("{plan_id} has no task {key}");
+    }
+    let mut conn = approval::open(repo)?;
+    work::request_stop(&mut conn, plan_id, key)?;
+    Ok(format!("{key} of {plan_id} will stop\n"))
 }
 
 /// Return a stalled task to `planned` with its work kept, if the plan's newest

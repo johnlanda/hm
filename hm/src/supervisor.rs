@@ -278,6 +278,14 @@ impl Supervisor {
         if !may_start {
             return Ok(());
         }
+        // A stopped thread is not resumed: its commits are kept and a person
+        // decides (`hm continue` or `hm cancel`).
+        if work::stop_requested(&self.conn, &attempt.plan_id, &attempt.key)? {
+            work::abandon_attempt(&mut self.conn, thread, "stopped")?;
+            eprintln!("hm work: {thread} is stopped");
+            self.slots.remove(thread);
+            return Ok(());
+        }
         if slot.failures >= MAX_FAILED_EXITS {
             work::abandon_attempt(&mut self.conn, thread, "could not be started")?;
             eprintln!("hm work: {thread} could not be started; its task needs a person");

@@ -2646,3 +2646,56 @@ fn an_earlier_attempt_is_kept_while_the_task_is_not_finished() {
     assert_eq!(s.state("a"), "pr_open");
     s.first_is_kept();
 }
+
+#[test]
+fn a_thread_approved_before_hm_work_sees_the_stop_is_held_for_hm_pr() {
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], AUTO);
+    // Thread a is held before it commits; the supervisor goes away, and the
+    // thread finishes alone.
+    std::fs::write(s.p("hold-a"), "").unwrap();
+    let mut child = s.spawn_work();
+    s.wait_until("a did not start", || s.started().contains(&s.thread("a")));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(s.p("hold-a")).unwrap();
+    let log = s.run_dir("a").join("supervisor.log");
+    s.wait_until("a did not finish", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("outcome:"))
+    });
+    // Still running as far as the work database knows: the stop arrives first.
+    assert_eq!(s.state("a"), "running");
+    let o = s
+        .hm(&["stop", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let held = "stopped after approval: publish with hm pr";
+    assert_eq!(
+        s.task("a"),
+        ("approved".into(), Some(held.into()), None, None)
+    );
+    // publish.auto is on and did not publish it.
+    assert_eq!(s.creates(), 0);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.creates(), 0);
+    assert_eq!(s.state("a"), "approved");
+    let queue = s.hm(&["queue", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&queue.stdout).contains(&format!("a  approved  {held}")),
+        "{queue:?}"
+    );
+
+    // A person publishes it by hand, which clears the reason.
+    let o = s.by_hand("pr", "a");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().next(), Some(URL));
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+    assert_eq!(s.creates(), 1);
+}

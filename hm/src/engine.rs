@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::filing;
 use crate::git;
 use crate::model::*;
+use crate::proc;
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +45,27 @@ impl Issue {
     pub fn is_task(&self) -> bool {
         !self.is_outside()
     }
+}
+
+/// The error of a step that did not run, or whose result was dropped, because
+/// the run folder holds a `stop` file.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped at a person's request")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Fail with `Stopped` when the watched stop file exists.
+fn check_stop() -> Result<()> {
+    if proc::stop_requested() {
+        return Err(Stopped.into());
+    }
+    Ok(())
 }
 
 /// The name under which the reviewer files findings.
@@ -315,6 +337,8 @@ impl Engine {
     }
 
     fn step_once(&mut self) -> Result<Phase> {
+        // A thread between turns stops without starting the next.
+        check_stop()?;
         let id = self.cfg.thread_id.clone();
         let now = self.now();
         self.store.expire_claims(&id, now)?;
@@ -387,6 +411,8 @@ impl Engine {
             self.gate.run(&worktree, &commit, limit)
         };
 
+        // A gate killed by a stop says nothing about the code.
+        check_stop()?;
         let now = self.now();
         match outcome {
             Ok(o) => {
@@ -433,7 +459,9 @@ impl Engine {
             limit,
         };
 
-        let report = match self.builder.turn(&input) {
+        let turn = self.builder.turn(&input);
+        check_stop()?;
+        let report = match turn {
             Ok(report) => report,
             Err(e) => return self.release(m, generation, &format!("builder turn failed: {e:#}")),
         };
@@ -529,7 +557,9 @@ impl Engine {
             filed: &filed,
             limit,
         };
-        let mut verdict = match self.reviewer.turn(&input) {
+        let turn = self.reviewer.turn(&input);
+        check_stop()?;
+        let mut verdict = match turn {
             Ok(verdict) => verdict,
             Err(e) => return self.release(m, generation, &format!("reviewer turn failed: {e:#}")),
         };

@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS attempts (
     from_commit     TEXT,
     UNIQUE (plan_id, key, number)
 );
+CREATE TABLE IF NOT EXISTS stop_requests (
+    plan_id TEXT NOT NULL,
+    key     TEXT NOT NULL,
+    PRIMARY KEY (plan_id, key)
+);
 ";
 
 /// Bring a database created earlier up to date: add `attempts.task_hash` and
@@ -353,6 +358,84 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
         "UPDATE tasks SET state = 'needs_person', reason = ?3 WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key, reason],
     )?;
+    clear_stop(&tx, &plan_id, &key)?;
+    Ok(tx.commit()?)
+}
+
+/// Whether `table` exists; a database from before a table was added has none.
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether a stop is requested for a task. Reads only; a database from before
+/// the table existed has no request.
+pub fn stop_requested(conn: &Connection, plan_id: &str, key: &str) -> Result<bool> {
+    if !has_table(conn, "stop_requests")? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stop_requests WHERE plan_id = ?1 AND key = ?2)",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?)
+}
+
+/// Remove a task's stop request, and say whether there was one.
+fn clear_stop(tx: &Transaction, plan_id: &str, key: &str) -> Result<bool> {
+    if !has_table(tx, "stop_requests")? {
+        return Ok(false);
+    }
+    let n = tx.execute(
+        "DELETE FROM stop_requests WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+    )?;
+    Ok(n > 0)
+}
+
+/// Ask a running task's thread to stop: record the request and create the
+/// empty file `stop` in the run folder of the task's open attempt, in one
+/// transaction, so a failed file leaves no request. Repeating it changes
+/// nothing. Any other state is refused. The engine stops on the file; this
+/// signals no process.
+pub fn request_stop(conn: &mut Connection, plan_id: &str, key: &str) -> Result<()> {
+    let tx = immediate(conn)?;
+    match task_state(&tx, plan_id, key)?.as_deref() {
+        Some("running") => {}
+        Some(s) => bail!("{key} is {s}, not running"),
+        // One with no row yet has not been run, which is `planned`.
+        None => bail!("{key} is planned, not running"),
+    }
+    let dir: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT run_dir FROM attempts WHERE plan_id = ?1 AND key = ?2 AND outcome IS NULL
+             ORDER BY number DESC LIMIT 1",
+            params![plan_id, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(dir) = dir else {
+        bail!("{key} is running but has no open attempt");
+    };
+    let dir = PathBuf::from(OsString::from_vec(dir));
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stop_requests (
+             plan_id TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (plan_id, key))",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO stop_requests (plan_id, key) VALUES (?1, ?2)",
+        params![plan_id, key],
+    )?;
+    let file = dir.join("stop");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&file)
+        .map_err(|e| anyhow!("cannot create {}: {e}", file.display()))?;
     Ok(tx.commit()?)
 }
 
@@ -430,6 +513,7 @@ pub fn record_attempt_from(
         "UPDATE tasks SET state = 'running', reason = NULL WHERE plan_id = ?1 AND key = ?2",
         params![a.plan_id, a.key],
     )?;
+    clear_stop(&tx, a.plan_id, a.key)?;
     tx.commit()?;
     Ok(Attempt {
         plan_id: a.plan_id.to_string(),
@@ -447,6 +531,9 @@ pub fn record_attempt_from(
         from_commit: from_commit.map(str::to_string),
     })
 }
+
+/// The reason of a task approved while a stop was requested.
+pub const STOPPED_AFTER_APPROVAL: &str = "stopped after approval: publish with hm pr";
 
 /// Record a thread's outcome and move its task. Repeating the same call is
 /// fine; a different outcome for a finished attempt is refused.
@@ -481,7 +568,11 @@ pub fn finish_attempt(
         "UPDATE attempts SET outcome = ?2, approved_commit = ?3 WHERE thread_id = ?1",
         params![thread, outcome.name(), approved_commit],
     )?;
+    // A stop that arrived before the approval took effect holds the approved
+    // change for a person instead of letting it be published.
+    let stopped = clear_stop(&tx, &plan_id, &key)?;
     let (state, reason) = match outcome {
+        Outcome::Approved if stopped => ("approved", Some(STOPPED_AFTER_APPROVAL)),
         Outcome::Approved => ("approved", None),
         Outcome::Stalled => ("needs_person", Some("stalled")),
     };
@@ -2294,5 +2385,113 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("k".to_string(), None));
+    }
+
+    /// A temporary run root, and task `a` running with an open attempt whose
+    /// run folder exists.
+    fn running(name: &str) -> (Connection, PathBuf, Attempt) {
+        let root = std::env::temp_dir().join(format!("hm-stop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut c, _, id) = setup();
+        let mut n = new("a", id, 3);
+        n.run_root = &root;
+        let at = record_attempt(&mut c, &n).unwrap();
+        std::fs::create_dir_all(&at.run_dir).unwrap();
+        (c, root, at)
+    }
+
+    fn requests(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM stop_requests", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stop_is_recorded_for_a_running_task_and_repeating_it_is_harmless() {
+        let (mut c, root, at) = running("rec");
+        assert!(!stop_requested(&c, "p3", "a").unwrap());
+        request_stop(&mut c, "p3", "a").unwrap();
+        assert!(stop_requested(&c, "p3", "a").unwrap());
+        assert!(!stop_requested(&c, "p3", "b").unwrap());
+        let file = at.run_dir.join("stop");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        request_stop(&mut c, "p3", "a").unwrap();
+        assert_eq!(requests(&c), 1);
+        assert!(file.is_file());
+        assert_eq!(state(&c, "a"), ("running".to_string(), None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_is_refused_without_a_change_unless_the_task_is_running() {
+        for other in [
+            "planned",
+            "approved",
+            "pushing",
+            "pr_open",
+            "merged",
+            "needs_person",
+            "cancelling",
+            "cancelled",
+        ] {
+            let (mut c, root, at) = running(other);
+            c.execute(
+                "UPDATE tasks SET state = ?1 WHERE plan_id = 'p3' AND key = 'a'",
+                params![other],
+            )
+            .unwrap();
+            let e = request_stop(&mut c, "p3", "a").unwrap_err();
+            assert_eq!(e.to_string(), format!("a is {other}, not running"));
+            assert_eq!(requests(&c), 0, "{other}");
+            assert!(!at.run_dir.join("stop").exists(), "{other}");
+            assert_eq!(state(&c, "a"), (other.to_string(), None));
+            let _ = std::fs::remove_dir_all(root);
+        }
+        // A task that was never started is planned; an unknown one is refused.
+        let (mut c, _, _) = setup();
+        let e = request_stop(&mut c, "p3", "b").unwrap_err();
+        assert_eq!(e.to_string(), "b is planned, not running");
+        assert!(request_stop(&mut c, "p3", "zz").is_err());
+        assert_eq!(requests(&c), 0);
+    }
+
+    #[test]
+    fn a_stop_that_cannot_make_its_file_leaves_no_request() {
+        let (mut c, root, at) = running("nofile");
+        std::fs::remove_dir_all(&at.run_dir).unwrap();
+        assert!(request_stop(&mut c, "p3", "a").is_err());
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_database_from_before_stop_requests_reads_as_no_request() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(!stop_requested(&c, "p3", "a").unwrap());
+    }
+
+    #[test]
+    fn an_approval_after_a_stop_is_held_and_a_stall_clears_the_request() {
+        let (mut c, root, at) = running("held");
+        request_stop(&mut c, "p3", "a").unwrap();
+        finish_attempt(&mut c, &at.thread_id, Outcome::Approved, Some("abc")).unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            (
+                "approved".to_string(),
+                Some(STOPPED_AFTER_APPROVAL.to_string())
+            )
+        );
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (mut c, root, at) = running("stalled");
+        request_stop(&mut c, "p3", "a").unwrap();
+        abandon_attempt(&mut c, &at.thread_id, "stopped").unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            ("needs_person".to_string(), Some("stopped".to_string()))
+        );
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

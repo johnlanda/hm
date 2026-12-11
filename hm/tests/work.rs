@@ -135,6 +135,7 @@ impl Setup {
                  [ -f \"$D/protect\" ] && {{ mkdir -p .hm; echo x > .hm/x; git add .hm/x; }}\n\
                  [ -f \"$D/protect1\" ] && case \"$t\" in *-1) mkdir -p .hm; echo x > .hm/x; git add .hm/x;; esac\n\
                  git commit -q -m work\n\
+                 [ -f \"$D/linger\" ] && while [ -f \"$D/linger\" ]; do sleep 0.1; done\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
@@ -1327,4 +1328,140 @@ fn a_second_stall_leaves_continue_refusing_with_the_starts_message() {
         ("needs_person".into(), Some("stalled".into()))
     );
     assert_eq!(s.attempts(), 2);
+}
+
+impl Setup {
+    fn stop(&self, id: &str, key: &str) -> std::process::Output {
+        self.hm(&["stop", id, key, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_stopped_thread_exits_keeps_its_commit_and_is_continued_from_it() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    // The builder commits, then waits for the file to go.
+    std::fs::write(s.p("linger"), "").unwrap();
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let w = s.spawn(&id, "work");
+    s.wait_for_starts(1);
+    let thread = format!("{id}-a-1");
+    let branch = format!("hm/{thread}");
+    let base = s.attempt_row("a", 1).0;
+    let until = Instant::now() + Duration::from_secs(60);
+    let kept = loop {
+        let head = git(&s.repo, &["rev-parse", &branch]);
+        if head != base {
+            break head;
+        }
+        assert!(Instant::now() < until, "the builder did not commit");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let o = s.stop(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("a of {id} will stop\n")
+    );
+    // Repeating it is harmless.
+    let o = s.stop(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let stop_file = s.runs().join(&thread).join("stop");
+    assert_eq!(std::fs::metadata(&stop_file).unwrap().len(), 0);
+
+    // The hm run process ends within a few seconds, saying why.
+    let began = Instant::now();
+    let log = s.runs().join(&thread).join("supervisor.log");
+    while !std::fs::read_to_string(&log)
+        .is_ok_and(|l| l.contains("hm: stopped at a person's request"))
+    {
+        assert!(began.elapsed() < Duration::from_secs(10), "did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The next pass does not resume it.
+    let f = w.finish();
+    assert!(f.ok, "{}", f.err);
+    assert!(
+        f.err.contains(&format!("hm work: {thread} is stopped")),
+        "{}",
+        f.err
+    );
+    assert_eq!(
+        s.task(&id, "a"),
+        ("needs_person".into(), Some("stopped".into()))
+    );
+    assert_eq!(s.lines("starts"), std::slice::from_ref(&thread));
+    assert_eq!(s.open_attempts(), 0);
+    assert_eq!(s.attempts(), 1);
+    assert!(!f.err.contains("resuming"), "{}", f.err);
+    assert_eq!(git(&s.repo, &["rev-parse", &branch]), kept);
+    // A task that is no longer running cannot be stopped.
+    let o = s.stop(&id, "a");
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("a is needs_person, not running"),
+        "{o:?}"
+    );
+
+    // Continue starts the next attempt at the kept commit.
+    std::fs::remove_file(s.p("linger")).unwrap();
+    let o = s.cont(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    let head = std::fs::read_to_string(s.p(&format!("head-{id}-a-2"))).unwrap();
+    assert_eq!(head.trim(), kept);
+    assert_eq!(s.attempt_row("a", 2).2, Some(kept));
+}
+
+#[test]
+fn queue_shows_a_running_task_with_a_stop_request_and_stop_refuses_other_states() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]));
+    let o = s.stop(&id, "a");
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("a is planned, not running"),
+        "{o:?}"
+    );
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&id, "a", &main);
+    std::fs::create_dir_all(s.runs().join(format!("{id}-a-1"))).unwrap();
+    let queue = || {
+        let o = s.hm(&["queue", "--repo"]).arg(&s.repo).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    assert!(queue().contains("  a  running\n"), "{}", queue());
+    let o = s.stop(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        queue().contains("  a  running  stop requested\n"),
+        "{}",
+        queue()
+    );
+    assert!(queue().contains("  b  planned\n"), "{}", queue());
+    // Nothing else changed.
+    assert_eq!(s.task(&id, "a"), ("running".into(), None));
+}
+
+#[test]
+fn resume_refuses_a_run_folder_that_has_a_stop_file() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    let dir = s.runs().join(format!("{id}-a-1"));
+    std::fs::write(dir.join("stop"), "").unwrap();
+    let o = s.hm(&["resume", "--run-dir"]).arg(&dir).output().unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("stop request"),
+        "{o:?}"
+    );
 }

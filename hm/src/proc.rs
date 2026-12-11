@@ -4,6 +4,7 @@
 //! so every child is killed when its limit passes.
 
 use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -18,17 +19,49 @@ pub struct Finished {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// The child was killed because the stop file appeared.
+    pub stopped: bool,
 }
 
 impl Finished {
     pub fn success(&self) -> bool {
-        self.code == Some(0) && !self.timed_out
+        self.code == Some(0) && !self.timed_out && !self.stopped
     }
+}
+
+/// The file whose appearance stops this process's thread, once set.
+static STOP_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Make `path` the stop file of this process: `run_watched` kills its child
+/// when it exists, and `stop_requested` reports it.
+pub fn watch_stop_file(path: PathBuf) {
+    *STOP_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+fn stop_file() -> Option<PathBuf> {
+    STOP_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether the watched stop file exists. False when none is watched.
+pub fn stop_requested() -> bool {
+    stop_file().is_some_and(|p| p.exists())
 }
 
 /// Run `cmd` to completion, killing it if it runs longer than `limit`.
 /// The child gets no stdin.
-pub fn run(mut cmd: Command, limit: Duration) -> Result<Finished> {
+pub fn run(cmd: Command, limit: Duration) -> Result<Finished> {
+    run_stoppable(cmd, limit, None)
+}
+
+/// `run`, also killing the child when the watched stop file exists.
+pub fn run_watched(cmd: Command, limit: Duration) -> Result<Finished> {
+    let stop = stop_file();
+    run_stoppable(cmd, limit, stop.as_deref())
+}
+
+/// `run`, also killing the child when `stop` exists. The file is looked for
+/// every 50 ms.
+pub fn run_stoppable(mut cmd: Command, limit: Duration, stop: Option<&Path>) -> Result<Finished> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
         .stdin(Stdio::null())
@@ -45,9 +78,15 @@ pub fn run(mut cmd: Command, limit: Duration) -> Result<Finished> {
 
     let started = Instant::now();
     let mut timed_out = false;
+    let mut stopped = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if stop.is_some_and(Path::exists) {
+            stopped = true;
+            let _ = child.kill();
+            break child.wait()?;
         }
         if started.elapsed() >= limit {
             timed_out = true;
@@ -65,6 +104,7 @@ pub fn run(mut cmd: Command, limit: Duration) -> Result<Finished> {
         stdout: out_reader.finish(deadline),
         stderr: err_reader.finish(deadline),
         timed_out,
+        stopped,
     })
 }
 
@@ -162,6 +202,41 @@ mod tests {
         assert_eq!(done.code, Some(3));
         assert_eq!(done.stdout, "out\n");
         assert_eq!(done.stderr, "err\n");
+    }
+
+    #[test]
+    fn kills_a_child_within_two_seconds_of_the_stop_file_appearing() {
+        let dir = std::env::temp_dir().join(format!("hm-proc-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stop = dir.join("stop");
+        let _ = std::fs::remove_file(&stop);
+        let appear = stop.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            std::fs::File::create(&appear).unwrap();
+            Instant::now()
+        });
+        let done =
+            run_stoppable(sh("exec sleep 30"), Duration::from_secs(60), Some(&stop)).unwrap();
+        let ended = Instant::now();
+        let appeared = writer.join().unwrap();
+        assert!(done.stopped);
+        assert!(!done.timed_out);
+        assert!(!done.success());
+        assert!(
+            ended.duration_since(appeared) < Duration::from_secs(2),
+            "took {:?}",
+            ended.duration_since(appeared)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_child_is_not_stopped_while_there_is_no_stop_file() {
+        let none = Path::new("/nonexistent-hm-stop-file");
+        let done = run_stoppable(sh("echo hi"), Duration::from_secs(10), Some(none)).unwrap();
+        assert!(!done.stopped);
+        assert!(done.success());
     }
 
     #[test]

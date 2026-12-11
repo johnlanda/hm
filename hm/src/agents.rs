@@ -155,7 +155,10 @@ impl Gate for ShellGate {
     fn run(&mut self, worktree: &Path, _commit: &str, limit: Duration) -> Result<GateOutcome> {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(&self.command).current_dir(worktree);
-        let done = proc::run(cmd, limit)?;
+        let done = proc::run_watched(cmd, limit)?;
+        if done.stopped {
+            return Err(Stopped.into());
+        }
         let mut output = String::new();
         output.push_str(&done.stdout);
         output.push_str(&done.stderr);
@@ -326,7 +329,10 @@ impl Builder for ClaudeBuilder {
             cmd.args(["--resume", session.trim()]);
         }
 
-        let done = proc::run(cmd, input.limit)?;
+        let done = proc::run_watched(cmd, input.limit)?;
+        if done.stopped {
+            return Err(Stopped.into());
+        }
         let log = self
             .logs
             .join(format!("builder-message-{}.json", input.message.id));
@@ -594,7 +600,10 @@ impl Reviewer for CodexReviewer {
             .arg("--json")
             .arg(prompt)
             .current_dir(input.worktree);
-        let done = proc::run(cmd, input.limit)?;
+        let done = proc::run_watched(cmd, input.limit)?;
+        if done.stopped {
+            return Err(Stopped.into());
+        }
         let _ = fs::write(out_file.with_extension("events.jsonl"), &done.stdout);
         if done.timed_out {
             bail!(

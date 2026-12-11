@@ -507,11 +507,26 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
 /// Ask a running task's thread to stop, and say so. Needs no approval check:
 /// stopping must work whatever has changed since.
 pub fn stop_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
-    // A plan that no longer loads does not stop a running task from stopping.
-    if let Ok(plan) = plan::load_stored(plan_id, repo)
-        && !plan.tasks.iter().any(|t| t.key == key)
-    {
-        bail!("{plan_id} has no task {key}");
+    // The recorded task decides, read without creating or changing anything:
+    // an edited or unloadable plan does not hide a running task, and a
+    // refusal leaves no database behind.
+    let db = approval::db_path(repo)?;
+    let state = if db.is_file() {
+        work::stored_state(&open_read_only(&db)?, plan_id, key)?
+    } else {
+        None
+    };
+    match state.as_deref() {
+        Some("running") => {}
+        Some(s) => bail!("{key} is {s}, not running"),
+        None => {
+            if let Ok(plan) = plan::load_stored(plan_id, repo)
+                && !plan.tasks.iter().any(|t| t.key == key)
+            {
+                bail!("{plan_id} has no task {key}");
+            }
+            bail!("{key} is planned, not running");
+        }
     }
     let mut conn = approval::open(repo)?;
     work::request_stop(&mut conn, plan_id, key)?;

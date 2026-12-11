@@ -280,7 +280,11 @@ impl Supervisor {
         }
         // A stopped thread is not resumed: its commits are kept and a person
         // decides (`hm continue` or `hm cancel`).
-        if work::stop_requested(&self.conn, &attempt.plan_id, &attempt.key)? {
+        // The file alone counts too: a `hm stop` cut off after making it and
+        // before its request committed still stopped the thread.
+        if work::stop_requested(&self.conn, &attempt.plan_id, &attempt.key)?
+            || attempt.run_dir.join("stop").exists()
+        {
             work::abandon_attempt(&mut self.conn, thread, "stopped")?;
             eprintln!("hm work: {thread} is stopped");
             self.slots.remove(thread);

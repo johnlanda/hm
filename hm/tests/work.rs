@@ -1366,9 +1366,6 @@ fn a_stopped_thread_exits_keeps_its_commit_and_is_continued_from_it() {
         String::from_utf8_lossy(&o.stdout),
         format!("a of {id} will stop\n")
     );
-    // Repeating it is harmless.
-    let o = s.stop(&id, "a");
-    assert!(o.status.success(), "{o:?}");
     let stop_file = s.runs().join(&thread).join("stop");
     assert_eq!(std::fs::metadata(&stop_file).unwrap().len(), 0);
 
@@ -1448,6 +1445,37 @@ fn queue_shows_a_running_task_with_a_stop_request_and_stop_refuses_other_states(
     assert!(queue().contains("  b  planned\n"), "{}", queue());
     // Nothing else changed.
     assert_eq!(s.task(&id, "a"), ("running".into(), None));
+    // A plan edited meanwhile does not hide the running task.
+    std::fs::write(
+        stored_plan(&s, &id),
+        plan_text(None, &[("z", "pa", &[]), ("b", "pb", &[])]),
+    )
+    .unwrap();
+    let o = s.stop(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+}
+
+#[test]
+fn a_refused_stop_creates_no_work_database() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    std::fs::write(s.p("plan.yaml"), plan_text(None, &[("a", "pa", &[])])).unwrap();
+    let o = s
+        .hm(&["plan", "import", "plan.yaml", "--repo"])
+        .arg(&s.repo)
+        .current_dir(&s.root.0)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let db = approval::db_path(&s.repo).unwrap();
+    assert!(!db.exists());
+    let o = s.stop(&id, "a");
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("a is planned, not running"),
+        "{o:?}"
+    );
+    assert!(!db.exists());
 }
 
 #[test]

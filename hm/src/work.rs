@@ -371,6 +371,15 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
+/// A task's stored state, `None` for one with no row. Reads only, so it works
+/// on a read-only connection and on a database with no `tasks` table.
+pub fn stored_state(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<String>> {
+    if !has_table(conn, "tasks")? {
+        return Ok(None);
+    }
+    task_state_of(conn, plan_id, key)
+}
+
 /// Whether a stop is requested for a task. Reads only; a database from before
 /// the table existed has no request.
 pub fn stop_requested(conn: &Connection, plan_id: &str, key: &str) -> Result<bool> {

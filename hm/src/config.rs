@@ -756,7 +756,13 @@ work:
         let text = |scan: &str| format!("version: 1\ngate: g\npublish:\n  repo: a/b\n{scan}");
         let plain = parse(&text("")).unwrap();
         assert_eq!(plain.publish.as_ref().unwrap().scan, None);
-        assert!(!plain.render().unwrap().contains("scan"));
+        // Byte for byte what a configuration without the key rendered before.
+        assert_eq!(
+            plain.render().unwrap(),
+            "version: 1\ngate: g\nallow: []\nthread:\n  rounds: 3\n  deadline_mins: 90\n  \
+             turn_mins: 25\nwork:\n  max_parallel: 4\n  max_starts: 2\n  max_tasks: 8\n\
+             publish:\n  repo: a/b\n  remote: origin\n  branch: main\n"
+        );
         let c = parse(&text("  scan: sh scan.sh --strict\n")).unwrap();
         assert_eq!(
             c.publish.as_ref().unwrap().scan.as_deref(),

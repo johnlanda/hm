@@ -455,6 +455,11 @@ impl Supervisor {
         check_run_folder(&self.repo, run_dir, thread, start)?;
         let db = run_dir.join("run.db");
         if !db.is_file() {
+            // A verified run folder with no database was set up in part: its
+            // branch may exist, and only `hm clean` by a person can tell.
+            if run_dir.join("run.json").is_file() {
+                bail!("run folder {} has no run.db", run_dir.display());
+            }
             return Ok(false);
         }
         let store = Store::open(&db)?;

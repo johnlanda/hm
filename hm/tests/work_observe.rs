@@ -2173,12 +2173,13 @@ fn a_failing_clean_is_attempted_on_every_pass_and_said_once() {
     s.by_hand("pr", "a");
     let head = s.approved_commit("a");
     let merge = s.merge_a();
-    s.view("MERGED", "main", &head, Some(&merge));
+    // The blocking answer is in place before the merge can be seen.
     std::fs::write(
         s.p("list"),
         r#"[{"url":"https://github.com/org/repo/pull/2"}]"#,
     )
     .unwrap();
+    s.view("MERGED", "main", &head, Some(&merge));
     let lists = || {
         lookups(&s)
             .iter()
@@ -2191,6 +2192,29 @@ fn a_failing_clean_is_attempted_on_every_pass_and_said_once() {
     let err = std::fs::read_to_string(s.p("work.err")).unwrap();
     let said = format!("{} is not cleaned", s.thread("a"));
     assert_eq!(err.matches(&said).count(), 1, "{err}");
+}
+
+#[test]
+fn a_run_folder_with_no_database_is_reported_as_not_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    for f in ["run.db", "run.db-wal", "run.db-shm"] {
+        let _ = std::fs::remove_file(s.run_dir("a").join(f));
+    }
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(w.err.contains("has no run.db"), "{}", w.err);
+    assert!(
+        w.out.contains(&format!("not cleaned  {}", s.thread("a"))),
+        "{}",
+        w.out
+    );
 }
 
 #[test]

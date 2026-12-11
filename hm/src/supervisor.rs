@@ -25,7 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
 use crate::approval::{self, Destination};
-use crate::backlog::{Backlog, Status};
+use crate::backlog::{Backlog, Closing, Status};
 use crate::config::{self, Config};
 use crate::model::Phase;
 use crate::plan::{self, Plan, Task};
@@ -182,6 +182,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
         sup.drop_stacked()?;
+        sup.close_backlog()?;
         sup.publish()?;
         sup.clean_threads()?;
         sup.dispatch()?;
@@ -933,6 +934,73 @@ impl Supervisor {
         };
         // Only an empty array is "closed"; anything else, valid or not, is not.
         serde_json::from_str::<Vec<serde_json::Value>>(&done.stdout).is_ok_and(|v| v.is_empty())
+    }
+
+    /// For each `merged` task of this plan, close as done the entries its
+    /// `backlog:` names that are still open. A missing, done or dismissed
+    /// entry is skipped; a failure to open or write the backlog is reported
+    /// and the next pass tries again.
+    fn close_backlog(&mut self) -> Result<()> {
+        let stored = plan::read_stored(&self.plan_id, &self.repo)?;
+        let plan = stored.plan?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, pr_url FROM tasks WHERE plan_id = ?1 AND state = 'merged'")?;
+        let merged = stmt
+            .query_map([&self.plan_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let owed: Vec<_> = plan
+            .tasks
+            .iter()
+            .filter(|t| !t.backlog.is_empty())
+            .filter_map(|t| Some((t, merged.iter().find(|m| m.0 == t.key)?.1.as_ref())))
+            .collect();
+        if owed.is_empty() {
+            return Ok(());
+        }
+        // Only the plan as approved names the entries to close.
+        let Some(approval) = self.verify_or_halt() else {
+            return Ok(());
+        };
+        if approval.plan_hash != git::hash_bytes(&self.repo, &stored.bytes)? {
+            return Ok(());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let done = Backlog::open(&self.repo).and_then(|mut backlog| {
+            for (task, url) in owed {
+                let mut note = format!("Fixed by {} of {}", task.key, self.plan_id);
+                if let Some(u) = url {
+                    note.push_str(&format!(", merged as {u}"));
+                }
+                for id in &task.backlog {
+                    let id = i64::from(*id);
+                    if !backlog.get(id)?.is_some_and(|e| e.status == Status::Open) {
+                        continue;
+                    }
+                    if let Err(e) = backlog.close(id, Closing::Done, Some(&note), now) {
+                        // Closed by a person meanwhile: nothing to do.
+                        if backlog.get(id)?.is_some_and(|e| e.status == Status::Open) {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    println!(
+                        "hm work: closed backlog entry {id} ({} of {})",
+                        task.key, self.plan_id
+                    );
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = done {
+            eprintln!("hm work: cannot close the backlog entries: {e:#}");
+        }
+        Ok(())
     }
 
     /// Block until a child exits, or until the poll interval has passed and

@@ -917,3 +917,150 @@ fn a_failed_fetch_leaves_a_pushing_task_pushing() {
     );
     assert_eq!(task_state(&f, "k"), "pushing");
 }
+
+const MARKER: &str = "SCAN-MARKER-FOUND-A-SECRET";
+
+/// Record `body` as the scan script of the run and give it a worktree at the
+/// approved commit.
+fn with_scan(f: &Fixture, body: &str) -> PathBuf {
+    let script = f.path("scan.sh");
+    std::fs::write(&script, body).unwrap();
+    let worktree = f.run_dir.join("worktree");
+    sh(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+            &f.approved,
+        ],
+    );
+    let path = f.run_dir.join("run.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["scan"] = serde_json::json!(format!("sh {}", script.display()));
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    worktree
+}
+
+fn both(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn a_scan_that_exits_0_lets_the_push_happen_and_its_output_stays_in_the_log() {
+    let f = fixture(true);
+    with_scan(&f, &format!("echo {MARKER}\necho oops >&2\n"));
+    let o = f.hm(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o), URL);
+    assert!(!both(&o).contains(MARKER));
+    assert!(f.remote_branches().contains("refs/heads/hm/t1"));
+    assert!(f.calls().contains("pr\ncreate"));
+    let log = std::fs::read_to_string(f.run_dir.join("scan.log")).unwrap();
+    assert!(log.contains(MARKER) && log.contains("oops"), "{log}");
+}
+
+#[test]
+fn a_failing_scan_pushes_nothing_and_keeps_its_output_out_of_hm() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    with_scan(&f, &format!("echo {MARKER}\necho {MARKER} >&2\nexit 3\n"));
+    let before = f.remote_branches();
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    let log = std::fs::canonicalize(&f.run_dir).unwrap().join("scan.log");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(&format!(
+            "the scan refused the change (exit 3); nothing was pushed; see {}",
+            log.display()
+        )),
+        "{err}"
+    );
+    assert!(!both(&o).contains(MARKER));
+    assert!(std::fs::read_to_string(&log).unwrap().contains(MARKER));
+    assert_eq!(f.remote_branches(), before);
+    assert_eq!(f.calls(), "");
+    assert_eq!(task_state(&f, "k"), "approved");
+    let store = Store::open(f.run_dir.join("run.db")).unwrap();
+    assert!(store.pull_request(ID).unwrap().is_none());
+}
+
+#[test]
+fn the_scan_sees_its_environment_in_the_worktree_and_the_log_is_private() {
+    let f = fixture(true);
+    let worktree = with_scan(
+        &f,
+        "pwd -P\necho \"$HM_SCAN_BASE $HM_SCAN_HEAD $HM_SCAN_LOG\"\n",
+    );
+    // A log left by an earlier run is replaced.
+    std::fs::write(f.run_dir.join("scan.log"), "OLD").unwrap();
+    let o = f.hm(&[]);
+    assert!(o.status.success(), "{o:?}");
+    let path = f.run_dir.join("scan.log");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let want = format!(
+        "{}\n{} {} {}\n",
+        std::fs::canonicalize(&worktree).unwrap().display(),
+        f.approved,
+        f.approved,
+        std::fs::canonicalize(&path).unwrap().display()
+    );
+    assert_eq!(log, want);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn an_uncommitted_change_to_a_tracked_file_is_refused_before_the_scan_runs() {
+    let f = fixture(true);
+    let worktree = with_scan(&f, &format!("touch {}\n", f.path("ran").display()));
+    std::fs::write(worktree.join("a.txt"), "edited").unwrap();
+    let o = f.hm(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("uncommitted"));
+    assert!(!f.path("ran").exists());
+    assert!(!f.run_dir.join("scan.log").exists());
+    assert_eq!(f.remote_branches(), "");
+}
+
+#[test]
+fn dry_run_names_the_scan_without_running_it_and_a_recorded_url_skips_it() {
+    let f = fixture(true);
+    with_scan(&f, &format!("touch {}\n", f.path("ran").display()));
+    let o = f.hm(&["--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(stdout(&o).contains(&format!(
+        "Scan: sh {} (not run)",
+        f.path("scan.sh").display()
+    )));
+    assert!(!f.path("ran").exists());
+    assert!(f.hm(&[]).status.success());
+    assert!(f.path("ran").exists());
+    std::fs::remove_file(f.path("ran")).unwrap();
+    let again = f.hm(&[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(stdout(&again), URL);
+    assert!(!f.path("ran").exists());
+}
+
+#[test]
+fn a_task_left_pushing_stays_pushing_when_the_retry_meets_a_failing_scan() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    left_pushing(&f);
+    with_scan(&f, "exit 1\n");
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the scan refused the change (exit 1)"));
+    assert_eq!(task_state(&f, "k"), "pushing");
+}

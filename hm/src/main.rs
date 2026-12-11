@@ -1175,9 +1175,14 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         if let Some(base) = &stack_base {
             println!("Base: {base}\n");
         }
+        if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
+            println!("Scan: {scan} (not run)\n");
+        }
         println!("Title: {}\n\n{}", text.title, text.body);
         return Ok(ExitCode::SUCCESS);
     }
+    // Before the push intent is recorded: a refusal changes no state.
+    hm::pr::scan(&store, &run_dir, &cfg)?;
     // The push is recorded as an intent first; a cancel is refused meanwhile.
     let task = match &mut conn {
         Some(conn) => hm::work::begin_push(conn, &run_dir)?,

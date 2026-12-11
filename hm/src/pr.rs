@@ -23,6 +23,7 @@ use crate::store::{PullRequest, Store};
 
 const TITLE_MAX: usize = 72;
 const LIMIT: Duration = Duration::from_secs(120);
+const SCAN_LIMIT: Duration = Duration::from_secs(300);
 
 /// Everything the pull request text is made of.
 pub struct PrInput<'a> {
@@ -373,6 +374,77 @@ fn refuse_protected(cfg: &Value, commit: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run the scan command recorded in `run.json`, if any, on the approved
+/// change before anything is pushed. Its output goes only to
+/// `<run_dir>/scan.log`; nothing of it is returned or printed, because it may
+/// quote what it found. A run with no `scan`, or with a pull request already
+/// recorded, runs nothing.
+pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(command) = cfg.get("scan").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let (commit, _) = prepare(store, cfg)?;
+    if store.pull_request(cfg_str(cfg, "id")?)?.is_some() {
+        return Ok(());
+    }
+    refuse_protected(cfg, &commit)?;
+    let worktree = Path::new(cfg_str(cfg, "worktree")?);
+    let git = OsString::from("git");
+    let head = run(&git, worktree, &["rev-parse", "HEAD"])?;
+    let dirty = run(
+        &git,
+        worktree,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )?;
+    if !head.success() || !dirty.success() || head.stdout.trim() != commit {
+        bail!("the worktree is not at the approved commit {commit}; nothing was pushed");
+    }
+    if !dirty.stdout.trim().is_empty() {
+        bail!("the worktree has uncommitted changes to tracked files; nothing was pushed");
+    }
+    let log = run_dir.join("scan.log");
+    let seen = format!("nothing was pushed; see {}", log.display());
+    let _ = std::fs::remove_file(&log);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&log)
+        .with_context(|| format!("creating {}", log.display()))?;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command])
+        .current_dir(worktree)
+        .env("HM_SCAN_BASE", cfg_str(cfg, "base_commit")?)
+        .env("HM_SCAN_HEAD", &commit)
+        .env("HM_SCAN_LOG", &log)
+        .stdin(std::process::Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file);
+    git::clear_repo_env(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => bail!("the scan could not be run: {e}; {seen}"),
+    };
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= SCAN_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the scan ran longer than 5 minutes; {seen}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(n) => bail!("the scan refused the change (exit {n}); {seen}"),
+        None => bail!("the scan refused the change (killed by a signal); {seen}"),
+    }
 }
 
 /// Push the approved commit and open the pull request, once. Returns the

@@ -57,6 +57,7 @@ publish:                # optional; hm run records its resolved destination, hm 
   remote: origin
   branch: main
   auto: false           # true: hm work opens the pull request of an approved task itself
+  scan: ./scan.sh       # optional shell command; hm run records it in run.json as scan; not yet run by anything
 ```
 
 The file is looked up at the root of the working tree that holds `--repo` (or, for `hm init`, the current directory): the nearest directory at or above it that has a `.git` entry, found by reading the file system, not by running Git; with none, the directory itself. `hm init` run in a subdirectory therefore writes, or finds, the root's file. A `.hm/config.yaml` that is a link to nothing is an error, not an absent file.

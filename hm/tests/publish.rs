@@ -279,6 +279,32 @@ fn run_records_the_resolved_destination() {
 }
 
 #[test]
+fn run_records_the_configured_scan_command_beside_publish() {
+    let s = Setup::new();
+    s.init_publish();
+    let file = s.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = text.replace(
+        "  repo: org/repo\n",
+        "  repo: org/repo\n  scan: sh scan.sh --strict\n",
+    );
+    assert!(text.contains("scan: sh scan.sh"), "{text}");
+    std::fs::write(&file, text).unwrap();
+    let o = s.run();
+    assert!(o.status.success(), "{o:?}");
+    let run = s.run_json();
+    assert_eq!(run["scan"], "sh scan.sh --strict");
+    assert!(run["publish"].get("scan").is_none());
+}
+
+#[test]
+fn run_without_a_scan_command_records_no_scan() {
+    let s = Setup::new();
+    s.approved_thread();
+    assert!(s.run_json().get("scan").is_none());
+}
+
+#[test]
 fn run_without_publish_records_none() {
     let s = Setup::new();
     s.init(&[]);

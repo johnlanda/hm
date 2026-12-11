@@ -279,6 +279,7 @@ mod push_url_tests {
             remote: "origin".into(),
             branch: "main".into(),
             auto: false,
+            scan: None,
         }
     }
 

@@ -691,6 +691,13 @@ fn run(
     }
     if let Some(dest) = &publish {
         cfg["publish"] = serde_json::to_value(dest)?;
+        if let Some(scan) = file
+            .as_ref()
+            .and_then(|c| c.publish.as_ref())
+            .and_then(|p| p.scan.as_ref())
+        {
+            cfg["scan"] = json!(scan);
+        }
     }
     // Written once and never modified: whole or absent, by renaming a
     // temporary file into place.
@@ -742,6 +749,7 @@ fn init(opts: &Options, repo: PathBuf) -> Result<ExitCode> {
                     .unwrap_or_else(|| "origin".into()),
                 branch: opts.get("branch").cloned().unwrap_or_else(|| "main".into()),
                 auto: false,
+                scan: None,
             })
         }
         None if opts.contains_key("remote") || opts.contains_key("branch") => {

@@ -786,3 +786,20 @@ fn a_renamed_task_is_listed_twice() {
     assert_eq!(find("a")["thread"], "p1-a-1");
     assert!(find("a")["run_dir"].is_string());
 }
+
+#[test]
+fn queue_says_starts_are_held_only_while_they_are() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let before = fx.ok(&["queue"]);
+    assert!(!before.contains("starts are held"), "{before}");
+    assert_eq!(fx.ok(&["hold"]), "starts are held\n");
+    let held = fx.ok(&["queue"]);
+    assert_eq!(held.lines().next(), Some("starts are held"));
+    assert_eq!(held.lines().nth(1), Some("p1  approved"));
+    // The JSON form is unchanged.
+    assert!(serde_json::from_str::<Value>(&fx.ok(&["queue", "--json"])).is_ok());
+    assert_eq!(fx.ok(&["release"]), "starts are released\n");
+    assert_eq!(fx.ok(&["queue"]), before);
+}

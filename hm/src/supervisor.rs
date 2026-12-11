@@ -684,7 +684,7 @@ impl Supervisor {
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
         // The rendered configuration is stored as the text that was hashed.
-        let attempt = work::record_attempt(
+        let recorded = work::record_attempt(
             &mut self.conn,
             &NewAttempt {
                 plan_id: &self.plan_id,
@@ -699,7 +699,14 @@ impl Supervisor {
                 max_starts: snap.config.work.max_starts,
                 parent_key: parent,
             },
-        )?;
+        );
+        let attempt = match recorded {
+            Ok(a) => a,
+            // Held since the pass began: nothing was recorded, the task stays
+            // planned, and the next look at the flag says so.
+            Err(e) if e.downcast_ref::<work::Held>().is_some() => return Ok(false),
+            Err(e) => return Err(e),
+        };
         match fs::create_dir(&attempt.run_dir)
             .and_then(|()| fs::set_permissions(&attempt.run_dir, fs::Permissions::from_mode(0o700)))
         {

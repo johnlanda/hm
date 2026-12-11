@@ -220,6 +220,18 @@ pub fn set_held(conn: &mut Connection, held: bool) -> Result<()> {
     Ok(tx.commit()?)
 }
 
+/// The error of `record_attempt` when starts are held: nothing was recorded.
+#[derive(Debug)]
+pub struct Held;
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("starts are held")
+    }
+}
+
+impl std::error::Error for Held {}
+
 /// Whether a planned task with this waiting reason from `next_ready` (none
 /// when it is the one to start) would start but for a hold: it waits on no
 /// needed task and no open attempt, only on the order of starting.
@@ -336,6 +348,11 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
 /// Record a started attempt and set its task to running, or change nothing.
 pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> {
     let tx = immediate(conn)?;
+    // Under the write lock, so a hold made while the start was prepared
+    // (the fetch, say) still stops it.
+    if is_held(&tx)? {
+        return Err(Held.into());
+    }
     let newest: Option<i64> = tx.query_row(
         "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
         params![a.plan_id],
@@ -1112,6 +1129,19 @@ mod tests {
         drop(c);
         assert!(!is_held(&Connection::open(&path).unwrap()).unwrap());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_held_database_records_no_attempt() {
+        let (mut c, _, id) = setup();
+        set_held(&mut c, true).unwrap();
+        let e = record_attempt(&mut c, &new("a", id, 3)).unwrap_err();
+        assert!(e.downcast_ref::<Held>().is_some(), "{e:#}");
+        assert_eq!(attempts(&c), 0);
+        assert_eq!(state(&c, "a").0, "planned");
+        set_held(&mut c, false).unwrap();
+        record_attempt(&mut c, &new("a", id, 3)).unwrap();
+        assert_eq!(state(&c, "a").0, "running");
     }
 
     #[test]

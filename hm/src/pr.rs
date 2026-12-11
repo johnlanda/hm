@@ -383,6 +383,7 @@ fn refuse_protected(cfg: &Value, commit: &str) -> Result<()> {
 /// recorded, runs nothing.
 pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
     let Some(command) = cfg.get("scan").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -420,6 +421,8 @@ pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
         .env("HM_SCAN_BASE", cfg_str(cfg, "base_commit")?)
         .env("HM_SCAN_HEAD", &commit)
         .env("HM_SCAN_LOG", &log)
+        // Its own process group, so the whole pipeline can be stopped.
+        .process_group(0)
         .stdin(std::process::Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file);
@@ -434,6 +437,8 @@ pub fn scan(store: &Store, run_dir: &Path, cfg: &Value) -> Result<()> {
             break status;
         }
         if started.elapsed() >= SCAN_LIMIT {
+            let group = format!("-{}", child.id());
+            let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
             let _ = child.kill();
             let _ = child.wait();
             bail!("the scan ran longer than 5 minutes; {seen}");

@@ -1064,3 +1064,56 @@ fn a_task_left_pushing_stays_pushing_when_the_retry_meets_a_failing_scan() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("the scan refused the change (exit 1)"));
     assert_eq!(task_state(&f, "k"), "pushing");
 }
+
+#[test]
+fn the_scan_gets_the_recorded_base_and_the_approved_head() {
+    let f = fixture(true);
+    with_scan(&f, "echo \"$HM_SCAN_BASE $HM_SCAN_HEAD\"\n");
+    let path = f.run_dir.join("run.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["base_commit"] = serde_json::json!(f.later);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    assert_ne!(f.later, f.approved);
+    let o = f.hm(&[]);
+    assert!(o.status.success(), "{o:?}");
+    let log = std::fs::read_to_string(f.run_dir.join("scan.log")).unwrap();
+    assert_eq!(log, format!("{} {}\n", f.later, f.approved));
+}
+
+#[test]
+fn a_failing_scan_comes_before_the_fetch_of_a_merged_parents_destination() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "merged", &f.later, "approved", Some("approved"));
+    set_publish(&f, "/nonexistent");
+    with_scan(&f, "exit 1\n");
+    let o = f.hm_no_repo(&[]);
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("the scan refused the change (exit 1)"),
+        "{err}"
+    );
+    assert!(!err.contains("cannot fetch"), "{err}");
+}
+
+#[test]
+fn a_dry_run_of_a_recorded_plan_task_prints_the_url_and_the_scan_line() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    with_scan(&f, "exit 0\n");
+    assert!(f.hm_no_repo(&[]).status.success());
+    let o = f.hm_no_repo(&["--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+    let out = stdout(&o);
+    assert!(out.starts_with(URL), "{out}");
+    assert!(
+        out.contains(&format!(
+            "Scan: sh {} (not run)",
+            f.path("scan.sh").display()
+        )),
+        "{out}"
+    );
+}

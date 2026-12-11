@@ -86,6 +86,7 @@ USAGE
       given here wins); the defaults below then become the file's.
         --id <name>            thread name (default: t-<timestamp>)
         --base <ref>           commit to branch from (default: HEAD)
+        --from <commit>        start the branch here instead; must be built on --base
         --rounds <n>           review rounds allowed (default: 3)
         --gate-failures <n>    consecutive gate failures allowed (default: 5)
         --claims <n>           claims allowed per message (default: 3)
@@ -565,7 +566,7 @@ fn run(
     let now = system_clock();
     // Everything that can be refused is checked first, so a bad item or a bad
     // configuration file creates nothing.
-    const RUN_OPTIONS: [&str; 16] = [
+    const RUN_OPTIONS: [&str; 17] = [
         "config",
         "push-url",
         "repo",
@@ -582,12 +583,28 @@ fn run(
         "model",
         "reviewer-model",
         "run-dir",
+        "from",
     ];
     if let Some(name) = opts.keys().find(|n| !RUN_OPTIONS.contains(&n.as_str())) {
         bail!("--{name} is not an option of `hm run`; try `hm help`");
     }
     let cli_allow = opts.get("allow").map(|a| parse_allow(a)).transpose()?;
     let repo = fs::canonicalize(required(opts, "repo")?).context("--repo")?;
+    // Refused before the run folder exists, so nothing is left behind.
+    let from_commit = match opts.get("from") {
+        Some(from) => {
+            let base = opts.get("base").map(String::as_str).unwrap_or("HEAD");
+            let base_commit =
+                git::resolve(&repo, base)?.with_context(|| format!("{base} is not a commit"))?;
+            let refused = || anyhow!("--from {from} is not built on the base {base}");
+            let from_commit = git::resolve(&repo, from)?.ok_or_else(refused)?;
+            if !git::is_ancestor(&repo, &base_commit, &from_commit)? {
+                return Err(refused());
+            }
+            Some(from_commit)
+        }
+        None => None,
+    };
     let file = match opts.get("config") {
         Some(path) => Some(hm::config::load_file(Path::new(path)).context("--config")?),
         None => hm::config::load(&repo)?,
@@ -712,6 +729,9 @@ fn run(
     if let Some(m) = &reviewer_model {
         cfg["reviewer_model"] = json!(m);
     }
+    if let Some(from) = &from_commit {
+        cfg["from_commit"] = json!(from);
+    }
     if let Some(dest) = &publish {
         cfg["publish"] = serde_json::to_value(dest)?;
         if let Some(scan) = file
@@ -743,7 +763,8 @@ fn run(
     }
     fs::rename(&tmp, run_dir.join("run.json"))?;
 
-    git::create_branch(&repo, &branch, &base_commit)?;
+    let start = from_commit.as_deref().unwrap_or(&base_commit);
+    git::create_branch(&repo, &branch, start)?;
     git::add_worktree(&repo, &worktree, &branch, false)?;
 
     let mut store = Store::open(run_dir.join("run.db"))?;
@@ -885,8 +906,12 @@ fn complete_setup(run_dir: &Path, cfg: &Value) -> Result<Store> {
     }
 
     if tip.is_none() {
-        git::create_branch(repo, branch, base_commit)?;
-        eprintln!("hm: created branch {branch} at {base_commit}");
+        let start = cfg
+            .get("from_commit")
+            .and_then(Value::as_str)
+            .unwrap_or(base_commit);
+        git::create_branch(repo, branch, start)?;
+        eprintln!("hm: created branch {branch} at {start}");
     }
     if worktree_exists {
         git::disable_signing(repo, worktree)?;

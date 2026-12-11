@@ -80,6 +80,11 @@ impl Setup {
     /// As `with_plan`, with the repository's configuration `config`, which
     /// the plan is approved under.
     fn with_config(tasks: &[(&str, &str)], config: &str) -> Setup {
+        Setup::build(tasks, config, "")
+    }
+
+    /// As `with_config`; the first task also names the backlog entries `backlog`.
+    fn build(tasks: &[(&str, &str)], config: &str, backlog: &str) -> Setup {
         let root = TempDir::new("observe");
         let repo = root.0.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -144,7 +149,15 @@ impl Setup {
             path,
             id: String::new(),
         };
-        std::fs::write(s.p("plan.yaml"), plan_text(tasks)).unwrap();
+        let mut text = plan_text(tasks);
+        if !backlog.is_empty() {
+            text = text.replacen(
+                "    needs: []\n",
+                &format!("    needs: []\n    backlog: [{backlog}]\n"),
+                1,
+            );
+        }
+        std::fs::write(s.p("plan.yaml"), text).unwrap();
         let o = s
             .hm(&["plan", "import", "plan.yaml", "--repo"])
             .arg(&s.repo)
@@ -2263,4 +2276,84 @@ fn a_cancelled_task_with_no_pull_request_is_cleaned_and_one_with_a_pull_request_
     let c = left(&s, "c");
     assert_eq!((c.0, c.1, c.3), (false, false, true));
     assert_eq!(left(&s, "a"), (true, true, true, false));
+}
+
+impl Setup {
+    /// A plan whose task a names backlog entries 1 and 2, both filed open.
+    fn with_entries() -> Setup {
+        let s = Setup::build(&[("a", "")], CONFIG, "1, 2");
+        for t in ["one", "two"] {
+            let o = s
+                .hm(&["backlog", "add", "--title", t, "--repo"])
+                .arg(&s.repo)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+        }
+        s
+    }
+
+    fn entry(&self, id: &str) -> String {
+        let o = self
+            .hm(&["backlog", "show", "--id", id, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).into()
+    }
+}
+
+#[test]
+fn a_merged_task_closes_the_open_backlog_entries_it_names_once() {
+    let s = Setup::with_entries();
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    let o = s
+        .hm(&["backlog", "close", "--id", "2", "--dismiss", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let two = s.entry("2");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let line = format!("hm work: closed backlog entry 1 (a of {})", s.id);
+    assert_eq!(
+        w.out.matches("closed backlog entry").count(),
+        1,
+        "{}",
+        w.out
+    );
+    assert!(w.out.contains(&line), "{}", w.out);
+    let one = s.entry("1");
+    assert!(one.contains("done"), "{one}");
+    assert!(
+        one.contains(&format!("Fixed by a of {}, merged as {URL}", s.id)),
+        "{one}"
+    );
+    assert_eq!(s.entry("2"), two);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(!w.out.contains("closed backlog entry"), "{}", w.out);
+}
+
+#[test]
+fn a_cancelled_task_leaves_its_backlog_entries_open() {
+    let s = Setup::with_entries();
+    assert!(s.work().ok);
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(!w.out.contains("closed backlog entry"), "{}", w.out);
+    assert!(s.entry("1").contains("open"));
+    assert!(s.entry("2").contains("open"));
 }

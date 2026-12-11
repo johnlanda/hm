@@ -715,15 +715,43 @@ pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
             thread: r.get(2)?,
             run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
             start_commit: r.get(4)?,
+            earlier: Vec::new(),
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut out: Vec<Cleanable> = rows.collect::<rusqlite::Result<_>>()?;
+    let mut older = conn.prepare(
+        "SELECT a.thread_id, a.run_dir, a.start_commit FROM attempts a
+         WHERE a.plan_id = ?1 AND a.key = ?2
+           AND a.number < (SELECT MAX(b.number) FROM attempts b
+                           WHERE b.plan_id = a.plan_id AND b.key = a.key)
+         ORDER BY a.number DESC",
+    )?;
+    for c in &mut out {
+        let rows = older.query_map(params![plan_id, c.key], |r| {
+            Ok(EarlierAttempt {
+                thread: r.get(0)?,
+                run_dir: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                start_commit: r.get(2)?,
+            })
+        })?;
+        c.earlier = rows.collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(out)
 }
 
-/// A task whose thread `hm work` may clean, with its newest attempt.
+/// A task whose thread `hm work` may clean, with its newest attempt and the
+/// attempts before it, newest first.
 pub struct Cleanable {
     pub key: String,
     pub merged: bool,
+    pub thread: String,
+    pub run_dir: PathBuf,
+    pub start_commit: String,
+    pub earlier: Vec<EarlierAttempt>,
+}
+
+/// An attempt before the newest of a task that is finished.
+pub struct EarlierAttempt {
     pub thread: String,
     pub run_dir: PathBuf,
     pub start_commit: String,

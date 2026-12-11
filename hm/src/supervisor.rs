@@ -524,23 +524,32 @@ impl Supervisor {
             let Some(c) = owed.iter().find(|o| o.key == task.key) else {
                 continue;
             };
-            let thread = &c.thread;
-            let why = match self.clean_one(&c.run_dir, thread, &c.start_commit, c.merged) {
-                Ok(true) => {
-                    eprintln!("hm work: {thread} is cleaned");
-                    continue;
+            // The newest attempt as its task's state says, then each earlier
+            // one as an abandoned thread: it was never published.
+            let threads = std::iter::once((&c.thread, &c.run_dir, &c.start_commit, c.merged))
+                .chain(
+                    c.earlier
+                        .iter()
+                        .map(|e| (&e.thread, &e.run_dir, &e.start_commit, false)),
+                );
+            for (thread, run_dir, start, merged) in threads {
+                let why = match self.clean_one(run_dir, thread, start, merged) {
+                    Ok(true) => {
+                        eprintln!("hm work: {thread} is cleaned");
+                        continue;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => format!("{e:#}")
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
+                };
+                if before.get(thread) != Some(&why) {
+                    eprintln!("hm work: {thread} is not cleaned: {why}");
                 }
-                Ok(false) => continue,
-                Err(e) => format!("{e:#}")
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
-            };
-            if before.get(thread) != Some(&why) {
-                eprintln!("hm work: {thread} is not cleaned: {why}");
+                self.uncleaned.insert(thread.clone(), why);
             }
-            self.uncleaned.insert(thread.clone(), why);
         }
         Ok(())
     }

@@ -108,7 +108,7 @@ impl Setup {
             &bin.join("claude"),
             &format!(
                 "t=$(basename \"$(dirname \"$PWD\")\")\necho \"$t\" >> {d}/starts\n\
-                 f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-c-1) f=hold-c;; esac\n\
+                 f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-a-2) f=hold-a2;; *-c-1) f=hold-c;; esac\n\
                  while [ -f {d}/$f ]; do sleep 0.1; done\n\
                  echo \"work $t\" >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
@@ -116,10 +116,15 @@ impl Setup {
         );
         script(
             &bin.join("codex"),
-            "while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
-             c=$(git rev-parse HEAD)\n\
-             printf '{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}' \
-             \"$c\" > \"$out\"\n",
+            &format!(
+                "t=$(basename \"$(dirname \"$PWD\")\")\n\
+                 while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+                 c=$(git rev-parse HEAD)\nissues='[]'\n\
+                 case \"$t\" in *-a-1) [ -f {d}/stall-a ] && issues='[{{\"id\":\"i1\",\
+                 \"severity\":\"blocking\",\"scope\":\"task\",\"summary\":\"bad\"}}]';; esac\n\
+                 printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\
+                 \"issues\":%s}}' \"$c\" \"$issues\" > \"$out\"\n"
+            ),
         );
         let gh = root.0.join("gh");
         script(
@@ -2486,4 +2491,154 @@ fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
         ]
     );
     assert_eq!(s.state("b"), "approved");
+}
+
+/// `(worktree exists, local branch exists, cleaned)` of the thread `thread`.
+fn left_of(s: &Setup, thread: &str) -> (bool, bool, bool) {
+    let dir = s.p("runs").join(thread);
+    let run: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("run.json")).unwrap()).unwrap();
+    let cleaned = hm::store::Store::open(dir.join("run.db"))
+        .unwrap()
+        .cleaned(thread)
+        .unwrap()
+        .is_some();
+    (
+        Path::new(run["worktree"].as_str().unwrap()).exists(),
+        !git(&s.repo, &["branch", "--list", &format!("hm/{thread}")]).is_empty(),
+        cleaned,
+    )
+}
+
+impl Setup {
+    fn thread_n(&self, n: u32) -> String {
+        format!("{}-a-{n}", self.id)
+    }
+
+    /// `hm continue` on task a.
+    fn continue_a(&self) {
+        let o = self
+            .hm(&["continue", &self.id, "a", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    /// Task a's first attempt stalls and is continued; the task is `planned`.
+    fn stalled_and_continued(&self) {
+        std::fs::write(self.p("stall-a"), "").unwrap();
+        let w = self.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(self.state("a"), "needs_person");
+        self.continue_a();
+        std::fs::remove_file(self.p("stall-a")).unwrap();
+        assert_eq!(self.state("a"), "planned");
+    }
+
+    /// The second attempt runs and is approved.
+    fn second_attempt_approved(&self) {
+        let w = self.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(self.state("a"), "approved");
+    }
+
+    fn pr_of_second(&self) {
+        let o = self
+            .hm(&["pr", "--run-dir"])
+            .arg(self.p("runs").join(self.thread_n(2)))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    fn first_is_kept(&self) {
+        let (tree, branch, cleaned) = left_of(self, &self.thread_n(1));
+        assert!(tree && branch && !cleaned);
+    }
+}
+
+#[test]
+fn a_merged_task_has_every_attempt_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    s.second_attempt_approved();
+    s.first_is_kept();
+    s.pr_of_second();
+    let second = format!("hm/{}", s.thread_n(2));
+    let head = git(&s.repo, &["rev-parse", &second]);
+    git(
+        &s.repo,
+        &["merge", "-q", "--no-ff", "-m", "merge a", &second],
+    );
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let merge = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    for n in [1, 2] {
+        assert_eq!(left_of(&s, &s.thread_n(n)), (false, false, true), "{n}");
+    }
+    assert!(!w.err.contains("not cleaned"), "{}", w.err);
+}
+
+#[test]
+fn a_finally_cancelled_task_has_every_attempt_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    s.second_attempt_approved();
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.state("a"), "cancelled");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    for n in [1, 2] {
+        assert_eq!(left_of(&s, &s.thread_n(n)), (false, false, true), "{n}");
+    }
+    // Nothing is left to do on the next run.
+    assert!(s.work().ok);
+}
+
+#[test]
+fn an_earlier_attempt_is_kept_while_the_task_is_not_finished() {
+    // planned after a continue
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "planned");
+    s.first_is_kept();
+    let o = s.hm(&["release", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+
+    // running
+    std::fs::write(s.p("hold-a2"), "").unwrap();
+    let mut child = s.spawn_work();
+    s.wait_until("second attempt did not start", || {
+        s.started().contains(&s.thread_n(2))
+    });
+    assert_eq!(s.state("a"), "running");
+    s.first_is_kept();
+    std::fs::remove_file(s.p("hold-a2")).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    // approved
+    assert_eq!(s.state("a"), "approved");
+    s.first_is_kept();
+
+    // pr_open
+    s.pr_of_second();
+    let head = git(&s.repo, &["rev-parse", &format!("hm/{}", s.thread_n(2))]);
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    s.first_is_kept();
 }

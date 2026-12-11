@@ -500,8 +500,13 @@ pub fn continue_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
     let approval = approval::verify(repo, plan_id)?;
     let config = crate::config::load(repo)?
         .ok_or_else(|| anyhow!("{} does not exist", crate::config::path_in(repo).display()))?;
+    // The limit is the approved configuration's: one that changed since the
+    // approval was verified is not used.
+    if git::hash_bytes(repo, config.render()?.as_bytes())? != approval.config_hash {
+        bail!("the configuration changed while it was read; run `hm continue` again");
+    }
+    // A task with no row yet is planned; nothing is written for it.
     let mut conn = approval::open(repo)?;
-    work::ensure_tasks(&mut conn, plan_id, &plan)?;
     let thread = work::continue_task(&mut conn, plan_id, key, approval.id, config.work.max_starts)?;
     Ok(format!("{key} of {plan_id} will continue from {thread}\n"))
 }

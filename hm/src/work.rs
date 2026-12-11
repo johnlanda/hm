@@ -583,9 +583,9 @@ pub fn continue_task(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((state, reason)) = row else {
-        bail!("{plan_id} has no task {key}");
-    };
+    // The caller knows `key` is a task of the plan; one with no row yet has
+    // not been run, which is `planned`.
+    let (state, reason) = row.unwrap_or(("planned".to_string(), None));
     if state != "needs_person" || !matches!(reason.as_deref(), Some("stalled" | "stopped")) {
         match reason {
             Some(r) => bail!("{key} is {state} ({r}), which cannot be continued"),
@@ -2194,8 +2194,15 @@ mod tests {
                 &format!("a is {s}, which cannot be continued"),
             );
         }
-        let (c, id) = stalled(1, "stalled", "stalled");
-        refused(c, id, "zz", 2, "has no task zz");
+        // A task with no row yet is planned, and no row is made for it.
+        let mut c = conn();
+        let id = approve(&c, "p3");
+        let e = continue_task(&mut c, "p3", "a", id, 2).unwrap_err();
+        assert!(format!("{e:#}").contains("a is planned, which cannot be continued"));
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
@@ -2204,11 +2211,23 @@ mod tests {
             "approved commit changes protected paths: .hm/x",
             "could not be started",
             "pull request https://x/pull/1 is CLOSED",
+            "pull request https://x/pull/1: its base branch is release, not main",
+            "pull request https://x/pull/1: it is in org/other, not org/repo",
         ] {
             let (c, id) = stalled(1, "stalled", reason);
             let says = format!("a is needs_person ({reason}), which cannot be continued");
             refused(c, id, "a", 2, &says);
         }
+        // A failed publish leaves the task `approved` with the reason.
+        let reason = "publish failed: push was rejected";
+        let (c, id) = stalled(1, "approved", "stalled");
+        c.execute(
+            "UPDATE tasks SET state = 'approved', reason = ?1 WHERE key = 'a'",
+            params![reason],
+        )
+        .unwrap();
+        let says = format!("a is approved ({reason}), which cannot be continued");
+        refused(c, id, "a", 2, &says);
     }
 
     #[test]

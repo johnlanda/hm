@@ -1247,6 +1247,60 @@ fn work_that_cannot_be_found_or_is_not_built_on_the_start_commit_goes_to_a_perso
     }
 }
 
+impl Setup {
+    /// Every row of the tasks and attempts tables.
+    fn rows(&self) -> Vec<String> {
+        let db = self.db();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT plan_id || key || state || IFNULL(reason, '-') FROM tasks ORDER BY plan_id, key",
+            "SELECT thread_id || IFNULL(outcome, '-') || IFNULL(from_commit, '-') || start_commit \
+             FROM attempts ORDER BY id",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out
+    }
+}
+
+#[test]
+fn continue_refuses_a_plan_whose_configuration_changed_since_approval_and_changes_nothing() {
+    let s = Setup::new(&config(1, 1), 0, "-a-1");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.task(&id, "a").1.as_deref(), Some("stalled"));
+    // The approval is still the newest, but the configuration is not the
+    // approved one.
+    std::fs::write(s.repo.join(".hm/config.yaml"), config(2, 1)).unwrap();
+    let before = s.rows();
+    let o = s.cont(&id, "a");
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("configuration differs"),
+        "{o:?}"
+    );
+    assert_eq!(s.rows(), before);
+}
+
+#[test]
+fn continue_before_the_first_work_refuses_and_writes_no_task_row() {
+    let s = Setup::new(&config(1, 1), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let o = s.cont(&id, "a");
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("a is planned, which cannot be continued"),
+        "{o:?}"
+    );
+    assert!(s.rows().is_empty(), "{:?}", s.rows());
+}
+
 #[test]
 fn a_second_stall_leaves_continue_refusing_with_the_starts_message() {
     let s = Setup::new(&config(1, 1), 0, "-a-");

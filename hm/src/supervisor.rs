@@ -673,6 +673,25 @@ impl Supervisor {
                 }
             }
         }
+        // A continued task keeps its recorded base and parent, but a parent
+        // whose pull request is still open must pass the normal start rules
+        // again, and at the commit the task is based on.
+        if let (Some(e), Some(p)) = (&earlier, parent)
+            && snap.config.work.stack
+            && rows.iter().any(|r| r.key == p && r.state == "pr_open")
+        {
+            match self.parent_commit(p, dest) {
+                Ok(c) if c == e.start_commit => {}
+                Ok(c) => {
+                    let why = format!(
+                        "{p} is now at {c}, not {}, the start commit",
+                        e.start_commit
+                    );
+                    return Ok(self.stays_planned(task, &why));
+                }
+                Err(why) => return Ok(self.stays_planned(task, &why)),
+            }
+        }
         let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
         let mut refused = self.refusal(snap, rows, task, &start, &thread, parent)?;
         // A run folder that already exists is not ours.

@@ -2357,3 +2357,108 @@ fn a_cancelled_task_leaves_its_backlog_entries_open() {
     assert!(s.entry("1").contains("open"));
     assert!(s.entry("2").contains("open"));
 }
+
+impl Setup {
+    fn cont(&self, key: &str) -> Output {
+        self.hm(&["continue", &self.id, key, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap()
+    }
+
+    /// Every row of the tasks and attempts tables.
+    fn rows(&self) -> Vec<String> {
+        let db = approval::open(&self.repo).unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT key || state || IFNULL(reason, '-') || IFNULL(pr_url, '-') FROM tasks ORDER BY key",
+            "SELECT thread_id || IFNULL(outcome, '-') || IFNULL(from_commit, '-') FROM attempts ORDER BY id",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out
+    }
+
+    fn refused_continue(&self, key: &str, says: &str) {
+        let before = self.rows();
+        let o = self.cont(key);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(says), "{err}");
+        assert_eq!(self.rows(), before);
+    }
+}
+
+#[test]
+fn a_task_whose_publish_failed_cannot_be_continued() {
+    let s = Setup::with_config(&[("a", "")], AUTO);
+    script(&s.p("remote.git/hooks/pre-receive"), "exit 1\n");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "approved");
+    let reason = reason.unwrap();
+    assert!(reason.starts_with("publish failed:"), "{reason}");
+    s.refused_continue("a", "a is approved (publish failed:");
+}
+
+#[test]
+fn a_task_whose_pull_request_is_on_another_base_cannot_be_continued() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "release", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "needs_person");
+    s.refused_continue("a", "a is needs_person (pull request");
+}
+
+#[test]
+fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "approved");
+    // b stalls after the fact: its attempt is stalled, its task with a person.
+    let db = approval::open(&s.repo).unwrap();
+    db.execute(
+        "UPDATE attempts SET outcome = 'stalled', approved_commit = NULL WHERE key = 'b'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE tasks SET state = 'needs_person', reason = 'stalled' WHERE key = 'b'",
+        [],
+    )
+    .unwrap();
+    let o = s.cont("b");
+    assert!(o.status.success(), "{o:?}");
+    // The parent's pull request cannot be looked at: the task stays planned
+    // and no start is used.
+    std::fs::write(s.p("fail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(w.err.contains("b stays planned"), "{}", w.err);
+    assert_eq!(attempts_of(&s, "b").len(), 1);
+    assert_eq!(s.state("b"), "planned");
+    // The parent is fine again: the second attempt keeps the base and parent.
+    std::fs::remove_file(s.p("fail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        attempts_of(&s, "b"),
+        [
+            (head.clone(), Some("a".to_string())),
+            (head, Some("a".to_string()))
+        ]
+    );
+    assert_eq!(s.state("b"), "approved");
+}

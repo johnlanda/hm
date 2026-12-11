@@ -2150,6 +2150,75 @@ fn a_lower_branch_with_an_open_pull_request_is_cleaned_on_a_later_run() {
 }
 
 #[test]
+fn a_failing_clean_is_attempted_on_every_pass_and_said_once() {
+    let s = Setup::with_plan(&[("a", ""), ("c", "")]);
+    std::fs::write(s.p("hold-c"), "").unwrap();
+    let mut w = s
+        .hm(&["work", &s.id, "--repo"])
+        .arg(&s.repo)
+        .arg("--run-root")
+        .arg(s.p("runs"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(s.p("work.err")).unwrap())
+        .spawn()
+        .unwrap();
+    s.wait_until("a was not approved", || {
+        let seen: Option<String> = approval::open(&s.repo)
+            .and_then(|c| {
+                Ok(c.query_row("SELECT state FROM tasks WHERE key = 'a'", [], |r| r.get(0))?)
+            })
+            .ok();
+        seen.as_deref() == Some("approved") && s.started().len() == 2
+    });
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    std::fs::write(
+        s.p("list"),
+        r#"[{"url":"https://github.com/org/repo/pull/2"}]"#,
+    )
+    .unwrap();
+    let lists = || {
+        lookups(&s)
+            .iter()
+            .filter(|l| l.starts_with("pr list ") && l.contains("--base"))
+            .count()
+    };
+    s.wait_until("clean was not attempted twice", || lists() >= 2);
+    std::fs::remove_file(s.p("hold-c")).unwrap();
+    assert!(w.wait().unwrap().success());
+    let err = std::fs::read_to_string(s.p("work.err")).unwrap();
+    let said = format!("{} is not cleaned", s.thread("a"));
+    assert_eq!(err.matches(&said).count(), 1, "{err}");
+}
+
+#[test]
+fn a_run_folder_that_names_another_thread_is_not_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let rj = s.run_dir("a").join("run.json");
+    let text = std::fs::read_to_string(&rj).unwrap();
+    std::fs::write(&rj, text.replace(&s.thread("a"), "other-thread-1")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(w.err.contains("does not belong to"), "{}", w.err);
+    assert!(
+        w.out.contains(&format!("not cleaned  {}", s.thread("a"))),
+        "{}",
+        w.out
+    );
+    let branch = format!("hm/{}", s.thread("a"));
+    assert!(!git(&s.repo, &["branch", "--list", &branch]).is_empty());
+}
+
+#[test]
 fn a_cancelled_task_with_no_pull_request_is_cleaned_and_one_with_a_pull_request_is_not() {
     let s = Setup::with_plan(&[("a", ""), ("c", "")]);
     assert!(s.work().ok);

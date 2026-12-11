@@ -514,6 +514,39 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// For each `merged` task of the plan, and each `cancelled` task with no
+/// `pr_url`: its key, whether it is merged, and the thread and run folder of
+/// its newest attempt of any outcome, and that attempt's start commit.
+pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.key, t.state = 'merged', a.thread_id, a.run_dir, a.start_commit
+         FROM tasks t JOIN attempts a ON a.plan_id = t.plan_id AND a.key = t.key
+          AND a.number = (SELECT MAX(b.number) FROM attempts b
+                          WHERE b.plan_id = t.plan_id AND b.key = t.key)
+         WHERE t.plan_id = ?1
+           AND (t.state = 'merged' OR (t.state = 'cancelled' AND t.pr_url IS NULL))",
+    )?;
+    let rows = stmt.query_map(params![plan_id], |r| {
+        Ok(Cleanable {
+            key: r.get(0)?,
+            merged: r.get(1)?,
+            thread: r.get(2)?,
+            run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
+            start_commit: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A task whose thread `hm work` may clean, with its newest attempt.
+pub struct Cleanable {
+    pub key: String,
+    pub merged: bool,
+    pub thread: String,
+    pub run_dir: PathBuf,
+    pub start_commit: String,
+}
+
 /// The plan id, key and current state of the task that has an attempt whose
 /// `run_dir` is `run_dir`, whatever the attempt's outcome. Paths are compared
 /// after `std::fs::canonicalize`; one that cannot be canonicalised matches

@@ -6,9 +6,10 @@
 //! sequences them and runs children. An attempt is recorded before its child
 //! exists, with everything needed to start it, so a supervisor that dies leaves
 //! children running and the next one adopts them. It ends a task at `approved`
-//! or `needs_person`; it cleans no pull request and merges none. It observes
+//! or `needs_person`; it merges no pull request. It observes
 //! them (`observe`) and, when the recorded configuration has `publish.auto`,
-//! runs `hm pr` for an approved task (`publish`); people merge.
+//! runs `hm pr` for an approved task (`publish`); people merge. It runs
+//! `hm clean` for a merged or unpublished cancelled task (`clean_threads`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -44,6 +45,8 @@ const FETCH_LIMIT: Duration = Duration::from_secs(300);
 const GH_LIMIT: Duration = Duration::from_secs(60);
 /// How long one `hm pr` run by the supervisor may take.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
+/// How long one `hm clean` run by the supervisor may take.
+const CLEAN_LIMIT: Duration = Duration::from_secs(120);
 /// Where a fetch lands: a ref only the supervisor writes.
 const FETCH_REF: &str = "refs/hm/work-fetch";
 
@@ -123,6 +126,8 @@ struct Supervisor {
     /// this process, and this is the error to exit with once no attempt is
     /// open.
     halted: Option<String>,
+    /// Threads whose clean failed on the latest pass, with the last line said.
+    uncleaned: BTreeMap<String, String>,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -167,6 +172,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         last_poll: Instant::now(),
         slots: BTreeMap::new(),
         halted: None,
+        uncleaned: BTreeMap::new(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.drop_stacked()?;
@@ -177,6 +183,7 @@ pub fn run(plan_id: &str, repo: &Path, run_root: Option<&Path>, watch: bool) -> 
         observe(&mut sup.conn, &sup.repo)?;
         sup.drop_stacked()?;
         sup.publish()?;
+        sup.clean_threads()?;
         sup.dispatch()?;
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
             break;
@@ -437,6 +444,81 @@ impl Supervisor {
             eprintln!("hm work: {} of {}: publish failed: {why}", t.key, t.plan_id);
             let reason = format!("publish failed: {why}");
             work::set_reason_if_approved(&mut self.conn, &t.plan_id, &t.key, &reason)?;
+        }
+        Ok(())
+    }
+
+    /// Clean one thread after checking that its run folder is its own:
+    /// whether `hm clean` ran and succeeded, `false` when there is nothing to
+    /// clean. Any error is the reason the thread is not cleaned.
+    fn clean_one(&self, run_dir: &Path, thread: &str, start: &str, merged: bool) -> Result<bool> {
+        check_run_folder(&self.repo, run_dir, thread, start)?;
+        let db = run_dir.join("run.db");
+        if !db.is_file() {
+            // A verified run folder with no database was set up in part: its
+            // branch may exist, and only `hm clean` by a person can tell.
+            if run_dir.join("run.json").is_file() {
+                bail!("run folder {} has no run.db", run_dir.display());
+            }
+            return Ok(false);
+        }
+        let store = Store::open(&db)?;
+        if store.cleaned(thread)?.is_some() || (!merged && store.pull_request(thread)?.is_some()) {
+            return Ok(false);
+        }
+        drop(store);
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("clean").arg("--run-dir").arg(run_dir);
+        if !merged {
+            cmd.arg("--abandon");
+        }
+        git::clear_repo_env(&mut cmd);
+        let d = proc::run(cmd, CLEAN_LIMIT)?;
+        if d.success() {
+            return Ok(true);
+        }
+        if d.timed_out {
+            bail!("hm clean ran longer than {CLEAN_LIMIT:?}");
+        }
+        bail!(
+            "{}",
+            d.stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map_or("hm clean failed", str::trim)
+        )
+    }
+
+    /// Run `hm clean` for each task of this plan, in plan order, that is
+    /// `merged`, or `cancelled` with no pull request, whose newest attempt's
+    /// run folder is not yet recorded as cleaned. `hm clean` decides; a
+    /// failure changes nothing and is tried again on the next pass.
+    fn clean_threads(&mut self) -> Result<()> {
+        let plan = plan::load_stored(&self.plan_id, &self.repo)?;
+        let owed = work::cleanable(&self.conn, &self.plan_id)?;
+        let before = std::mem::take(&mut self.uncleaned);
+        for task in &plan.tasks {
+            let Some(c) = owed.iter().find(|o| o.key == task.key) else {
+                continue;
+            };
+            let thread = &c.thread;
+            let why = match self.clean_one(&c.run_dir, thread, &c.start_commit, c.merged) {
+                Ok(true) => {
+                    eprintln!("hm work: {thread} is cleaned");
+                    continue;
+                }
+                Ok(false) => continue,
+                Err(e) => format!("{e:#}")
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
+            };
+            if before.get(thread) != Some(&why) {
+                eprintln!("hm work: {thread} is not cleaned: {why}");
+            }
+            self.uncleaned.insert(thread.clone(), why);
         }
         Ok(())
     }
@@ -909,6 +991,9 @@ impl Supervisor {
                 Some(why) => println!("{}  {}  {why}", r.key, r.state),
                 None => println!("{}  {}", r.key, r.state),
             }
+        }
+        for (thread, why) in &self.uncleaned {
+            println!("not cleaned  {thread}  {why}");
         }
         Ok(ExitCode::SUCCESS)
     }
@@ -1431,19 +1516,27 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
 /// attempt's start commit. A folder with a thread row and no `run.json` is
 /// refused too.
 fn check_owner(repo: &Path, a: &Attempt) -> Result<()> {
-    let rj = a.run_dir.join("run.json");
+    check_run_folder(repo, &a.run_dir, &a.thread_id, &a.start_commit)
+}
+
+fn check_run_folder(
+    repo: &Path,
+    run_dir: &Path,
+    thread_id: &str,
+    start_commit: &str,
+) -> Result<()> {
+    let rj = run_dir.join("run.json");
     let foreign = |why: &str| {
         anyhow!(
-            "run folder {} does not belong to {} of this repository: {why}",
-            a.run_dir.display(),
-            a.thread_id
+            "run folder {} does not belong to {thread_id} of this repository: {why}",
+            run_dir.display(),
         )
     };
     let text = match fs::read_to_string(&rj) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let db = a.run_dir.join("run.db");
-            if db.is_file() && Store::open(&db)?.has_thread(&a.thread_id)? {
+            let db = run_dir.join("run.db");
+            if db.is_file() && Store::open(&db)?.has_thread(thread_id)? {
                 return Err(foreign("it has a thread and no run.json"));
             }
             return Ok(());
@@ -1453,10 +1546,10 @@ fn check_owner(repo: &Path, a: &Attempt) -> Result<()> {
     let cfg: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("{} is not readable", rj.display()))?;
     let field = |n: &str| cfg.get(n).and_then(|v| v.as_str()).unwrap_or("");
-    if field("id") != a.thread_id {
+    if field("id") != thread_id {
         return Err(foreign("its run.json names another thread"));
     }
-    if field("base_commit") != a.start_commit {
+    if field("base_commit") != start_commit {
         return Err(foreign("its run.json has another base commit"));
     }
     let theirs = git::common_dir(Path::new(field("repo")))

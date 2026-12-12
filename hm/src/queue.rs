@@ -177,6 +177,8 @@ struct Snapshot {
     rows: HashMap<String, Vec<TaskRecord>>,
     /// The newest attempt of each task: thread, run folder, outcome.
     last: HashMap<(String, String), (String, PathBuf, Option<String>)>,
+    /// The tasks with a stop request.
+    stops: Vec<(String, String)>,
 }
 
 fn snapshot(db: &Path) -> Result<Snapshot> {
@@ -223,6 +225,13 @@ fn snapshot(db: &Path) -> Result<Snapshot> {
             let id = id?;
             s.plan_ids.push(id.clone());
             s.approved.push(id);
+        }
+    }
+    if has("stop_requests") {
+        let mut stmt = conn.prepare("SELECT plan_id, key FROM stop_requests")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            s.stops.push(row?);
         }
     }
     if has("attempts") {
@@ -332,6 +341,11 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
                     } else {
                         work::blocked_by_needs(needs, state)
                     }
+                }
+                _ if row.state == "running"
+                    && snap.stops.contains(&(id.clone(), row.key.clone())) =>
+                {
+                    Some("stop requested".to_string())
                 }
                 _ => row.reason.clone().or_else(|| pr_url.clone()),
             })
@@ -488,6 +502,56 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Ask a running task's thread to stop, and say so. Needs no approval check:
+/// stopping must work whatever has changed since.
+pub fn stop_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+    // The recorded task decides, read without creating or changing anything:
+    // an edited or unloadable plan does not hide a running task, and a
+    // refusal leaves no database behind.
+    let db = approval::db_path(repo)?;
+    let state = if db.is_file() {
+        work::stored_state(&open_read_only(&db)?, plan_id, key)?
+    } else {
+        None
+    };
+    match state.as_deref() {
+        Some("running") => {}
+        Some(s) => bail!("{key} is {s}, not running"),
+        None => {
+            if let Ok(plan) = plan::load_stored(plan_id, repo)
+                && !plan.tasks.iter().any(|t| t.key == key)
+            {
+                bail!("{plan_id} has no task {key}");
+            }
+            bail!("{key} is planned, not running");
+        }
+    }
+    let mut conn = approval::open(repo)?;
+    work::request_stop(&mut conn, plan_id, key)?;
+    Ok(format!("{key} of {plan_id} will stop\n"))
+}
+
+/// Return a stalled task to `planned` with its work kept, if the plan's newest
+/// approval verifies, and say so. The task starts under `hm work`.
+pub fn continue_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+    let plan = plan::load_stored(plan_id, repo)?;
+    if !plan.tasks.iter().any(|t| t.key == key) {
+        bail!("{plan_id} has no task {key}");
+    }
+    let approval = approval::verify(repo, plan_id)?;
+    let config = crate::config::load(repo)?
+        .ok_or_else(|| anyhow!("{} does not exist", crate::config::path_in(repo).display()))?;
+    // The limit is the approved configuration's: one that changed since the
+    // approval was verified is not used.
+    if git::hash_bytes(repo, config.render()?.as_bytes())? != approval.config_hash {
+        bail!("the configuration changed while it was read; run `hm continue` again");
+    }
+    // A task with no row yet is planned; nothing is written for it.
+    let mut conn = approval::open(repo)?;
+    let thread = work::continue_task(&mut conn, plan_id, key, approval.id, config.work.max_starts)?;
+    Ok(format!("{key} of {plan_id} will continue from {thread}\n"))
 }
 
 /// The Markdown of task `key` of a stored plan (`p<n>`) or of a plan file.

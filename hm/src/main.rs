@@ -59,6 +59,18 @@ USAGE
       (pr_open, or needs_person with one) becomes cancelling: hm work
       closes the pull request, then it is cancelled. Prints what changed.
 
+  hm stop <plan id> <key> [--repo <path>]
+      Ask the running thread of a running task to stop, keeping its commits;
+      hm work then records the task as needs_person (reason stopped), which
+      hm continue or hm cancel can take on. A thread approved before the stop
+      took effect is held for hm pr instead. Refused for a task that is not
+      running. Signals no process: the engine stops on a file in the run
+      folder.
+  hm continue <plan id> <key> [--repo <path>]
+      Return a stalled task (needs_person, reason stalled or stopped) to
+      planned with its commits kept; hm work then starts it. Refused when
+      its starts are used up. Starts nothing itself.
+
   hm hold    [--repo <dir>]
   hm release [--repo <dir>]
       Hold (or release) new starts for the repository: while held, hm work
@@ -328,6 +340,36 @@ fn real_main() -> Result<ExitCode> {
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         print!("{}", hm::queue::cancel(&repo, &plan_id, &key)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "stop" {
+        const STOP_USAGE: &str = "usage: hm stop <plan id> <key> [--repo <dir>]";
+        let mut word = || args.next().and_then(|s| s.into_string().ok());
+        let (Some(plan_id), Some(key)) = (word(), word()) else {
+            bail!(STOP_USAGE);
+        };
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm stop`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        print!("{}", hm::queue::stop_task(&repo, &plan_id, &key)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "continue" {
+        const CONTINUE_USAGE: &str = "usage: hm continue <plan id> <key> [--repo <dir>]";
+        let mut word = || args.next().and_then(|s| s.into_string().ok());
+        let (Some(plan_id), Some(key)) = (word(), word()) else {
+            bail!(CONTINUE_USAGE);
+        };
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm continue`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        print!("{}", hm::queue::continue_task(&repo, &plan_id, &key)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {
@@ -660,6 +702,7 @@ fn run(
     // Held until the process exits.
     // Taken before anything that could block (such as reading a FIFO task).
     let _lock = RunLock::acquire(&run_dir)?;
+    refuse_stopped(&run_dir)?;
     if run_dir.join("run.json").exists() {
         bail!("{} already holds a run; use `hm resume`", run_dir.display());
     }
@@ -833,6 +876,7 @@ fn resume(
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     // Taken before the store is opened, so a refused resume changes nothing.
     let _lock = RunLock::acquire(&run_dir)?;
+    refuse_stopped(&run_dir)?;
     // Open through the locked canonical path, not the user's spelling of it.
     let text = fs::read_to_string(run_dir.join("run.json"))
         .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
@@ -924,6 +968,18 @@ fn complete_setup(run_dir: &Path, cfg: &Value) -> Result<Store> {
     Ok(store)
 }
 
+/// A run folder with a `stop` file was stopped by a person; it is not run
+/// again, whatever the work database says.
+fn refuse_stopped(run_dir: &Path) -> Result<()> {
+    if run_dir.join("stop").exists() {
+        bail!(
+            "{} has a stop request (the file stop); it is not run again",
+            run_dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn drive(
     store: Store,
     run_dir: &Path,
@@ -940,6 +996,8 @@ fn drive(
         Some(v) => serde_json::from_value(v.clone()).context("run.json allow")?,
     };
     let support = write_support_files(run_dir, &gate, &allow)?;
+    // From here every child and every step looks for the file.
+    hm::proc::watch_stop_file(run_dir.join("stop"));
     let mut engine = Engine::new(
         store,
         EngineConfig {

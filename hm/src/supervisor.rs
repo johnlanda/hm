@@ -278,6 +278,18 @@ impl Supervisor {
         if !may_start {
             return Ok(());
         }
+        // A stopped thread is not resumed: its commits are kept and a person
+        // decides (`hm continue` or `hm cancel`).
+        // The file alone counts too: a `hm stop` cut off after making it and
+        // before its request committed still stopped the thread.
+        if work::stop_requested(&self.conn, &attempt.plan_id, &attempt.key)?
+            || attempt.run_dir.join("stop").exists()
+        {
+            work::abandon_attempt(&mut self.conn, thread, "stopped")?;
+            eprintln!("hm work: {thread} is stopped");
+            self.slots.remove(thread);
+            return Ok(());
+        }
         if slot.failures >= MAX_FAILED_EXITS {
             work::abandon_attempt(&mut self.conn, thread, "could not be started")?;
             eprintln!("hm work: {thread} could not be started; its task needs a person");
@@ -328,6 +340,9 @@ impl Supervisor {
                 .arg(&config)
                 .arg("--push-url")
                 .arg(&dest.push_url);
+            if let Some(from) = &a.from_commit {
+                cmd.arg("--from").arg(from);
+            }
             eprintln!("hm work: starting {} at {}", a.thread_id, a.start_commit);
         }
         git::clear_repo_env(&mut cmd);
@@ -510,9 +525,11 @@ impl Supervisor {
     }
 
     /// Run `hm clean` for each task of this plan, in plan order, that is
-    /// `merged`, or `cancelled` with no pull request, whose newest attempt's
-    /// run folder is not yet recorded as cleaned. `hm clean` decides; a
-    /// failure changes nothing and is tried again on the next pass.
+    /// `merged`, or `cancelled` with no pull request: its newest attempt's
+    /// thread, then each earlier attempt's, newest first, as an abandoned
+    /// thread. A thread already recorded as cleaned is skipped on its own.
+    /// `hm clean` decides; a failure changes nothing, does not stop the other
+    /// threads, and is tried again on the next pass.
     fn clean_threads(&mut self) -> Result<()> {
         let plan = plan::load_stored(&self.plan_id, &self.repo)?;
         let owed = work::cleanable(&self.conn, &self.plan_id)?;
@@ -521,23 +538,32 @@ impl Supervisor {
             let Some(c) = owed.iter().find(|o| o.key == task.key) else {
                 continue;
             };
-            let thread = &c.thread;
-            let why = match self.clean_one(&c.run_dir, thread, &c.start_commit, c.merged) {
-                Ok(true) => {
-                    eprintln!("hm work: {thread} is cleaned");
-                    continue;
+            // The newest attempt as its task's state says, then each earlier
+            // one as an abandoned thread: it was never published.
+            let threads = std::iter::once((&c.thread, &c.run_dir, &c.start_commit, c.merged))
+                .chain(
+                    c.earlier
+                        .iter()
+                        .map(|e| (&e.thread, &e.run_dir, &e.start_commit, false)),
+                );
+            for (thread, run_dir, start, merged) in threads {
+                let why = match self.clean_one(run_dir, thread, start, merged) {
+                    Ok(true) => {
+                        eprintln!("hm work: {thread} is cleaned");
+                        continue;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => format!("{e:#}")
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
+                };
+                if before.get(thread) != Some(&why) {
+                    eprintln!("hm work: {thread} is not cleaned: {why}");
                 }
-                Ok(false) => continue,
-                Err(e) => format!("{e:#}")
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .map_or_else(|| "hm clean failed".to_string(), |l| l.trim().to_string()),
-            };
-            if before.get(thread) != Some(&why) {
-                eprintln!("hm work: {thread} is not cleaned: {why}");
+                self.uncleaned.insert(thread.clone(), why);
             }
-            self.uncleaned.insert(thread.clone(), why);
         }
         Ok(())
     }
@@ -624,18 +650,25 @@ impl Supervisor {
             return Ok(true);
         }
         let dest = &approval.destination;
-        let mut start = match fetch(&self.repo, dest) {
-            Ok(start) => start,
-            Err(e) => {
-                let why = format!("{e:#}");
-                eprintln!("hm work: no further task will start: {why}");
-                self.halted = Some(why);
-                return Ok(true);
-            }
+        // A task that has an attempt is continued: it keeps the first
+        // attempt's start commit and parent, and no fetch decides them.
+        let earlier = work::earlier_attempts(&self.conn, &self.plan_id, &task.key)?;
+        let mut start = match &earlier {
+            Some(e) => e.start_commit.clone(),
+            None => match fetch(&self.repo, dest) {
+                Ok(start) => start,
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    eprintln!("hm work: no further task will start: {why}");
+                    self.halted = Some(why);
+                    return Ok(true);
+                }
+            },
         };
         // A needed task with an open pull request is the parent (rule S1).
-        let mut parent = None;
-        if snap.config.work.stack
+        let mut parent = earlier.as_ref().and_then(|e| e.parent_key.as_deref());
+        if earlier.is_none()
+            && snap.config.work.stack
             && let Some(p) = task
                 .needs
                 .iter()
@@ -663,8 +696,33 @@ impl Supervisor {
                 }
             }
         }
+        // A continued task keeps its recorded base and parent, but a parent
+        // whose pull request is still open must pass the normal start rules
+        // again, and at the commit the task is based on.
+        if let (Some(e), Some(p)) = (&earlier, parent)
+            && snap.config.work.stack
+            && rows.iter().any(|r| r.key == p && r.state == "pr_open")
+        {
+            match self.parent_commit(p, dest) {
+                Ok(c) if c == e.start_commit => {}
+                Ok(c) => {
+                    let why = format!(
+                        "{p} is now at {c}, not {}, the start commit",
+                        e.start_commit
+                    );
+                    return Ok(self.stays_planned(task, &why));
+                }
+                Err(why) => return Ok(self.stays_planned(task, &why)),
+            }
+        }
         let thread = work::next_thread_id(&self.conn, &self.plan_id, &task.key)?;
-        let mut refused = self.refusal(snap, rows, task, &start, &thread, parent)?;
+        // A continued task's recorded parent is exempt from the merge-commit
+        // check only while its pull request is open (verified above); once it
+        // is anything else it is checked like any other need.
+        let exempt = parent.filter(|p| {
+            earlier.is_none() || rows.iter().any(|r| r.key == *p && r.state == "pr_open")
+        });
+        let mut refused = self.refusal(snap, rows, task, &start, &thread, exempt)?;
         // A run folder that already exists is not ours.
         let dir = self.run_root.join(&thread);
         if refused.is_none() {
@@ -676,6 +734,32 @@ impl Supervisor {
                 Err(e) => return Err(e).with_context(|| format!("look at {}", dir.display())),
             }
         }
+        // The tip of the newest earlier attempt's branch, which must be built
+        // on the start commit. A task with no starts left is refused when its
+        // attempt is recorded, as before.
+        let mut from_commit = None;
+        if refused.is_none()
+            && let Some(e) = &earlier
+            && e.attempts < snap.config.work.max_starts
+        {
+            let branch = format!("hm/{}", e.newest_thread);
+            let kept = match git::branch_tip(&self.repo, &branch)? {
+                None => Err(format!("branch {branch} does not exist")),
+                Some(tip) if git::is_ancestor(&self.repo, &start, &tip)? => Ok(tip),
+                Some(tip) => Err(format!(
+                    "{branch} is at {tip}, which is not built on {start}"
+                )),
+            };
+            match kept {
+                Ok(tip) => from_commit = Some(tip),
+                Err(why) => {
+                    refused = Some(format!(
+                        "the work of {} cannot be continued: {why}",
+                        e.newest_thread
+                    ));
+                }
+            }
+        }
         if let Some(why) = refused {
             eprintln!("hm work: {} needs a person: {why}", task.key);
             work::needs_person(&mut self.conn, &self.plan_id, &task.key, approval.id, &why)?;
@@ -684,7 +768,7 @@ impl Supervisor {
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
         // The rendered configuration is stored as the text that was hashed.
-        let recorded = work::record_attempt(
+        let recorded = work::record_attempt_from(
             &mut self.conn,
             &NewAttempt {
                 plan_id: &self.plan_id,
@@ -699,6 +783,7 @@ impl Supervisor {
                 max_starts: snap.config.work.max_starts,
                 parent_key: parent,
             },
+            from_commit.as_deref(),
         );
         let attempt = match recorded {
             Ok(a) => a,

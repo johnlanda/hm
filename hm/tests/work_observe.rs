@@ -108,7 +108,7 @@ impl Setup {
             &bin.join("claude"),
             &format!(
                 "t=$(basename \"$(dirname \"$PWD\")\")\necho \"$t\" >> {d}/starts\n\
-                 f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-c-1) f=hold-c;; esac\n\
+                 f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-a-2) f=hold-a2;; *-c-1) f=hold-c;; esac\n\
                  while [ -f {d}/$f ]; do sleep 0.1; done\n\
                  echo \"work $t\" >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
                  printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
@@ -116,10 +116,15 @@ impl Setup {
         );
         script(
             &bin.join("codex"),
-            "while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
-             c=$(git rev-parse HEAD)\n\
-             printf '{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}' \
-             \"$c\" > \"$out\"\n",
+            &format!(
+                "t=$(basename \"$(dirname \"$PWD\")\")\n\
+                 while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+                 c=$(git rev-parse HEAD)\nissues='[]'\n\
+                 case \"$t\" in *-a-1) [ -f {d}/stall-a ] && issues='[{{\"id\":\"i1\",\
+                 \"severity\":\"blocking\",\"scope\":\"task\",\"summary\":\"bad\"}}]';; esac\n\
+                 printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\
+                 \"issues\":%s}}' \"$c\" \"$issues\" > \"$out\"\n"
+            ),
         );
         let gh = root.0.join("gh");
         script(
@@ -2356,4 +2361,341 @@ fn a_cancelled_task_leaves_its_backlog_entries_open() {
     assert!(!w.out.contains("closed backlog entry"), "{}", w.out);
     assert!(s.entry("1").contains("open"));
     assert!(s.entry("2").contains("open"));
+}
+
+impl Setup {
+    fn cont(&self, key: &str) -> Output {
+        self.hm(&["continue", &self.id, key, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap()
+    }
+
+    /// Every row of the tasks and attempts tables.
+    fn rows(&self) -> Vec<String> {
+        let db = approval::open(&self.repo).unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT key || state || IFNULL(reason, '-') || IFNULL(pr_url, '-') FROM tasks ORDER BY key",
+            "SELECT thread_id || IFNULL(outcome, '-') || IFNULL(from_commit, '-') FROM attempts ORDER BY id",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out
+    }
+
+    fn refused_continue(&self, key: &str, says: &str) {
+        let before = self.rows();
+        let o = self.cont(key);
+        assert!(!o.status.success(), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(says), "{err}");
+        assert_eq!(self.rows(), before);
+    }
+}
+
+#[test]
+fn a_task_whose_publish_failed_cannot_be_continued() {
+    let s = Setup::with_config(&[("a", "")], AUTO);
+    script(&s.p("remote.git/hooks/pre-receive"), "exit 1\n");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "approved");
+    let reason = reason.unwrap();
+    assert!(reason.starts_with("publish failed:"), "{reason}");
+    s.refused_continue("a", "a is approved (publish failed:");
+}
+
+#[test]
+fn a_task_whose_pull_request_is_on_another_base_cannot_be_continued() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "release", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "needs_person");
+    s.refused_continue("a", "a is needs_person (pull request");
+}
+
+/// `b` started on the open pull request of `a`, then stalled and was
+/// continued. Returns `a`'s approved commit.
+fn stacked_b_continued() -> (Setup, String) {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("b"), "approved");
+    // b stalls after the fact: its attempt is stalled, its task with a person.
+    let db = approval::open(&s.repo).unwrap();
+    db.execute(
+        "UPDATE attempts SET outcome = 'stalled', approved_commit = NULL WHERE key = 'b'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE tasks SET state = 'needs_person', reason = 'stalled' WHERE key = 'b'",
+        [],
+    )
+    .unwrap();
+    let o = s.cont("b");
+    assert!(o.status.success(), "{o:?}");
+    (s, head)
+}
+
+#[test]
+fn a_parent_merged_between_attempts_is_checked_like_any_merged_need() {
+    let (s, head) = stacked_b_continued();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    let (state, reason, ..) = s.task("b");
+    assert_eq!(state, "needs_person");
+    let reason = reason.unwrap();
+    assert!(
+        reason.contains("does not contain") && reason.contains(&merge),
+        "{reason}"
+    );
+    assert_eq!(attempts_of(&s, "b").len(), 1);
+}
+
+#[test]
+fn a_continued_task_waits_for_its_open_parent_to_pass_the_start_rules_again() {
+    let (s, head) = stacked_b_continued();
+    // The parent's pull request cannot be looked at: the task stays planned
+    // and no start is used.
+    std::fs::write(s.p("fail"), "").unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(w.err.contains("b stays planned"), "{}", w.err);
+    assert_eq!(attempts_of(&s, "b").len(), 1);
+    assert_eq!(s.state("b"), "planned");
+    // The parent is fine again: the second attempt keeps the base and parent.
+    std::fs::remove_file(s.p("fail")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(
+        attempts_of(&s, "b"),
+        [
+            (head.clone(), Some("a".to_string())),
+            (head, Some("a".to_string()))
+        ]
+    );
+    assert_eq!(s.state("b"), "approved");
+}
+
+/// `(worktree exists, local branch exists, cleaned)` of the thread `thread`.
+fn left_of(s: &Setup, thread: &str) -> (bool, bool, bool) {
+    let dir = s.p("runs").join(thread);
+    let run: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("run.json")).unwrap()).unwrap();
+    let cleaned = hm::store::Store::open(dir.join("run.db"))
+        .unwrap()
+        .cleaned(thread)
+        .unwrap()
+        .is_some();
+    (
+        Path::new(run["worktree"].as_str().unwrap()).exists(),
+        !git(&s.repo, &["branch", "--list", &format!("hm/{thread}")]).is_empty(),
+        cleaned,
+    )
+}
+
+impl Setup {
+    fn thread_n(&self, n: u32) -> String {
+        format!("{}-a-{n}", self.id)
+    }
+
+    /// `hm continue` on task a.
+    fn continue_a(&self) {
+        let o = self
+            .hm(&["continue", &self.id, "a", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    /// Task a's first attempt stalls and is continued; the task is `planned`.
+    fn stalled_and_continued(&self) {
+        std::fs::write(self.p("stall-a"), "").unwrap();
+        let w = self.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(self.state("a"), "needs_person");
+        self.continue_a();
+        std::fs::remove_file(self.p("stall-a")).unwrap();
+        assert_eq!(self.state("a"), "planned");
+    }
+
+    /// The second attempt runs and is approved.
+    fn second_attempt_approved(&self) {
+        let w = self.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(self.state("a"), "approved");
+    }
+
+    fn pr_of_second(&self) {
+        let o = self
+            .hm(&["pr", "--run-dir"])
+            .arg(self.p("runs").join(self.thread_n(2)))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    fn first_is_kept(&self) {
+        let (tree, branch, cleaned) = left_of(self, &self.thread_n(1));
+        assert!(tree && branch && !cleaned);
+    }
+}
+
+#[test]
+fn a_merged_task_has_every_attempt_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    s.second_attempt_approved();
+    s.first_is_kept();
+    s.pr_of_second();
+    let second = format!("hm/{}", s.thread_n(2));
+    let head = git(&s.repo, &["rev-parse", &second]);
+    git(
+        &s.repo,
+        &["merge", "-q", "--no-ff", "-m", "merge a", &second],
+    );
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let merge = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.view("MERGED", "main", &head, Some(&merge));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    for n in [1, 2] {
+        assert_eq!(left_of(&s, &s.thread_n(n)), (false, false, true), "{n}");
+    }
+    assert!(!w.err.contains("not cleaned"), "{}", w.err);
+}
+
+#[test]
+fn a_finally_cancelled_task_has_every_attempt_cleaned() {
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    s.second_attempt_approved();
+    let o = s
+        .hm(&["cancel", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.state("a"), "cancelled");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    for n in [1, 2] {
+        assert_eq!(left_of(&s, &s.thread_n(n)), (false, false, true), "{n}");
+    }
+    // Nothing is left to do on the next run.
+    assert!(s.work().ok);
+}
+
+#[test]
+fn an_earlier_attempt_is_kept_while_the_task_is_not_finished() {
+    // planned after a continue
+    let s = Setup::with_plan(&[("a", "")]);
+    s.stalled_and_continued();
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "planned");
+    s.first_is_kept();
+    let o = s.hm(&["release", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+
+    // running
+    std::fs::write(s.p("hold-a2"), "").unwrap();
+    let mut child = s.spawn_work();
+    s.wait_until("second attempt did not start", || {
+        s.started().contains(&s.thread_n(2))
+    });
+    assert_eq!(s.state("a"), "running");
+    s.first_is_kept();
+    // While the second attempt is held, no cleanup pass may select the task.
+    let conn = approval::open(&s.repo).unwrap();
+    let owed = hm::work::cleanable(&conn, &s.id).unwrap();
+    assert!(owed.iter().all(|c| c.key != "a"));
+    std::fs::remove_file(s.p("hold-a2")).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    // approved
+    assert_eq!(s.state("a"), "approved");
+    s.first_is_kept();
+
+    // pr_open
+    s.pr_of_second();
+    let head = git(&s.repo, &["rev-parse", &format!("hm/{}", s.thread_n(2))]);
+    s.view("OPEN", "main", &head, None);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    s.first_is_kept();
+}
+
+#[test]
+fn a_thread_approved_before_hm_work_sees_the_stop_is_held_for_hm_pr() {
+    let s = Setup::with_config(&[("a", ""), ("b", "a")], AUTO);
+    // Thread a is held before it commits; the supervisor goes away, and the
+    // thread finishes alone.
+    std::fs::write(s.p("hold-a"), "").unwrap();
+    let mut child = s.spawn_work();
+    s.wait_until("a did not start", || s.started().contains(&s.thread("a")));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(s.p("hold-a")).unwrap();
+    let log = s.run_dir("a").join("supervisor.log");
+    s.wait_until("a did not finish", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("outcome:"))
+    });
+    // Still running as far as the work database knows: the stop arrives first.
+    assert_eq!(s.state("a"), "running");
+    let o = s
+        .hm(&["stop", &s.id, "a", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let held = "stopped after approval: publish with hm pr";
+    assert_eq!(
+        s.task("a"),
+        ("approved".into(), Some(held.into()), None, None)
+    );
+    // publish.auto is on and did not publish it.
+    assert_eq!(s.creates(), 0);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.creates(), 0);
+    assert_eq!(s.state("a"), "approved");
+    let queue = s.hm(&["queue", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&queue.stdout).contains(&format!("a  approved  {held}")),
+        "{queue:?}"
+    );
+
+    // A person publishes it by hand, which clears the reason.
+    let o = s.by_hand("pr", "a");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().next(), Some(URL));
+    assert_eq!(
+        s.task("a"),
+        ("pr_open".into(), None, Some(URL.into()), None)
+    );
+    assert_eq!(s.creates(), 1);
 }

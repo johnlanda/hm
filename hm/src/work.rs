@@ -40,7 +40,13 @@ CREATE TABLE IF NOT EXISTS attempts (
     created_at      INTEGER NOT NULL,
     task_hash       TEXT,
     parent_key      TEXT,
+    from_commit     TEXT,
     UNIQUE (plan_id, key, number)
+);
+CREATE TABLE IF NOT EXISTS stop_requests (
+    plan_id TEXT NOT NULL,
+    key     TEXT NOT NULL,
+    PRIMARY KEY (plan_id, key)
 );
 ";
 
@@ -68,6 +74,13 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has(&tx, "parent_key")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN parent_key TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if !has(conn, "from_commit")? {
+        let tx = immediate(conn)?;
+        if !has(&tx, "from_commit")? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN from_commit TEXT")?;
         }
         tx.commit()?;
     }
@@ -159,6 +172,9 @@ pub struct Attempt {
     pub approval_id: i64,
     /// The key of the task of the same plan this attempt was started on.
     pub parent_key: Option<String>,
+    /// The commit a continued attempt's worktree starts at; null for a first
+    /// attempt and for one recorded before the column existed.
+    pub from_commit: Option<String>,
 }
 
 /// A task's stored state.
@@ -342,11 +358,108 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
         "UPDATE tasks SET state = 'needs_person', reason = ?3 WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key, reason],
     )?;
+    clear_stop(&tx, &plan_id, &key)?;
+    Ok(tx.commit()?)
+}
+
+/// Whether `table` exists; a database from before a table was added has none.
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
+/// A task's stored state, `None` for one with no row. Reads only, so it works
+/// on a read-only connection and on a database with no `tasks` table.
+pub fn stored_state(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<String>> {
+    if !has_table(conn, "tasks")? {
+        return Ok(None);
+    }
+    task_state_of(conn, plan_id, key)
+}
+
+/// Whether a stop is requested for a task. Reads only; a database from before
+/// the table existed has no request.
+pub fn stop_requested(conn: &Connection, plan_id: &str, key: &str) -> Result<bool> {
+    if !has_table(conn, "stop_requests")? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stop_requests WHERE plan_id = ?1 AND key = ?2)",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?)
+}
+
+/// Remove a task's stop request, and say whether there was one.
+fn clear_stop(tx: &Transaction, plan_id: &str, key: &str) -> Result<bool> {
+    if !has_table(tx, "stop_requests")? {
+        return Ok(false);
+    }
+    let n = tx.execute(
+        "DELETE FROM stop_requests WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+    )?;
+    Ok(n > 0)
+}
+
+/// Ask a running task's thread to stop: record the request and create the
+/// empty file `stop` in the run folder of the task's open attempt, in one
+/// transaction, so a failed file leaves no request. Repeating it changes
+/// nothing. Any other state is refused. The engine stops on the file; this
+/// signals no process.
+pub fn request_stop(conn: &mut Connection, plan_id: &str, key: &str) -> Result<()> {
+    let tx = immediate(conn)?;
+    match task_state(&tx, plan_id, key)?.as_deref() {
+        Some("running") => {}
+        Some(s) => bail!("{key} is {s}, not running"),
+        // One with no row yet has not been run, which is `planned`.
+        None => bail!("{key} is planned, not running"),
+    }
+    let dir: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT run_dir FROM attempts WHERE plan_id = ?1 AND key = ?2 AND outcome IS NULL
+             ORDER BY number DESC LIMIT 1",
+            params![plan_id, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(dir) = dir else {
+        bail!("{key} is running but has no open attempt");
+    };
+    let dir = PathBuf::from(OsString::from_vec(dir));
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stop_requests (
+             plan_id TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (plan_id, key))",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO stop_requests (plan_id, key) VALUES (?1, ?2)",
+        params![plan_id, key],
+    )?;
+    let file = dir.join("stop");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&file)
+        .map_err(|e| anyhow!("cannot create {}: {e}", file.display()))?;
     Ok(tx.commit()?)
 }
 
 /// Record a started attempt and set its task to running, or change nothing.
 pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> {
+    record_attempt_from(conn, a, None)
+}
+
+/// `record_attempt` for an attempt that continues earlier work: its worktree
+/// starts at `from_commit`.
+pub fn record_attempt_from(
+    conn: &mut Connection,
+    a: &NewAttempt,
+    from_commit: Option<&str>,
+) -> Result<Attempt> {
     let tx = immediate(conn)?;
     // Under the write lock, so a hold made while the start was prepared
     // (the fetch, say) still stops it.
@@ -386,8 +499,8 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
     tx.execute(
         "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
              task_text, config_text, publish_json, approval_id, created_at, task_hash,
-             parent_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             parent_key, from_commit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             a.plan_id,
             a.key,
@@ -401,13 +514,15 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
             a.approval_id,
             system_clock(),
             a.task_hash,
-            a.parent_key
+            a.parent_key,
+            from_commit
         ],
     )?;
     tx.execute(
         "UPDATE tasks SET state = 'running', reason = NULL WHERE plan_id = ?1 AND key = ?2",
         params![a.plan_id, a.key],
     )?;
+    clear_stop(&tx, a.plan_id, a.key)?;
     tx.commit()?;
     Ok(Attempt {
         plan_id: a.plan_id.to_string(),
@@ -422,8 +537,12 @@ pub fn record_attempt(conn: &mut Connection, a: &NewAttempt) -> Result<Attempt> 
         publish_json: a.publish_json.to_string(),
         approval_id: a.approval_id,
         parent_key: a.parent_key.map(str::to_string),
+        from_commit: from_commit.map(str::to_string),
     })
 }
+
+/// The reason of a task approved while a stop was requested.
+pub const STOPPED_AFTER_APPROVAL: &str = "stopped after approval: publish with hm pr";
 
 /// Record a thread's outcome and move its task. Repeating the same call is
 /// fine; a different outcome for a finished attempt is refused.
@@ -458,7 +577,11 @@ pub fn finish_attempt(
         "UPDATE attempts SET outcome = ?2, approved_commit = ?3 WHERE thread_id = ?1",
         params![thread, outcome.name(), approved_commit],
     )?;
+    // A stop that arrived before the approval took effect holds the approved
+    // change for a person instead of letting it be published.
+    let stopped = clear_stop(&tx, &plan_id, &key)?;
     let (state, reason) = match outcome {
+        Outcome::Approved if stopped => ("approved", Some(STOPPED_AFTER_APPROVAL)),
         Outcome::Approved => ("approved", None),
         Outcome::Stalled => ("needs_person", Some("stalled")),
     };
@@ -473,7 +596,7 @@ pub fn finish_attempt(
 pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
     let mut stmt = conn.prepare(
         "SELECT plan_id, key, number, thread_id, run_dir, start_commit, task_text,
-                config_text, publish_json, approval_id, task_hash, parent_key FROM attempts
+                config_text, publish_json, approval_id, task_hash, parent_key, from_commit FROM attempts
          WHERE outcome IS NULL ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -490,9 +613,112 @@ pub fn open_attempts(conn: &Connection) -> Result<Vec<Attempt>> {
             approval_id: r.get(9)?,
             task_hash: r.get(10)?,
             parent_key: r.get(11)?,
+            from_commit: r.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What a task's earlier attempts say a new one starts from: the first
+/// attempt's `start_commit` and `parent_key`, and the thread of the newest
+/// attempt.
+pub struct Earlier {
+    pub start_commit: String,
+    pub parent_key: Option<String>,
+    pub newest_thread: String,
+    /// How many attempts the task has.
+    pub attempts: i64,
+}
+
+/// `None` for a task with no attempt.
+pub fn earlier_attempts(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<Earlier>> {
+    let first: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT start_commit, parent_key FROM attempts
+             WHERE plan_id = ?1 AND key = ?2 ORDER BY number LIMIT 1",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((start_commit, parent_key)) = first else {
+        return Ok(None);
+    };
+    let (newest_thread, attempts) = conn.query_row(
+        "SELECT thread_id, (SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2)
+         FROM attempts WHERE plan_id = ?1 AND key = ?2 ORDER BY number DESC LIMIT 1",
+        params![plan_id, key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Some(Earlier {
+        start_commit,
+        parent_key,
+        newest_thread,
+        attempts,
+    }))
+}
+
+/// Return a task that stalled to `planned`, keeping its attempts, and give
+/// the thread of its newest attempt; or change nothing and say why not.
+/// `approval_id` is the approval that verified; a newer one refuses.
+pub fn continue_task(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    approval_id: i64,
+    max_starts: i64,
+) -> Result<String> {
+    let tx = immediate(conn)?;
+    let newest: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+        params![plan_id],
+        |r| r.get(0),
+    )?;
+    if newest != Some(approval_id) {
+        bail!("approval {approval_id} is not the newest approval of {plan_id}");
+    }
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // The caller knows `key` is a task of the plan; one with no row yet has
+    // not been run, which is `planned`.
+    let (state, reason) = row.unwrap_or(("planned".to_string(), None));
+    if state != "needs_person" || !matches!(reason.as_deref(), Some("stalled" | "stopped")) {
+        match reason {
+            Some(r) => bail!("{key} is {state} ({r}), which cannot be continued"),
+            None => bail!("{key} is {state}, which cannot be continued"),
+        }
+    }
+    let used: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+        |r| r.get(0),
+    )?;
+    if used >= max_starts {
+        bail!("{key} has used its {used} starts");
+    }
+    let last: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT thread_id, outcome FROM attempts WHERE plan_id = ?1 AND key = ?2
+             ORDER BY number DESC LIMIT 1",
+            params![plan_id, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let thread = match last {
+        Some((thread, Some(o))) if o == "stalled" => thread,
+        Some((thread, _)) => bail!("the newest attempt of {key}, {thread}, did not stall"),
+        None => bail!("{key} has no attempt to continue"),
+    };
+    tx.execute(
+        "UPDATE tasks SET state = 'planned', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, key],
+    )?;
+    tx.commit()?;
+    Ok(thread)
 }
 
 /// A task that has an approved attempt and is at or past `approved`, with what
@@ -589,15 +815,43 @@ pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
             thread: r.get(2)?,
             run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
             start_commit: r.get(4)?,
+            earlier: Vec::new(),
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut out: Vec<Cleanable> = rows.collect::<rusqlite::Result<_>>()?;
+    let mut older = conn.prepare(
+        "SELECT a.thread_id, a.run_dir, a.start_commit FROM attempts a
+         WHERE a.plan_id = ?1 AND a.key = ?2
+           AND a.number < (SELECT MAX(b.number) FROM attempts b
+                           WHERE b.plan_id = a.plan_id AND b.key = a.key)
+         ORDER BY a.number DESC",
+    )?;
+    for c in &mut out {
+        let rows = older.query_map(params![plan_id, c.key], |r| {
+            Ok(EarlierAttempt {
+                thread: r.get(0)?,
+                run_dir: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                start_commit: r.get(2)?,
+            })
+        })?;
+        c.earlier = rows.collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(out)
 }
 
-/// A task whose thread `hm work` may clean, with its newest attempt.
+/// A task whose thread `hm work` may clean, with its newest attempt and the
+/// attempts before it, newest first.
 pub struct Cleanable {
     pub key: String,
     pub merged: bool,
+    pub thread: String,
+    pub run_dir: PathBuf,
+    pub start_commit: String,
+    pub earlier: Vec<EarlierAttempt>,
+}
+
+/// An attempt before the newest of a task that is finished.
+pub struct EarlierAttempt {
     pub thread: String,
     pub run_dir: PathBuf,
     pub start_commit: String,
@@ -1991,5 +2245,262 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].parent_key.as_deref(), Some("up"));
         assert_eq!(seen[0].start_commit, "abc");
+    }
+
+    /// Every row of both tables, to compare before and after a refusal.
+    fn rows(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT key || state || IFNULL(reason, '-') FROM tasks ORDER BY key",
+            "SELECT thread_id || IFNULL(outcome, '-') || IFNULL(from_commit, '-') FROM attempts ORDER BY id",
+        ] {
+            let mut stmt = c.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out
+    }
+
+    /// Task `a` with `n` attempts, the last one with `outcome`, and its task
+    /// `needs_person` with `reason`.
+    fn stalled(n: i64, outcome: &str, reason: &str) -> (Connection, i64) {
+        let (mut c, _, id) = setup();
+        for i in 1..=n {
+            record_attempt(&mut c, &new("a", id, 9)).unwrap();
+            let o = if i == n { outcome } else { "stalled" };
+            c.execute(
+                "UPDATE attempts SET outcome = ?1 WHERE number = ?2",
+                params![o, i],
+            )
+            .unwrap();
+            c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'a'", [])
+                .unwrap();
+        }
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', reason = ?1 WHERE key = 'a'",
+            params![reason],
+        )
+        .unwrap();
+        (c, id)
+    }
+
+    fn refused(mut c: Connection, id: i64, key: &str, max: i64, says: &str) {
+        let before = rows(&c);
+        let e = continue_task(&mut c, "p3", key, id, max).unwrap_err();
+        assert!(format!("{e:#}").contains(says), "{e:#}");
+        assert_eq!(rows(&c), before);
+    }
+
+    #[test]
+    fn a_stalled_or_stopped_task_continues_and_keeps_its_attempts() {
+        for reason in ["stalled", "stopped"] {
+            let (mut c, id) = stalled(1, "stalled", reason);
+            let thread = continue_task(&mut c, "p3", "a", id, 2).unwrap();
+            assert_eq!(thread, "p3-a-1");
+            assert_eq!(state(&c, "a"), ("planned".into(), None));
+            assert_eq!(attempts(&c), 1);
+        }
+    }
+
+    #[test]
+    fn continue_refuses_a_task_in_another_state_and_changes_nothing() {
+        for s in ["planned", "running", "approved", "pr_open", "cancelled"] {
+            let (c, id) = stalled(1, "stalled", "stalled");
+            c.execute(
+                "UPDATE tasks SET state = ?1, reason = NULL WHERE key = 'a'",
+                params![s],
+            )
+            .unwrap();
+            refused(
+                c,
+                id,
+                "a",
+                2,
+                &format!("a is {s}, which cannot be continued"),
+            );
+        }
+        // A task with no row yet is planned, and no row is made for it.
+        let mut c = conn();
+        let id = approve(&c, "p3");
+        let e = continue_task(&mut c, "p3", "a", id, 2).unwrap_err();
+        assert!(format!("{e:#}").contains("a is planned, which cannot be continued"));
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn continue_refuses_another_reason_and_changes_nothing() {
+        for reason in [
+            "approved commit changes protected paths: .hm/x",
+            "could not be started",
+            "pull request https://x/pull/1 is CLOSED",
+            "pull request https://x/pull/1: its base branch is release, not main",
+            "pull request https://x/pull/1: it is in org/other, not org/repo",
+        ] {
+            let (c, id) = stalled(1, "stalled", reason);
+            let says = format!("a is needs_person ({reason}), which cannot be continued");
+            refused(c, id, "a", 2, &says);
+        }
+        // A failed publish leaves the task `approved` with the reason.
+        let reason = "publish failed: push was rejected";
+        let (c, id) = stalled(1, "approved", "stalled");
+        c.execute(
+            "UPDATE tasks SET state = 'approved', reason = ?1 WHERE key = 'a'",
+            params![reason],
+        )
+        .unwrap();
+        let says = format!("a is approved ({reason}), which cannot be continued");
+        refused(c, id, "a", 2, &says);
+    }
+
+    #[test]
+    fn continue_refuses_a_task_with_no_starts_left_and_changes_nothing() {
+        let (c, id) = stalled(2, "stalled", "stalled");
+        refused(c, id, "a", 2, "a has used its 2 starts");
+    }
+
+    #[test]
+    fn continue_refuses_when_the_newest_attempt_did_not_stall_and_changes_nothing() {
+        let (c, id) = stalled(1, "approved", "stalled");
+        refused(c, id, "a", 2, "did not stall");
+    }
+
+    #[test]
+    fn continue_refuses_an_approval_that_is_not_the_newest_and_changes_nothing() {
+        let (c, id) = stalled(1, "stalled", "stalled");
+        approve(&c, "p3");
+        refused(c, id, "a", 2, "is not the newest approval");
+    }
+
+    #[test]
+    fn a_database_from_before_from_commit_reads_it_as_absent() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, task_hash TEXT, parent_key TEXT);",
+        )
+        .unwrap();
+        c.execute("INSERT INTO attempts (plan_id, key) VALUES ('p', 'k')", [])
+            .unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let row: (String, Option<String>) = c
+            .query_row("SELECT key, from_commit FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("k".to_string(), None));
+    }
+
+    /// A temporary run root, and task `a` running with an open attempt whose
+    /// run folder exists.
+    fn running(name: &str) -> (Connection, PathBuf, Attempt) {
+        let root = std::env::temp_dir().join(format!("hm-stop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut c, _, id) = setup();
+        let mut n = new("a", id, 3);
+        n.run_root = &root;
+        let at = record_attempt(&mut c, &n).unwrap();
+        std::fs::create_dir_all(&at.run_dir).unwrap();
+        (c, root, at)
+    }
+
+    fn requests(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM stop_requests", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stop_is_recorded_for_a_running_task_and_repeating_it_is_harmless() {
+        let (mut c, root, at) = running("rec");
+        assert!(!stop_requested(&c, "p3", "a").unwrap());
+        request_stop(&mut c, "p3", "a").unwrap();
+        assert!(stop_requested(&c, "p3", "a").unwrap());
+        assert!(!stop_requested(&c, "p3", "b").unwrap());
+        let file = at.run_dir.join("stop");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        request_stop(&mut c, "p3", "a").unwrap();
+        assert_eq!(requests(&c), 1);
+        assert!(file.is_file());
+        assert_eq!(state(&c, "a"), ("running".to_string(), None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_is_refused_without_a_change_unless_the_task_is_running() {
+        for other in [
+            "planned",
+            "approved",
+            "pushing",
+            "pr_open",
+            "merged",
+            "needs_person",
+            "cancelling",
+            "cancelled",
+        ] {
+            let (mut c, root, at) = running(other);
+            c.execute(
+                "UPDATE tasks SET state = ?1 WHERE plan_id = 'p3' AND key = 'a'",
+                params![other],
+            )
+            .unwrap();
+            let e = request_stop(&mut c, "p3", "a").unwrap_err();
+            assert_eq!(e.to_string(), format!("a is {other}, not running"));
+            assert_eq!(requests(&c), 0, "{other}");
+            assert!(!at.run_dir.join("stop").exists(), "{other}");
+            assert_eq!(state(&c, "a"), (other.to_string(), None));
+            let _ = std::fs::remove_dir_all(root);
+        }
+        // A task that was never started is planned; an unknown one is refused.
+        let (mut c, _, _) = setup();
+        let e = request_stop(&mut c, "p3", "b").unwrap_err();
+        assert_eq!(e.to_string(), "b is planned, not running");
+        assert!(request_stop(&mut c, "p3", "zz").is_err());
+        assert_eq!(requests(&c), 0);
+    }
+
+    #[test]
+    fn a_stop_that_cannot_make_its_file_leaves_no_request() {
+        let (mut c, root, at) = running("nofile");
+        std::fs::remove_dir_all(&at.run_dir).unwrap();
+        assert!(request_stop(&mut c, "p3", "a").is_err());
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_database_from_before_stop_requests_reads_as_no_request() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(!stop_requested(&c, "p3", "a").unwrap());
+    }
+
+    #[test]
+    fn an_approval_after_a_stop_is_held_and_a_stall_clears_the_request() {
+        let (mut c, root, at) = running("held");
+        request_stop(&mut c, "p3", "a").unwrap();
+        finish_attempt(&mut c, &at.thread_id, Outcome::Approved, Some("abc")).unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            (
+                "approved".to_string(),
+                Some(STOPPED_AFTER_APPROVAL.to_string())
+            )
+        );
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (mut c, root, at) = running("stalled");
+        request_stop(&mut c, "p3", "a").unwrap();
+        abandon_attempt(&mut c, &at.thread_id, "stopped").unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            ("needs_person".to_string(), Some("stopped".to_string()))
+        );
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

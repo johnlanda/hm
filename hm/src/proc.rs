@@ -4,6 +4,7 @@
 //! so every child is killed when its limit passes.
 
 use std::io::{ErrorKind, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -61,7 +62,27 @@ pub fn run_watched(cmd: Command, limit: Duration) -> Result<Finished> {
 
 /// `run`, also killing the child when `stop` exists. The file is looked for
 /// every 50 ms.
-pub fn run_stoppable(mut cmd: Command, limit: Duration, stop: Option<&Path>) -> Result<Finished> {
+pub fn run_stoppable(cmd: Command, limit: Duration, stop: Option<&Path>) -> Result<Finished> {
+    run_inner(cmd, limit, stop, false)
+}
+
+/// `run`, with the child in its own process group; at the limit the whole
+/// group is killed (SIGKILL, no grace) before the child is waited for, so a
+/// process the child started does not outlive the call. A process that leaves
+/// the group on purpose is not chased.
+pub fn run_group(cmd: Command, limit: Duration) -> Result<Finished> {
+    run_inner(cmd, limit, None, true)
+}
+
+fn run_inner(
+    mut cmd: Command,
+    limit: Duration,
+    stop: Option<&Path>,
+    group: bool,
+) -> Result<Finished> {
+    if group {
+        cmd.process_group(0);
+    }
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
         .stdin(Stdio::null())
@@ -90,6 +111,10 @@ pub fn run_stoppable(mut cmd: Command, limit: Duration, stop: Option<&Path>) -> 
         }
         if started.elapsed() >= limit {
             timed_out = true;
+            if group {
+                let pgid = format!("-{}", child.id());
+                let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+            }
             let _ = child.kill();
             break child.wait()?;
         }
@@ -254,6 +279,32 @@ mod tests {
             .parse()
             .expect("pre-timeout output was kept");
         let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+
+    #[test]
+    fn run_group_kills_a_grandchild_at_the_limit() {
+        let done = run_group(sh("sleep 30 & echo $!; wait"), Duration::from_secs(1)).unwrap();
+        assert!(done.timed_out);
+        let pid = done.stdout.trim().to_string();
+        assert!(pid.parse::<u32>().is_ok(), "stdout {:?}", done.stdout);
+        let mut gone = false;
+        for _ in 0..40 {
+            let alive = Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !gone {
+            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        }
+        assert!(gone, "pid {pid} still exists");
     }
 
     #[test]

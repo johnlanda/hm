@@ -1199,6 +1199,15 @@ fn open_base(
     }
 }
 
+/// A `merged` task whose newest approved attempt's thread is recorded as
+/// cleaned, or whose run folder no longer exists, has nothing left to observe.
+/// A run database that cannot be read does not count as cleaned.
+fn settled(t: &work::Observed) -> bool {
+    t.state == "merged"
+        && (!t.run_dir.exists()
+            || crate::queue::thread_cleaned(&t.run_dir, &t.thread_id) == Some(true))
+}
+
 /// Look at the pull request of every task of every plan in the database and
 /// move the task to what GitHub shows. `hm work` only observes, except that it
 /// closes the pull request of a `cancelling` task: a person runs `hm pr` and
@@ -1239,6 +1248,9 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let visits: Vec<(usize, work::Observed)> =
         order.into_iter().map(|i| (i, tasks[i].clone())).collect();
     for (i, mut t) in visits {
+        if settled(&t) {
+            continue;
+        }
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {

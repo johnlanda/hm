@@ -103,7 +103,7 @@ fn open_read_only(path: &Path) -> Result<Connection> {
 
 /// Whether the run database records the thread as cleaned; `None` when it
 /// cannot be read.
-fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
+pub(crate) fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
     let db = dir.join("run.db");
     if !db.is_file() {
         return None;

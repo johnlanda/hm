@@ -182,10 +182,6 @@ pub struct PrOptions<'a> {
     pub stack_base: Option<&'a str>,
 }
 
-/// The ref `hm work` fetches the destination into.
-const FETCH_REF: &str = "refs/hm/work-fetch";
-const FETCH_LIMIT: Duration = Duration::from_secs(300);
-
 /// What a run's pull request is based on.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackBase {
@@ -249,38 +245,9 @@ pub fn stack_base(
     }
 }
 
-/// Fetch the destination's branch into `refs/hm/work-fetch` and return its tip.
+/// Fetch the destination's branch into its own ref (`git::fetch_ref`) and return its tip.
 fn fetch_tip(repo: &Path, dest: &Destination) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-        ])
-        .arg(&dest.push_url)
-        .arg(format!("+refs/heads/{}:{FETCH_REF}", dest.branch));
-    git::clear_repo_env(&mut cmd);
-    let done =
-        proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {}", dest.push_url))?;
-    if !done.success() {
-        bail!(
-            "cannot fetch branch {} from {}: {}",
-            dest.branch,
-            dest.push_url,
-            done.stderr.trim()
-        );
-    }
-    git::resolve(repo, FETCH_REF)?.ok_or_else(|| {
-        anyhow!(
-            "fetching {} from {} gave no commit",
-            dest.branch,
-            dest.push_url
-        )
-    })
+    git::fetch_destination(repo, &dest.push_url, &dest.branch)
 }
 
 fn cfg_str<'a>(cfg: &'a Value, name: &str) -> Result<&'a str> {

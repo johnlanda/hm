@@ -41,14 +41,11 @@ const TICK: Duration = Duration::from_millis(50);
 /// Exits without an outcome that an attempt may have in one process before
 /// its task goes to a person.
 const MAX_FAILED_EXITS: u32 = 2;
-const FETCH_LIMIT: Duration = Duration::from_secs(300);
 const GH_LIMIT: Duration = Duration::from_secs(60);
 /// How long one `hm pr` run by the supervisor may take.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
 /// How long one `hm clean` run by the supervisor may take.
 const CLEAN_LIMIT: Duration = Duration::from_secs(120);
-/// Where a fetch lands: a ref only the supervisor writes.
-const FETCH_REF: &str = "refs/hm/work-fetch";
 
 /// The exclusive lock on `hm/work.lock`, held until the process ends. The
 /// operating system drops it however the process ends.
@@ -1199,6 +1196,15 @@ fn open_base(
     }
 }
 
+/// A `merged` task whose newest approved attempt's thread is recorded as
+/// cleaned, or whose run folder no longer exists, has nothing left to observe.
+/// A run database that cannot be read does not count as cleaned.
+fn settled(t: &work::Observed) -> bool {
+    t.state == "merged"
+        && (!t.run_dir.exists()
+            || crate::queue::thread_cleaned(&t.run_dir, &t.thread_id) == Some(true))
+}
+
 /// Look at the pull request of every task of every plan in the database and
 /// move the task to what GitHub shows. `hm work` only observes, except that it
 /// closes the pull request of a `cancelling` task: a person runs `hm pr` and
@@ -1239,6 +1245,9 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let visits: Vec<(usize, work::Observed)> =
         order.into_iter().map(|i| (i, tasks[i].clone())).collect();
     for (i, mut t) in visits {
+        if settled(&t) {
+            continue;
+        }
         let dest: Destination = match serde_json::from_str(&t.publish_json) {
             Ok(d) => d,
             Err(e) => {
@@ -1789,36 +1798,7 @@ fn default_run_root(repo: &Path) -> Result<PathBuf> {
 /// Fetch the destination's branch from its recorded push address and return
 /// the exact commit it points at.
 fn fetch(repo: &Path, dest: &Destination) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-        ])
-        .arg(&dest.push_url)
-        .arg(format!("+refs/heads/{}:{FETCH_REF}", dest.branch));
-    git::clear_repo_env(&mut cmd);
-    let done =
-        proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {}", dest.push_url))?;
-    if !done.success() {
-        bail!(
-            "cannot fetch branch {} from {}: {}",
-            dest.branch,
-            dest.push_url,
-            done.stderr.trim()
-        );
-    }
-    git::resolve(repo, FETCH_REF)?.ok_or_else(|| {
-        anyhow!(
-            "fetching {} from {} gave no commit",
-            dest.branch,
-            dest.push_url
-        )
-    })
+    git::fetch_destination(repo, &dest.push_url, &dest.branch)
 }
 
 #[cfg(test)]

@@ -260,6 +260,46 @@ pub fn create_branch(repo: &Path, branch: &str, commit: &str) -> Result<()> {
     Ok(())
 }
 
+const FETCH_LIMIT: Duration = Duration::from_secs(300);
+
+/// The ref a destination is fetched into: `refs/hm/fetch/<hex>`, the hex
+/// digest of the push URL and the branch only, so that every process that
+/// fetches the same destination writes the same ref and different
+/// destinations never share one.
+pub fn fetch_ref(push_url: &str, branch: &str) -> Result<String> {
+    // A NUL cannot occur in either, so the pair is unambiguous.
+    let digest = hash_bytes_sha1(format!("{push_url}\0{branch}").as_bytes())?;
+    Ok(format!("refs/hm/fetch/{digest}"))
+}
+
+/// Fetch the destination's branch from its recorded push address into its own
+/// ref and return the exact commit it points at.
+pub fn fetch_destination(repo: &Path, push_url: &str, branch: &str) -> Result<String> {
+    let fetch_ref = fetch_ref(push_url, branch)?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+        ])
+        .arg(push_url)
+        .arg(format!("+refs/heads/{branch}:{fetch_ref}"));
+    clear_repo_env(&mut cmd);
+    let done = proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {push_url}"))?;
+    if !done.success() {
+        bail!(
+            "cannot fetch branch {branch} from {push_url}: {}",
+            done.stderr.trim()
+        );
+    }
+    resolve(repo, &fetch_ref)?
+        .ok_or_else(|| anyhow::anyhow!("fetching {branch} from {push_url} gave no commit"))
+}
+
 /// Add a worktree for an existing branch. With `force`, Git accepts a
 /// registered worktree whose directory is gone.
 pub fn add_worktree(repo: &Path, worktree: &Path, branch: &str, force: bool) -> Result<()> {
@@ -292,4 +332,72 @@ pub fn create_worktree(repo: &Path, worktree: &Path, branch: &str, base: &str) -
     create_branch(repo, branch, &base_commit)?;
     add_worktree(repo, worktree, branch, false)?;
     Ok(base_commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        git_ok(dir, args).unwrap()
+    }
+
+    #[test]
+    fn fetch_ref_depends_only_on_url_and_branch() {
+        let a = fetch_ref("/r/one", "main").unwrap();
+        assert!(a.starts_with("refs/hm/fetch/"));
+        assert_eq!(a, fetch_ref("/r/one", "main").unwrap());
+        assert_ne!(a, fetch_ref("/r/one", "dev").unwrap());
+        assert_ne!(a, fetch_ref("/r/two", "main").unwrap());
+        assert_ne!(a, fetch_ref("/r/onem", "ain").unwrap());
+    }
+
+    #[test]
+    fn two_destinations_keep_their_own_tips_in_either_order() {
+        let root = std::env::temp_dir().join(format!("hm-git-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut urls = Vec::new();
+        let mut tips = Vec::new();
+        for n in ["a", "b"] {
+            let d = root.join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            run(&d, &["init", "-q", "-b", "main"]);
+            run(
+                &d,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    n,
+                ],
+            );
+            tips.push(run(&d, &["rev-parse", "HEAD"]));
+            urls.push(d.to_str().unwrap().to_string());
+        }
+        assert_ne!(tips[0], tips[1]);
+        let local = root.join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        run(&local, &["init", "-q", "-b", "main"]);
+        for order in [[0, 1], [1, 0]] {
+            for i in order {
+                assert_eq!(
+                    fetch_destination(&local, &urls[i], "main").unwrap(),
+                    tips[i]
+                );
+            }
+            for i in 0..2 {
+                let r = fetch_ref(&urls[i], "main").unwrap();
+                assert_eq!(resolve(&local, &r).unwrap().as_deref(), Some(&*tips[i]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -2886,3 +2886,75 @@ fn a_failing_second_fetch_leaves_the_task_as_it_is() {
     assert_eq!(s.task("b").1, None);
     assert!(!w.err.contains("b of"), "{}", w.err);
 }
+
+/// Tasks a (reported merged and recorded so by `hm work`, its thread not
+/// cleaned) and b (pull request open).
+fn merged_a_open_b() -> Setup {
+    let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
+    s.push_on_view(1, "a");
+    s.reported_merged(1, "a", "main");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged");
+    assert_eq!(s.state("b"), "pr_open");
+    s
+}
+
+impl Setup {
+    /// Record the thread of task `key` as cleaned, as a person would.
+    fn clean_by_hand(&self, key: &str) {
+        let o = self
+            .hm(&["clean", "--keep-remote", "--run-dir"])
+            .arg(self.run_dir(key))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+}
+
+#[test]
+fn a_merged_task_whose_thread_is_cleaned_is_not_looked_up() {
+    let s = merged_a_open_b();
+    s.clean_by_hand("a");
+    std::fs::remove_file(s.p("calls")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(s.views_of(2) >= 1);
+    assert_eq!(s.views_of(1), 0);
+    assert_eq!(s.state("a"), "merged");
+}
+
+#[test]
+fn a_merged_task_whose_run_folder_was_deleted_is_not_looked_up() {
+    let s = merged_a_open_b();
+    std::fs::remove_dir_all(s.run_dir("a")).unwrap();
+    std::fs::remove_file(s.p("calls")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(s.views_of(2) >= 1);
+    assert_eq!(s.views_of(1), 0);
+    assert_eq!(s.state("a"), "merged");
+}
+
+#[test]
+fn a_merged_task_whose_thread_is_not_cleaned_is_still_looked_up() {
+    let s = merged_a_open_b();
+    std::fs::remove_file(s.p("calls")).unwrap();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(s.views_of(1) >= 1);
+    assert!(s.views_of(2) >= 1);
+}
+
+#[test]
+fn a_cancelled_task_with_a_pull_request_is_looked_up_on_every_pass() {
+    let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
+    s.cancel_a();
+    s.view("CLOSED", "main", &s.approved_commit("a"), None);
+    std::fs::rename(s.p("view"), s.p("view1")).unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    std::fs::remove_file(s.p("calls")).unwrap();
+    assert!(s.work().ok);
+    assert!(s.views_of(1) >= 1);
+}

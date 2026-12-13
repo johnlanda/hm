@@ -53,7 +53,8 @@ USAGE
       a run folder that is no longer where the attempt recorded it. --json
       prints one JSON object instead.
   hm cancel <plan id> <key> [--repo <path>]
-      Cancel a task; the planned tasks that need it go to needs_person.
+      Cancel a task; the planned tasks that need it stay planned, and hm
+      queue shows what they wait on.
       Refused for a running, pushing, merged or cancelling task, and for
       one with a task above it being pushed. A task with a pull request
       (pr_open, or needs_person with one) becomes cancelling: hm work

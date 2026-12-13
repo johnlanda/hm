@@ -1526,7 +1526,7 @@ fn edit_base(gh: &OsString, repo: &Path, url: &str, base: &str) -> bool {
     cmd.args(["pr", "edit", url, "--base", base])
         .current_dir(repo);
     git::clear_repo_env(&mut cmd);
-    match proc::run(cmd, GH_LIMIT) {
+    match proc::run_group(cmd, GH_LIMIT) {
         Ok(d) if d.success() => true,
         Ok(d) => {
             eprintln!("hm work: gh pr edit {url} failed: {}", d.stderr.trim());
@@ -1544,7 +1544,7 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
     let mut cmd = Command::new(gh);
     cmd.args(["pr", "close", url]).current_dir(repo);
     git::clear_repo_env(&mut cmd);
-    match proc::run(cmd, GH_LIMIT) {
+    match proc::run_group(cmd, GH_LIMIT) {
         Ok(d) if d.success() => true,
         Ok(d) => {
             eprintln!("hm work: gh pr close {url} failed: {}", d.stderr.trim());

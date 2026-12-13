@@ -312,13 +312,27 @@ fn builder_summary(store: &Store, thread_id: &str) -> Result<String> {
 }
 
 fn run(program: &OsString, repo: &Path, args: &[&str]) -> Result<proc::Finished> {
+    run_with(program, repo, args, false)
+}
+
+/// `run` for a `gh` call that changes GitHub: a call given up on is killed
+/// with everything it started.
+fn run_changing(program: &OsString, repo: &Path, args: &[&str]) -> Result<proc::Finished> {
+    run_with(program, repo, args, true)
+}
+
+fn run_with(program: &OsString, repo: &Path, args: &[&str], group: bool) -> Result<proc::Finished> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(repo);
     // The repository is the one in run.json, whatever the caller's
     // environment says.
     git::clear_repo_env(&mut cmd);
-    proc::run(cmd, LIMIT)
-        .with_context(|| format!("{} {}", program.to_string_lossy(), args.join(" ")))
+    let done = if group {
+        proc::run_group(cmd, LIMIT)
+    } else {
+        proc::run(cmd, LIMIT)
+    };
+    done.with_context(|| format!("{} {}", program.to_string_lossy(), args.join(" ")))
 }
 
 /// The approved commit and the pull request text for it. Refused unless the
@@ -618,7 +632,7 @@ pub fn open_pull_request(
     }
     let created = written
         .with_context(|| format!("writing {}", body_file.display()))
-        .and_then(|()| run(&gh, repo, &args));
+        .and_then(|()| run_changing(&gh, repo, &args));
     let _ = std::fs::remove_file(&body_file);
     let created = created?;
     let diagnostic = format!("{}\n{}", created.stderr, created.stdout);
@@ -669,6 +683,14 @@ pub fn open_pull_request(
 
 const LINK_LIMIT: Duration = Duration::from_secs(60);
 
+/// The limit of `gh stack link`; `HM_TEST_LINK_LIMIT_MS` shortens it in tests.
+fn link_limit() -> Duration {
+    std::env::var("HM_TEST_LINK_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(LINK_LIMIT, Duration::from_millis)
+}
+
 /// Run `gh stack link <url> ...` (bottom first) in the repository of the run.
 /// An error says why it did not work; it changes nothing in hm.
 pub fn link_stack(cfg: &Value, urls: &[String]) -> Result<()> {
@@ -677,7 +699,7 @@ pub fn link_stack(cfg: &Value, urls: &[String]) -> Result<()> {
     let mut cmd = Command::new(&gh);
     cmd.args(["stack", "link"]).args(urls).current_dir(repo);
     git::clear_repo_env(&mut cmd);
-    let done = proc::run(cmd, LINK_LIMIT).map_err(|e| anyhow!("{e:#}"))?;
+    let done = proc::run_group(cmd, link_limit()).map_err(|e| anyhow!("{e:#}"))?;
     if !done.success() {
         let fallback = if done.timed_out {
             "gh stack link ran longer than 60 seconds"

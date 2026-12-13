@@ -189,6 +189,10 @@ if [ "$1 $2" = "pr create" ]; then
 elif [ "$1 $2" = "pr view" ]; then
   echo '{"url":"https://example.test/pull/7"}'
 elif [ "$1 $2" = "stack link" ]; then
+  if [ -f "$d/linkhang" ]; then
+    ( sleep 3; echo late > "$d/marker" ) &
+    sleep 30
+  fi
   if [ -f "$d/linkfail" ]; then
     echo "stack link failed" >&2
     echo "no extension" >&2
@@ -1202,6 +1206,30 @@ fn a_third_stacked_task_links_all_three_in_order() {
         "{}",
         f.calls()
     );
+}
+
+#[test]
+fn a_hung_stack_link_is_killed_with_what_it_started() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    std::fs::write(f.path("linkhang"), "").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .arg("pr")
+        .arg("--run-dir")
+        .arg(&f.run_dir)
+        .env("HM_GH", &f.gh)
+        .env("HM_TEST_LINK_LIMIT_MS", "500")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("the pull request was opened but not linked into a stack"),
+        "{err}"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!f.path("marker").exists());
 }
 
 #[test]

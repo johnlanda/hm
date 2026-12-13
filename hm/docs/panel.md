@@ -1,6 +1,6 @@
 # The panel and the repository supervisor: specification
 
-Status: draft for review, fourth revision. Nothing here is built yet.
+Status: draft for review, fifth revision. Nothing here is built yet.
 
 ## Summary
 
@@ -98,9 +98,8 @@ P8. **Exit status and report.** The final report lists each plan, then its
 P8a. **A held lock.** A supervisor that is about to exit records that it
     is leaving. From then on it does not count as serving the
     repository: `hm queue` reports none running. A repository supervisor
-    run without `--watch` holds the lock but never counts as serving
-    work it will not stay for (a pull request waiting to be merged, or
-    anything after it). `hm work` in repository mode that finds the lock
+    run without `--watch` holds the lock but does not count as the
+    supervisor the repository needs (P19). `hm work` in repository mode that finds the lock
     held by one that is leaving, or by one run without `--watch`, waits
     for it. If the lock is held by a
     single-plan `hm work`, it exits saying which plan holds it, and
@@ -231,10 +230,10 @@ P18. Actions that only look need no dialog: view a pull request, follow a
 
 P19. **Keeping a supervisor running.** `hm queue --json` says whether one
      is needed: there is work of the kinds in P6 and no repository
-     supervisor that counts as serving it (P8a) is running, or the one
-     running serves a single plan and another plan has such work. The
-     need is reported until a supervisor that will stay for the work
-     holds the lock or is waiting for it. After a successful Approve, Continue or Release the panel
+     supervisor run with `--watch` holds the lock or is waiting for it.
+     A supervisor that is leaving, one run without `--watch`, and one
+     that serves a single plan never satisfy the need, even while the
+     only work is a builder they will finish. After a successful Approve, Continue or Release the panel
      reads the queue again and, if one is needed, starts it. If that
      start does not take (P8a), the header goes on saying a supervisor
      is needed, and why, until one runs. Whenever no repository

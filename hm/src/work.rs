@@ -929,6 +929,48 @@ pub fn attempt_of_run(conn: &Connection, run_dir: &Path) -> Result<Option<RunAtt
     Ok(None)
 }
 
+/// The pull request URLs of the tasks below `key`, lowest first: from the
+/// lowest task below that is `pr_open` with a recorded URL up to the one
+/// directly below `key`. Each task's parent is the `parent_key` of its newest
+/// attempt. The walk stops at the first task below that is not `pr_open` with
+/// a URL, at one with no parent, and at a task already seen.
+pub fn stack_urls_below(conn: &Connection, plan_id: &str, key: &str) -> Result<Vec<String>> {
+    let parent_of = |key: &str| -> Result<Option<String>> {
+        Ok(conn
+            .query_row(
+                "SELECT parent_key FROM attempts WHERE plan_id = ?1 AND key = ?2
+                 ORDER BY number DESC LIMIT 1",
+                params![plan_id, key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    };
+    let mut urls = Vec::new();
+    let mut seen = vec![key.to_string()];
+    let mut next = parent_of(key)?;
+    while let Some(k) = next {
+        if seen.contains(&k) {
+            break;
+        }
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT state, pr_url FROM tasks WHERE plan_id = ?1 AND key = ?2",
+                params![plan_id, k],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((state, Some(url))) if state == "pr_open" && !url.is_empty() => urls.push(url),
+            _ => break,
+        }
+        next = parent_of(&k)?;
+        seen.push(k);
+    }
+    urls.reverse();
+    Ok(urls)
+}
+
 /// The state of a task and the thread id of its newest approved attempt (the
 /// one whose branch `hm/<thread id>` was pushed), if it has one.
 pub fn task_branch_thread(

@@ -188,6 +188,13 @@ if [ "$1 $2" = "pr create" ]; then
   echo "https://example.test/pull/1"
 elif [ "$1 $2" = "pr view" ]; then
   echo '{"url":"https://example.test/pull/7"}'
+elif [ "$1 $2" = "stack link" ]; then
+  if [ -f "$d/linkfail" ]; then
+    echo "stack link failed" >&2
+    echo "no extension" >&2
+    echo >&2
+    exit 1
+  fi
 else
   exit 9
 fi
@@ -1116,4 +1123,140 @@ fn a_dry_run_of_a_recorded_plan_task_prints_the_url_and_the_scan_line() {
         )),
         "{out}"
     );
+}
+
+const PARENT_URL: &str = "https://example.test/pull/10";
+const MIDDLE_URL: &str = "https://example.test/pull/11";
+
+fn stack_links(f: &Fixture) -> usize {
+    f.calls().matches("stack\nlink\n").count()
+}
+
+/// Give task `a` a pull request URL, as `hm work` records for a `pr_open` task.
+fn parent_has_url(f: &Fixture) {
+    hm::approval::open(&f.repo)
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = ?1 WHERE key = 'a'", [PARENT_URL])
+        .unwrap();
+}
+
+/// Put a `pr_open` task `m` with a URL between `a` and `k`.
+fn insert_middle(f: &Fixture) {
+    let conn = hm::approval::open(&f.repo).unwrap();
+    conn.execute(
+        "INSERT INTO tasks (plan_id, key, state, pr_url) VALUES ('p1', 'm', 'pr_open', ?1)",
+        [MIDDLE_URL],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+         task_text, config_text, publish_json, approval_id, outcome, approved_commit,
+         created_at, parent_key)
+         VALUES ('p1', 'm', 1, 'p1-m-1', ?1, ?2, 't', '{}', '{}', 1, 'approved', ?2, 0, 'a')",
+        rusqlite::params![
+            f.path("middle-run").to_str().unwrap().as_bytes(),
+            f.approved
+        ],
+    )
+    .unwrap();
+    conn.execute("UPDATE attempts SET parent_key = 'm' WHERE key = 'k'", [])
+        .unwrap();
+}
+
+#[test]
+fn the_second_of_two_stacked_tasks_links_both_after_pr_create() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        stdout(&o).contains("Linked into a stack: 2 pull requests"),
+        "{o:?}"
+    );
+    let calls = f.calls();
+    let create = calls.find("pr\ncreate").unwrap();
+    let link = calls
+        .find(&format!("stack\nlink\n{PARENT_URL}\n{URL}\n---"))
+        .unwrap_or_else(|| panic!("{calls}"));
+    assert!(create < link, "{calls}");
+    assert_eq!(task_state(&f, "k"), "pr_open");
+}
+
+#[test]
+fn a_third_stacked_task_links_all_three_in_order() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    insert_middle(&f);
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        stdout(&o).contains("Linked into a stack: 3 pull requests"),
+        "{o:?}"
+    );
+    assert!(
+        f.calls().contains(&format!(
+            "stack\nlink\n{PARENT_URL}\n{MIDDLE_URL}\n{URL}\n---"
+        )),
+        "{}",
+        f.calls()
+    );
+}
+
+#[test]
+fn a_failing_stack_link_leaves_the_pull_request_open_and_exit_0() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    std::fs::write(f.path("linkfail"), "").unwrap();
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("the pull request was opened but not linked into a stack: no extension"),
+        "{err}"
+    );
+    assert!(!stdout(&o).contains("Linked into a stack"), "{o:?}");
+    assert_eq!(task_state(&f, "k"), "pr_open");
+    assert_eq!(stack_links(&f), 1);
+}
+
+#[test]
+fn an_unstacked_run_a_merged_parent_and_a_second_run_make_no_stack_link_call() {
+    let f = fixture(true);
+    assert!(f.hm(&[]).status.success());
+    assert_eq!(stack_links(&f), 0, "{}", f.calls());
+
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "merged", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(stack_links(&f), 0, "{}", f.calls());
+
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    assert!(f.hm_no_repo(&[]).status.success());
+    assert_eq!(stack_links(&f), 1);
+    let again = f.hm_no_repo(&[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(stack_links(&f), 1, "{}", f.calls());
+}
+
+#[test]
+fn dry_run_prints_the_stack_line_and_calls_nothing() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    insert_middle(&f);
+    let o = f.hm_no_repo(&["--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        stdout(&o).contains(&format!("Stack: {PARENT_URL} {MIDDLE_URL} hm/t1")),
+        "{o:?}"
+    );
+    assert_eq!(f.calls(), "");
 }

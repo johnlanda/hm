@@ -1257,6 +1257,8 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         Some(conn) if approved => hm::pr::stack_base(&store, conn, &cfg, &run_dir)?,
         _ => hm::pr::StackBase::Unstacked,
     };
+    // Only a pull request opened or adopted in this call is linked.
+    let recorded_already = matches!(stack, hm::pr::StackBase::Recorded(_));
     let stack_base = match stack {
         hm::pr::StackBase::Unstacked => None,
         hm::pr::StackBase::Recorded(url) => {
@@ -1281,6 +1283,13 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             bail!("{msg}");
         }
     };
+    // The pull requests below this one, when its base is a lower branch.
+    let below = match (&task_now, &conn) {
+        (Some((plan_id, key, _)), Some(conn)) if stack_base.is_some() && !recorded_already => {
+            hm::work::stack_urls_below(conn, plan_id, key)?
+        }
+        _ => Vec::new(),
+    };
     if dry {
         let text = hm::pr::dry_run(&store, &cfg)?;
         if let Some(dest) = &recorded {
@@ -1288,6 +1297,13 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         }
         if let Some(base) = &stack_base {
             println!("Base: {base}\n");
+        }
+        if !below.is_empty() {
+            println!(
+                "Stack: {} hm/{}\n",
+                below.join(" "),
+                cfg["id"].as_str().unwrap_or_default()
+            );
         }
         if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
             println!("Scan: {scan} (not run)\n");
@@ -1338,6 +1354,14 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             Ok(true) => println!("hm: {plan_id} {key} is pr_open"),
             Ok(false) => {}
             Err(e) => eprintln!("hm: could not record the pull request on its plan task: {e:#}"),
+        }
+    }
+    if !below.is_empty() && !below.contains(&url) {
+        let mut urls = below;
+        urls.push(url);
+        match hm::pr::link_stack(&cfg, &urls) {
+            Ok(()) => println!("Linked into a stack: {} pull requests", urls.len()),
+            Err(e) => eprintln!("the pull request was opened but not linked into a stack: {e:#}"),
         }
     }
     Ok(ExitCode::SUCCESS)

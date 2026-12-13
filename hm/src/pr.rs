@@ -678,12 +678,13 @@ pub fn link_stack(cfg: &Value, urls: &[String]) -> Result<()> {
     cmd.args(["stack", "link"]).args(urls).current_dir(repo);
     git::clear_repo_env(&mut cmd);
     let done = proc::run(cmd, LINK_LIMIT).map_err(|e| anyhow!("{e:#}"))?;
-    if done.timed_out {
-        bail!("gh stack link ran longer than 60 seconds");
-    }
     if !done.success() {
-        let why = last_line(&done.stderr).unwrap_or("gh stack link failed");
-        bail!("{why}");
+        let fallback = if done.timed_out {
+            "gh stack link ran longer than 60 seconds"
+        } else {
+            "gh stack link failed"
+        };
+        bail!("{}", last_line(&done.stderr).unwrap_or(fallback));
     }
     Ok(())
 }

@@ -1356,6 +1356,14 @@ fn pr(opts: &Options) -> Result<ExitCode> {
             Err(e) => eprintln!("hm: could not record the pull request on its plan task: {e:#}"),
         }
     }
+    // The chain as it stands now: a lower pull request recorded as merged
+    // during publication is left out.
+    let below = match (&task_now, &conn) {
+        (Some((plan_id, key, _)), Some(conn)) if !below.is_empty() => {
+            hm::work::stack_urls_below(conn, plan_id, key).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     if !below.is_empty() && !below.contains(&url) {
         let mut urls = below;
         urls.push(url);

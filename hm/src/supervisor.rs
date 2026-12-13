@@ -1211,6 +1211,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
     let mut tasks = work::observable(conn)?;
     // The destination's tip, fetched at most once per pass for each branch.
     let mut tips: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    // Destinations fetched a second time in this pass.
+    let mut refreshed: std::collections::BTreeSet<(String, String)> = Default::default();
     // Tasks whose request was merged into the destination without their commit.
     let mut landed: std::collections::BTreeSet<(String, String)> = Default::default();
     // A task is visited after the task it is built on, whatever their keys.
@@ -1329,9 +1331,21 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                 let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
                     continue;
                 };
-                let Ok(found) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
+                let Ok(mut found) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
                     continue;
                 };
+                if !found && state == "MERGED" {
+                    // GitHub reports a merge the tip fetched earlier in this
+                    // pass may predate: fetch once more before deciding.
+                    let Some(tip) = refreshed_tip(&mut tips, &mut refreshed, repo, &dest, &t.key)
+                    else {
+                        continue;
+                    };
+                    let Ok(now) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
+                        continue;
+                    };
+                    found = now;
+                }
                 if found && !into_dest {
                     seen = Observation::Merged {
                         commit: t.approved_commit.clone(),
@@ -1446,6 +1460,27 @@ fn destination_tip(
                 .ok()
         })
         .clone()
+}
+
+/// The destination's tip after one more fetch in this pass, replacing the kept
+/// tip. A destination is fetched again at most once per pass; later calls give
+/// the tip kept. `None` when that fetch failed, for the rest of the pass too.
+fn refreshed_tip(
+    tips: &mut BTreeMap<(String, String), Option<String>>,
+    refreshed: &mut std::collections::BTreeSet<(String, String)>,
+    repo: &Path,
+    dest: &Destination,
+    key: &str,
+) -> Option<String> {
+    let id = (dest.push_url.clone(), dest.branch.clone());
+    if refreshed.insert(id.clone()) {
+        let tip = fetch(repo, dest)
+            .map_err(|e| eprintln!("hm work: {key}: {e:#}"))
+            .ok();
+        tips.insert(id, tip.clone());
+        return tip;
+    }
+    tips.get(&id).cloned().flatten()
 }
 
 /// The pull request recorded in the run database of an approved task's thread.

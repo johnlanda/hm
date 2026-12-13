@@ -2699,3 +2699,190 @@ fn a_thread_approved_before_hm_work_sees_the_stop_is_held_for_hm_pr() {
     );
     assert_eq!(s.creates(), 1);
 }
+
+/// A stacked setup in which the pull requests of `prs` (`(key, below)`, in
+/// order) are open and recorded as `pull/1`, `pull/2`, ...; the fake `gh`
+/// prints `view<n>` for pull request `n`, and first runs the script `hook<n>`
+/// when there is one.
+fn open_requests(tasks: &[(&str, &str)], prs: &[(&str, &str)]) -> Setup {
+    let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+    let s = Setup::with_config(tasks, &config);
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+         case \"$1 $2\" in\n\
+         \"pr create\") cat \"$d/create_url\";;\n\
+         \"pr view\") n=${3##*/}; \
+         if [ -f \"$d/hook$n\" ]; then sh \"$d/hook$n\"; rm \"$d/hook$n\"; fi; \
+         cat \"$d/view$n\";;\n\
+         *) exit 9;;\nesac\n",
+    );
+    for (i, (key, below)) in prs.iter().enumerate() {
+        let w = s.work();
+        assert!(w.ok, "{}", w.err);
+        assert_eq!(s.state(key), "approved", "{}", w.err);
+        let n = i + 1;
+        std::fs::write(
+            s.p("create_url"),
+            format!("https://github.com/org/repo/pull/{n}\n"),
+        )
+        .unwrap();
+        s.by_hand("pr", key);
+        let base = if below.is_empty() {
+            "main".to_string()
+        } else {
+            format!("hm/{}", s.thread(below))
+        };
+        s.view("OPEN", &base, &s.approved_commit(key), None);
+        std::fs::rename(s.p("view"), s.p(&format!("view{n}"))).unwrap();
+        assert_eq!(s.state(key), "pr_open");
+    }
+    s
+}
+
+impl Setup {
+    /// Pull request `n` is reported `MERGED` on `base` with the approved
+    /// commit of `key` as head and as merge commit.
+    fn reported_merged(&self, n: usize, key: &str, base: &str) {
+        let head = self.approved_commit(key);
+        self.view("MERGED", base, &head, Some(&head));
+        std::fs::rename(self.p("view"), self.p(&format!("view{n}"))).unwrap();
+    }
+
+    /// When `gh` is first asked for pull request `n`, it runs `command`.
+    fn on_view(&self, n: usize, command: &str) {
+        std::fs::write(self.p(&format!("hook{n}")), format!("{command}\n")).unwrap();
+    }
+
+    /// When `gh` is first asked for pull request `n`, `origin`'s `main`
+    /// becomes the approved commit of `key`.
+    fn push_on_view(&self, n: usize, key: &str) {
+        self.on_view(
+            n,
+            &format!(
+                "git -C {} push -q origin {}:refs/heads/main",
+                self.repo.display(),
+                self.approved_commit(key)
+            ),
+        );
+    }
+
+    /// `hm work`, and how many times it ran `git fetch`.
+    fn work_counting_fetches(&self) -> (Done, usize) {
+        let trace = self.p("trace");
+        let o = self
+            .hm(&["work", &self.id, "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.p("runs"))
+            .env("GIT_TRACE", &trace)
+            .output()
+            .unwrap();
+        let fetches = std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("built-in: git fetch"))
+            .count();
+        let done = Done {
+            ok: o.status.success(),
+            out: String::from_utf8_lossy(&o.stdout).into(),
+            err: String::from_utf8_lossy(&o.stderr).into(),
+        };
+        (done, fetches)
+    }
+
+    /// The `gh pr view` calls for pull request `n`.
+    fn views_of(&self, n: usize) -> usize {
+        let want = format!("pr view https://github.com/org/repo/pull/{n} ");
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with(&want))
+            .count()
+    }
+}
+
+#[test]
+fn a_merge_that_reaches_the_destination_after_the_first_fetch_is_recorded_merged() {
+    let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
+    s.push_on_view(2, "b");
+    s.reported_merged(2, "b", "main");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(!w.err.contains("needs a person"), "{}", w.err);
+    let (state, reason, _, merge) = s.task("b");
+    assert_eq!((state.as_str(), reason), ("merged", None));
+    assert_eq!(merge, Some(s.approved_commit("b")));
+    assert_eq!(s.state("a"), "pr_open");
+}
+
+#[test]
+fn three_stacked_merged_pull_requests_are_all_recorded_merged_in_one_pass() {
+    let s = open_requests(
+        &[("a", ""), ("b", ""), ("c", "b"), ("d", "c")],
+        &[("a", ""), ("b", ""), ("c", "b"), ("d", "c")],
+    );
+    let (b, c) = (s.thread("b"), s.thread("c"));
+    s.push_on_view(2, "d");
+    s.reported_merged(2, "b", "main");
+    s.reported_merged(3, "c", &format!("hm/{b}"));
+    s.reported_merged(4, "d", &format!("hm/{c}"));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert!(!w.err.contains("needs a person"), "{}", w.err);
+    for key in ["b", "c", "d"] {
+        let (state, reason, _, merge) = s.task(key);
+        assert_eq!((state.as_str(), reason), ("merged", None), "{key}");
+        assert_eq!(merge, Some(s.approved_commit(key)), "{key}");
+    }
+}
+
+#[test]
+fn a_squashed_pull_request_is_still_needs_person_after_one_extra_fetch() {
+    let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
+    let head = s.approved_commit("b");
+    let branch = format!("hm/{}", s.thread("b"));
+    git(&s.repo, &["merge", "-q", "--squash", &branch]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    s.on_view(
+        2,
+        &format!(
+            "git -C {} push -q origin HEAD:refs/heads/main",
+            s.repo.display()
+        ),
+    );
+    s.reported_merged(2, "b", "main");
+    let (w, fetches) = s.work_counting_fetches();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, ..) = s.task("b");
+    assert_eq!(state, "needs_person");
+    assert_eq!(
+        reason.unwrap(),
+        format!(
+            "pull request https://github.com/org/repo/pull/2 is merged but {head} is not in \
+             main (squash or rebase?)"
+        )
+    );
+    // Each pass fetches once, and once more for the merged request.
+    assert_eq!(fetches, 2 * s.views_of(2));
+}
+
+#[test]
+fn a_failing_second_fetch_leaves_the_task_as_it_is() {
+    let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
+    s.on_view(
+        2,
+        &format!(
+            "mv {} {}",
+            s.p("remote.git").display(),
+            s.p("remote.gone").display()
+        ),
+    );
+    s.reported_merged(2, "b", "main");
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("b").0, "pr_open");
+    assert_eq!(s.task("b").1, None);
+    assert!(!w.err.contains("b of"), "{}", w.err);
+}

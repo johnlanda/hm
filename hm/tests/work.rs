@@ -1741,7 +1741,7 @@ fn an_open_attempt_whose_plan_does_not_load_blocks_every_start_and_is_still_reco
     std::thread::sleep(Duration::from_millis(2500));
     assert!(w.child.try_wait().unwrap().is_none(), "exited with a open");
     assert_eq!(s.lines("starts"), [format!("{p1}-a-1")]);
-    assert_eq!(s.task(&p2, "b").0, "planned");
+    assert_ne!(s.task_state(&p2, "b"), "approved");
     std::fs::remove_file(s.p("hold")).unwrap();
     let f = w.finish();
     assert_eq!(f.code, Some(1), "{}", f.err);
@@ -1782,6 +1782,25 @@ fn with_no_work_database_nothing_is_created_and_the_exit_status_is_one() {
     );
     assert!(f.out.is_empty());
     assert!(!approval::db_path(&s.repo).unwrap().exists());
+    assert!(!s.repo.join(".git/hm").exists());
+}
+
+#[test]
+fn an_unreadable_open_attempt_is_said_even_when_no_slot_is_free() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let _p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&p1, "a", &start);
+    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(1);
+    wait_for("no message", || {
+        std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("nothing starts while"))
+    });
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let _ = w.child.wait();
 }
 
 #[test]

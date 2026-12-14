@@ -173,6 +173,11 @@ pub fn run(
     if repo.to_str().is_none() || run_root.is_some_and(|r| r.to_str().is_none()) {
         bail!("--repo and --run-root must be valid UTF-8; `hm run` takes them as arguments");
     }
+    // Repository mode with no database creates nothing, not even the lock.
+    if plan_id.is_none() && !git::common_dir(&repo)?.join("hm").join("work.db").exists() {
+        eprintln!("hm work: nothing is approved in this repository");
+        return Ok(ExitCode::from(1));
+    }
     let _lock = WorkLock::acquire(
         &repo,
         &plan_id.map_or_else(|| "repository".to_string(), |id| format!("plan {id}")),
@@ -183,18 +188,11 @@ pub fn run(
     // `approval::verify` opens the work database, creating it; a repository
     // that has none has no approval, so nothing is created to say so.
     let has_db = git::common_dir(&repo)?.join("hm").join("work.db").exists();
-    match plan_id {
-        Some(id) => {
-            if !has_db {
-                bail!("{id} was never approved; run `hm plan approve {id}`");
-            }
-            approval::verify(&repo, id)?;
+    if let Some(id) = plan_id {
+        if !has_db {
+            bail!("{id} was never approved; run `hm plan approve {id}`");
         }
-        None if !has_db => {
-            eprintln!("hm work: nothing is approved in this repository");
-            return Ok(ExitCode::from(1));
-        }
-        None => {}
+        approval::verify(&repo, id)?;
     }
     let poll = poll_interval(std::env::var("HM_WORK_POLL_SECS").ok().as_deref())?;
     let run_root = match run_root {
@@ -557,10 +555,26 @@ impl Supervisor {
             if held {
                 // So the final report lists the tasks that are being held.
                 for plan_id in &plans {
-                    match plan::load_stored(plan_id, &self.repo) {
-                        Ok(plan) => work::ensure_tasks(&mut self.conn, plan_id, &plan)?,
-                        Err(e) if self.one.is_some() => return Err(e),
-                        Err(_) => {}
+                    if self.one.is_some() {
+                        let plan = plan::load_stored(plan_id, &self.repo)?;
+                        work::ensure_tasks(&mut self.conn, plan_id, &plan)?;
+                        continue;
+                    }
+                    // Rows are made from the plan as approved, or the plan halts.
+                    let Some(approval) = self.verify_or_halt(plan_id) else {
+                        continue;
+                    };
+                    match self.snapshot(plan_id) {
+                        Ok(s)
+                            if s.plan_hash == approval.plan_hash
+                                && s.config_hash == approval.config_hash =>
+                        {
+                            work::ensure_tasks(&mut self.conn, plan_id, &s.plan)?;
+                        }
+                        _ => self.halt(
+                            plan_id,
+                            format!("{plan_id} is not as approved: it changed while it was read"),
+                        ),
                     }
                 }
                 return Ok(());
@@ -585,6 +599,14 @@ impl Supervisor {
                         return Err(e);
                     }
                 };
+                // The paths of every open attempt must be readable for any
+                // start, so say so even when no slot is free.
+                if self.one.is_none() && open_paths.is_none() {
+                    match self.open_paths(&open)? {
+                        Some(p) => open_paths = Some(p),
+                        None => return Ok(()),
+                    }
+                }
                 if open.len() as i64 >= snap.config.work.max_parallel {
                     return Ok(());
                 }
@@ -597,19 +619,10 @@ impl Supervisor {
                     r.state = "waiting".to_string();
                 }
                 if open_paths.is_none() {
-                    let mut paths = Vec::new();
-                    for a in &open {
-                        match self.paths_of(a) {
-                            Ok(p) => paths.push(p),
-                            Err(e) if self.one.is_none() => {
-                                self.say_blocked(a, &e);
-                                return Ok(());
-                            }
-                            Err(e) => return Err(e),
-                        }
+                    match self.open_paths(&open)? {
+                        Some(p) => open_paths = Some(p),
+                        None => return Ok(()),
                     }
-                    self.blocked = None;
-                    open_paths = Some(paths);
                 }
                 let paths = open_paths.as_deref().unwrap_or_default();
                 let ready = work::next_ready(&snap.plan, &rows, paths, snap.config.work.stack);
@@ -630,6 +643,24 @@ impl Supervisor {
             }
             return Ok(());
         }
+    }
+
+    /// The paths of every open attempt. In repository mode `None` when one
+    /// cannot be read (said once per change); for a single plan the error.
+    fn open_paths(&mut self, open: &[Attempt]) -> Result<Option<Vec<Vec<String>>>> {
+        let mut paths = Vec::new();
+        for a in open {
+            match self.paths_of(a) {
+                Ok(p) => paths.push(p),
+                Err(e) if self.one.is_none() => {
+                    self.say_blocked(a, &e);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.blocked = None;
+        Ok(Some(paths))
     }
 
     /// Nothing of any plan starts while an open attempt may overlap it
@@ -759,7 +790,12 @@ impl Supervisor {
     /// threads, and is tried again on the next pass.
     /// `before` is what the pass before said for each thread.
     fn clean_threads(&mut self, plan_id: &str, before: &BTreeMap<String, String>) -> Result<()> {
-        let plan = plan::load_stored(plan_id, &self.repo)?;
+        let plan = match plan::load_stored(plan_id, &self.repo) {
+            Ok(p) => p,
+            // Edited since it was listed: the other plans are still cleaned.
+            Err(_) if self.one.is_none() => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let owed = work::cleanable(&self.conn, plan_id)?;
         for task in &plan.tasks {
             let Some(c) = owed.iter().find(|o| o.key == task.key) else {
@@ -1168,7 +1204,7 @@ impl Supervisor {
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or
     /// `cancelling` in the database, or a drop is owed.
     fn pr_may_merge(&self) -> Result<bool> {
-        for plan_id in &self.view.served {
+        for plan_id in self.view.served.iter().filter(|p| !self.is_halted(p)) {
             let any: bool = self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1 \
                  AND state IN ('approved', 'pushing', 'pr_open', 'cancelling'))",
@@ -1309,6 +1345,10 @@ impl Supervisor {
             return Ok(());
         };
         if approval.plan_hash != git::hash_bytes(&self.repo, &stored.bytes)? {
+            if self.one.is_none() {
+                let why = format!("{plan_id} is not as approved: it changed while it was read");
+                self.halt(plan_id, why);
+            }
             return Ok(());
         }
         let now = std::time::SystemTime::now()

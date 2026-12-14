@@ -173,6 +173,32 @@ pub(crate) fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
     .ok()
 }
 
+/// Whether `hm work` still owes this thread a clean, from what is recorded
+/// now: no run database records it as cleaned (nor, for an abandoned thread, a
+/// pull request). A run folder that is missing or has no database is owed
+/// too, until a person cleans the thread. The run database is only read.
+pub(crate) fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
+    let db = run_dir.join("run.db");
+    if !db.is_file() {
+        return true;
+    }
+    let Ok(conn) = open_read_only(&db) else {
+        return true;
+    };
+    let has = |table: &str| {
+        conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = ?1)"),
+            [thread],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    match (has("cleaned"), has("pull_requests")) {
+        (Ok(true), _) => false,
+        (Ok(false), Ok(true)) => merged,
+        _ => true,
+    }
+}
+
 /// The number of blocking task-scope issues in each review round of a thread,
 /// from the verdicts in its run database; `None` when they cannot be read. A
 /// round that sent feedback to the builder is a `review.feedback` message; the
@@ -453,6 +479,10 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     let supervisor = supervisor_of(&dir)?;
     let supervisor_waiting = lock_held(&dir.join("work.wait.lock"));
     let db = dir.join("work.db");
+    let stack = crate::config::load(repo)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.work.stack);
     let served: Vec<String> = plans
         .iter()
         .filter(|p| p.approval == Approval::Approved)
@@ -462,7 +492,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     // existed) has nothing for a supervisor to do.
     let remains = db.is_file()
         && open_read_only(&db)
-            .and_then(|c| needs::work_remains(&c, repo, &served))
+            .and_then(|c| needs::work_remains(&c, repo, &served, stack, &clean_owed))
             .unwrap_or(false);
     let covered = supervisor
         .as_ref()

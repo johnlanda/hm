@@ -486,6 +486,28 @@ fn hm_work_starts_while_another_process_takes_and_releases_a_shared_lock() {
 }
 
 #[test]
+fn hm_work_retries_a_lock_that_is_held_for_a_moment() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let path = s.repo.join(".git/hm/work.lock");
+    let held = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    held.try_lock().unwrap();
+    // `hm work` begins while the lock is held, so its first try fails and a
+    // retry (within 80 ms of it) must find the lock free.
+    let work = s.spawn(&id, "retry");
+    std::thread::sleep(Duration::from_millis(50));
+    held.unlock().unwrap();
+    let f = work.finish();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
 fn an_edited_plan_is_refused_before_any_thread_starts() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));

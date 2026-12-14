@@ -74,32 +74,6 @@ pub fn standing(repo: &Path, id: &str) -> Result<Standing> {
     })
 }
 
-/// Whether `hm work` still owes this thread a clean, from what is recorded
-/// now: no run database records it as cleaned (nor, for an abandoned thread, a
-/// pull request). A run folder that is missing or has no database is owed
-/// too, until a person cleans the thread. The run database is only read.
-fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
-    let db = run_dir.join("run.db");
-    if !db.is_file() {
-        return true;
-    }
-    let Ok(conn) = queue::open_read_only(&db) else {
-        return true;
-    };
-    let has = |table: &str| {
-        conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = ?1)"),
-            [thread],
-            |r| r.get::<_, bool>(0),
-        )
-    };
-    match (has("cleaned"), has("pull_requests")) {
-        (Ok(true), _) => false,
-        (Ok(false), Ok(true)) => merged,
-        _ => true,
-    }
-}
-
 /// What a task built on a cancelled task is: its key, the nearest cancelled
 /// task below it, and the key and pull request URL (if any) of each cancelled
 /// one below.
@@ -137,17 +111,28 @@ pub fn built_on_cancelled(conn: &Connection, plan_id: &str) -> Result<Vec<BuiltO
 }
 
 /// Whether a repository supervisor with `--watch` has something left to do,
-/// from the work database and the stored plans alone: a task `cancelling` or
-/// `pr_open`, or `pushing` under `publish.auto`, of any plan; and, for the
-/// `served` plans, an `approved` task with no reason under `publish.auto`, a
-/// task `next_ready` names that has no stored reason while starts are not
-/// held, a drop owed, or a clean owed (not recorded as cleaned, no note). A
-/// plan whose rows are all `merged` or `cancelled` has nothing to start.
-pub fn work_remains(conn: &Connection, repo: &Path, served: &[String]) -> Result<bool> {
+/// from the work database and the stored plans alone: a task `running`,
+/// `cancelling` or `pr_open`, or `pushing` under `publish.auto`, of any plan;
+/// and, for the `served` plans, an `approved` task with no reason under
+/// `publish.auto`, a task `next_ready` names that has no stored reason while
+/// starts are not held (a task with no row yet counts as `planned`), a drop
+/// owed, or a clean owed (not recorded as cleaned, no note). A plan whose rows
+/// are all `merged` or `cancelled` has nothing to start.
+///
+/// What is read elsewhere is given: `stack` is `work.stack` of the
+/// configuration, and `clean_owed(run_dir, thread, merged)` says whether a
+/// thread is owed a clean from its run folder.
+pub fn work_remains(
+    conn: &Connection,
+    repo: &Path,
+    served: &[String],
+    stack: bool,
+    clean_owed: &dyn Fn(&Path, &str, bool) -> bool,
+) -> Result<bool> {
     let observed = work::observable(conn)?;
     let auto = |t: &work::Observed| auto_publish(&t.config_text);
     let any_state: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('cancelling', 'pr_open'))",
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('running', 'cancelling', 'pr_open'))",
         [],
         |r| r.get(0),
     )?;
@@ -198,8 +183,22 @@ pub fn work_remains(conn: &Connection, repo: &Path, served: &[String]) -> Result
         if held || finished {
             continue;
         }
-        let stack = crate::config::load(repo)?.is_some_and(|c| c.work.stack);
-        let rows = work::task_rows(conn, plan_id, &plan)?;
+        // A task the plan lists with no row yet is `planned`, as `hm work`
+        // will make it.
+        let mut stored = work::task_rows(conn, plan_id, &plan)?;
+        let rows: Vec<work::TaskRow> = plan
+            .tasks
+            .iter()
+            .map(|t| match stored.iter().position(|r| r.key == t.key) {
+                Some(i) => stored.swap_remove(i),
+                None => work::TaskRow {
+                    key: t.key.clone(),
+                    state: "planned".to_string(),
+                    reason: None,
+                    merge_commit: None,
+                },
+            })
+            .collect();
         let ready = work::next_ready(&plan, &rows, &[], stack).key;
         if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
             return Ok(true);

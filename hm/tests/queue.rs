@@ -626,7 +626,10 @@ fn a_moved_or_removed_publish_remote_changes_the_approval() {
     let fx = Fx::new();
     let id = imported(&fx, &[("a", &[])]);
     fx.ok(&["plan", "approve", &id]);
-    assert_eq!(fx.ok(&["queue"]), "p1  approved\n  a  planned\n");
+    assert_eq!(
+        fx.ok(&["queue"]),
+        "supervisor needed: run hm work --watch\np1  approved\n  a  planned\n"
+    );
     git(
         &fx.repo,
         &["remote", "set-url", "origin", "/elsewhere/remote.git"],
@@ -636,7 +639,7 @@ fn a_moved_or_removed_publish_remote_changes_the_approval() {
         &fx.repo,
         &["remote", "set-url", "origin", "/nowhere/remote.git"],
     );
-    assert!(fx.ok(&["queue"]).starts_with("p1  approved"));
+    assert!(fx.ok(&["queue"]).contains("\np1  approved"));
     git(&fx.repo, &["remote", "remove", "origin"]);
     assert!(fx.ok(&["queue"]).starts_with("p1  CHANGED"));
 }
@@ -1095,6 +1098,33 @@ fn a_supervisor_that_holds_the_lock_is_reported_from_its_record() {
     assert_eq!(v["supervisor"], Value::Null);
     assert_eq!(v["supervisor_needed"], true);
     drop(lock);
+}
+
+#[test]
+fn a_supervisor_is_needed_right_after_approval_before_any_row_exists() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let rows: i64 = fx
+        .db()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "planned");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn a_supervisor_is_needed_while_a_single_plan_supervisor_runs_the_only_task() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    work::write_supervisor(&mut fx.db(), 4242, "p1", false).unwrap();
+    let _lock = hold(&fx, "work.lock");
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "running");
+    assert_eq!(v["supervisor"]["scope"], "plan");
+    assert_eq!(v["supervisor_needed"], true);
 }
 
 #[test]

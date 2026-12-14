@@ -260,18 +260,18 @@ pub fn run(
         eprintln!("hm work: nothing is approved in this repository");
         return Ok(ExitCode::from(1));
     }
+    // `approval::verify` opens the work database, creating it; a repository
+    // that has none has no approval, so nothing is created to say so, and no
+    // lock is taken: every process that takes the lock writes its record.
+    if let Some(id) = plan_id
+        && !git::common_dir(&repo)?.join("hm").join("work.db").exists()
+    {
+        bail!("{id} was never approved; run `hm plan approve {id}`");
+    }
     let _lock = WorkLock::acquire(&repo, plan_id)?;
     // Before anything changes state: if the approval does not verify, nothing
     // is reconciled, adopted, started or recorded, and open attempts stay
     // open for the next `hm work`.
-    // `approval::verify` opens the work database, creating it; a repository
-    // that has none has no approval, so nothing is created to say so.
-    let has_db = git::common_dir(&repo)?.join("hm").join("work.db").exists();
-    if let Some(id) = plan_id
-        && !has_db
-    {
-        bail!("{id} was never approved; run `hm plan approve {id}`");
-    }
     // Right after the lock: the record others read to decide whether to wait.
     let mut conn = approval::open(&repo)?;
     work::write_supervisor(

@@ -2690,6 +2690,64 @@ mod tests {
         assert_eq!(wake_count(&c).unwrap(), 2);
     }
 
+    fn approval_row() -> crate::approval::Approval {
+        crate::approval::Approval {
+            id: 0,
+            plan_id: "p3".into(),
+            plan_hash: "h".into(),
+            config_hash: "c".into(),
+            destination: crate::approval::Destination {
+                remote: "origin".into(),
+                push_url: "/r.git".into(),
+                repo: "o/r".into(),
+                branch: "main".into(),
+            },
+            approved_at: 1,
+        }
+    }
+
+    fn full_conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!("{}{SCHEMA}", crate::approval::SCHEMA))
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn an_approval_raises_the_counter_by_one() {
+        let mut c = full_conn();
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        let mut a = approval_row();
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 1);
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_refused_approval_records_nothing_and_leaves_the_counter() {
+        let mut c = full_conn();
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        let mut a = approval_row();
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        // An attempt whose recorded task hash is not the plan's.
+        let mut n = new("a", a.id, 3);
+        n.task_hash = "not the hash";
+        record_attempt(&mut c, &n).unwrap();
+        let before = wake_count(&c).unwrap();
+        let e = crate::approval::insert(&mut c, &plan, &mut approval_row()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has changed since attempt"),
+            "{e:#}"
+        );
+        assert_eq!(wake_count(&c).unwrap(), before);
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     #[test]
     fn a_release_that_fails_keeps_the_hold_and_the_counter() {
         let mut c = conn();

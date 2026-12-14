@@ -1582,9 +1582,13 @@ pub fn abandon_push(conn: &mut Connection, plan_id: &str, key: &str) -> Result<b
 }
 
 /// What `cancel` refuses, read only, given the task's `state` (`None` for a
-/// task with no row): one that is running, merged, cancelled, being cancelled
-/// or being pushed, or that has a task stacked on it being pushed. Gives the
-/// state the task is in. The queue calls it to list `cancel`.
+/// task with no row): one that is running, merged, being cancelled or being
+/// pushed, or that has a task stacked on it being pushed. Repeating a cancel
+/// of a `cancelled` task is accepted, as it always was. Gives the state the
+/// task is in.
+///
+/// The queue lists `cancel` only when this accepts and the task is not
+/// already `cancelled`, as `cancel_offered` says.
 pub fn check_cancel(
     conn: &Connection,
     plan_id: &str,
@@ -1595,7 +1599,6 @@ pub fn check_cancel(
         None => bail!("{plan_id} has no task {key}"),
         Some("running") => bail!("task {key} is running; it cannot be cancelled"),
         Some("merged") => bail!("task {key} is merged; it cannot be cancelled"),
-        Some("cancelled") => bail!("task {key} is already cancelled"),
         Some("cancelling") => bail!("task {key} is already being cancelled"),
         Some("pushing") => {
             bail!("task {key} is being pushed; run hm pr again to finish, then cancel")
@@ -1610,6 +1613,12 @@ pub fn check_cancel(
         }
     }
     Ok(was)
+}
+
+/// Whether a panel should offer `cancel`: `check_cancel` accepts and there is
+/// something left to cancel.
+pub fn cancel_offered(conn: &Connection, plan_id: &str, key: &str, state: Option<&str>) -> bool {
+    state != Some("cancelled") && check_cancel(conn, plan_id, key, state).is_ok()
 }
 
 /// Cancel a task that is not running. Only that task changes; whether a task
@@ -2577,8 +2586,13 @@ mod tests {
             ("cancelling", false),
             ("pushing", false),
         ] {
-            assert_eq!(check_cancel(&c, "p3", "a", Some(st)).is_ok(), ok, "{st}");
+            assert_eq!(cancel_offered(&c, "p3", "a", Some(st)), ok, "{st}");
         }
+        // The command still accepts a repeated cancel of a cancelled task.
+        assert_eq!(
+            check_cancel(&c, "p3", "a", Some("cancelled")).unwrap(),
+            "cancelled"
+        );
         assert_eq!(
             check_cancel(&c, "p3", "a", Some("pr_open")).unwrap(),
             "pr_open"

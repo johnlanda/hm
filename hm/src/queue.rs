@@ -1007,7 +1007,7 @@ fn plans(
                 // What the commands would accept now, by the checks they make.
                 let mut actions = Vec::new();
                 let in_plan = loaded.is_ok() && title.is_some();
-                if in_plan && work::check_cancel(checked, &id, &row.key, Some(&row.state)).is_ok() {
+                if in_plan && work::cancel_offered(checked, &id, &row.key, Some(&row.state)) {
                     actions.push("cancel");
                 }
                 if work::check_stop(checked, &id, &row.key).is_ok() {
@@ -1196,8 +1196,9 @@ pub fn to_text(q: &Queue) -> String {
         // A plan that does not load says why, and nothing about approval.
         match &p.load_error {
             Some(e) => out.push_str(&format!(
-                "{}  the plan does not load: {}\n",
+                "{}  {}the plan does not load: {}\n",
                 p.id,
+                if p.finished { "finished  " } else { "" },
                 crate::notes::one_line(e)
             )),
             None => out.push_str(&format!("{}  {fact}\n", p.id)),

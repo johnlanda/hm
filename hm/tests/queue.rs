@@ -1843,6 +1843,28 @@ fn a_finished_plan_whose_configuration_changed_is_headed_finished() {
 }
 
 #[test]
+fn a_finished_plan_that_does_not_load_is_headed_finished_with_the_load_error() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "merged", None, None);
+    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.starts_with("p1  finished  the plan does not load: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_cancel_is_not_listed_for_a_cancelled_task_and_a_repeat_is_still_accepted() {
+    let fx = one_planned_task();
+    assert_eq!(task_actions(&queue_json(&fx), "p1", "a"), json!(["cancel"]));
+    fx.ok(&["cancel", "p1", "a"]);
+    assert_eq!(task_actions(&queue_json(&fx), "p1", "a"), json!([]));
+    fx.ok(&["cancel", "p1", "a"]);
+    assert_eq!(fx.state("p1", "a"), ("cancelled".into(), None));
+}
+
+#[test]
 fn a_held_planned_task_and_a_task_that_only_waits_give_no_entry() {
     let fx = Fx::new();
     let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);

@@ -98,6 +98,9 @@ pub struct QueuedPlan {
     /// The time of the plan's newest approval, as stored.
     pub approved_at: Option<i64>,
     pub tasks: Vec<QueuedTask>,
+    /// The groups of pull requests ready to merge; none for a plan that does
+    /// not load or is finished.
+    pub ready: Vec<crate::ready::ReadyGroup>,
 }
 
 /// The supervisor that holds `hm/work.lock`, from its record.
@@ -634,7 +637,7 @@ fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             })
             .collect();
 
-        let tasks = listed
+        let tasks: Vec<QueuedTask> = listed
             .into_iter()
             .zip(waits)
             .map(|((title, (row, pr_url)), waits_on)| {
@@ -712,7 +715,27 @@ fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
                 }
             })
             .collect();
+        let ready = match &loaded {
+            Ok(p) if !finished => {
+                let facts: Vec<_> = tasks
+                    .iter()
+                    .filter_map(|t| {
+                        Some(crate::ready::TaskFacts {
+                            key: &t.key,
+                            needs: &p.tasks.iter().find(|x| x.key == t.key)?.needs,
+                            state: &t.state,
+                            pr_url: t.pr_url.as_deref(),
+                            parent: t.parent.as_deref(),
+                            has_attempt: t.attempt.is_some(),
+                        })
+                    })
+                    .collect();
+                crate::ready::ready_groups(&facts, stack)
+            }
+            _ => Vec::new(),
+        };
         out.push(QueuedPlan {
+            ready,
             approval,
             load_error: loaded.err().map(|e| format!("{e:#}")),
             halted: if finished { None } else { standing },
@@ -727,7 +750,16 @@ fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
 
 /// The JSON `hm queue --json` prints.
 pub fn to_json(q: &Queue) -> Value {
-    json!({
+    let ready: Vec<Value> = q
+        .plans
+        .iter()
+        .flat_map(|p| {
+            p.ready.iter().map(
+                move |g| json!({"plan": p.id, "members": g.members, "merge_first": g.merge_first}),
+            )
+        })
+        .collect();
+    let mut v = json!({
         "version": 2,
         "held": q.held,
         "supervisor": q.supervisor.as_ref().map(|s| json!({
@@ -768,7 +800,12 @@ pub fn to_json(q: &Queue) -> Value {
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-    })
+    });
+    // Present only when a group is ready.
+    if !ready.is_empty() {
+        v["ready"] = Value::Array(ready);
+    }
+    v
 }
 
 /// The text `hm queue` prints, from the same data as the JSON.
@@ -787,6 +824,16 @@ pub fn to_text(q: &Queue) -> String {
         return out;
     }
     let plans = &q.plans;
+    for p in plans {
+        for g in &p.ready {
+            out.push_str(&format!(
+                "ready to merge: {} of {}; merge {} first\n",
+                g.members.join(", "),
+                p.id,
+                g.merge_first
+            ));
+        }
+    }
     for p in plans {
         let fact = match p.approval {
             Approval::Approved => "approved",

@@ -282,6 +282,7 @@ impl Fx {
 
 const QUEUE: &str = "\
 supervisor needed: run hm work --watch
+ready to merge: b of p1; merge https://github.com/org/repo/pull/2 first
 p1  approved
   a  merged  https://github.com/org/repo/pull/1
   b  pr_open  https://github.com/org/repo/pull/2
@@ -321,6 +322,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         [
             "held",
             "plans",
+            "ready",
             "supervisor",
             "supervisor_needed",
             "supervisor_waiting",
@@ -1291,4 +1293,59 @@ fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
     // Nothing is needed once the only task waits for a person.
     fx.set("p1", "a", "needs_person", Some("stalled"), None);
     assert_eq!(first(&fx), "p1  approved");
+}
+
+#[test]
+fn a_stack_of_two_open_pull_requests_is_a_ready_group() {
+    let fx = Fx::new();
+    let cfg = fx.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("  max_tasks: 12\n", "  max_tasks: 12\n  stack: true\n"),
+    )
+    .unwrap();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    assert!(queue_json(&fx).get("ready").is_none());
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    for (key, parent) in [("a", None), ("b", Some("a"))] {
+        let task = plan.tasks.iter().find(|t| t.key == key).unwrap();
+        work::record_attempt(
+            &mut fx.db(),
+            &NewAttempt {
+                plan_id: &id,
+                key,
+                approval_id: approval.id,
+                run_root: &fx.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 2,
+                parent_key: parent,
+            },
+        )
+        .unwrap();
+    }
+    let (u1, u2) = (
+        "https://github.com/org/repo/pull/1",
+        "https://github.com/org/repo/pull/2",
+    );
+    fx.set(&id, "a", "pr_open", None, Some(u1));
+    fx.set(&id, "b", "pr_open", None, Some(u2));
+    assert_eq!(
+        queue_json(&fx)["ready"],
+        json!([{"plan": id, "members": ["a", "b"], "merge_first": u1}])
+    );
+    let line = format!("ready to merge: a, b of {id}; merge {u1} first");
+    assert!(fx.ok(&["queue"]).lines().any(|l| l == line));
 }

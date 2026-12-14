@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     task_hash       TEXT,
     parent_key      TEXT,
     from_commit     TEXT,
+    clean_note      TEXT,
     UNIQUE (plan_id, key, number)
 );
 CREATE TABLE IF NOT EXISTS stop_requests (
@@ -81,6 +82,13 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has(&tx, "from_commit")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN from_commit TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if !has(conn, "clean_note")? {
+        let tx = immediate(conn)?;
+        if !has(&tx, "clean_note")? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN clean_note TEXT")?;
         }
         tx.commit()?;
     }
@@ -918,7 +926,7 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
 /// its newest attempt of any outcome, and that attempt's start commit.
 pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
     let mut stmt = conn.prepare(
-        "SELECT t.key, t.state = 'merged', a.thread_id, a.run_dir, a.start_commit
+        "SELECT t.key, t.state = 'merged', a.thread_id, a.run_dir, a.start_commit, a.clean_note
          FROM tasks t JOIN attempts a ON a.plan_id = t.plan_id AND a.key = t.key
           AND a.number = (SELECT MAX(b.number) FROM attempts b
                           WHERE b.plan_id = t.plan_id AND b.key = t.key)
@@ -932,12 +940,13 @@ pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
             thread: r.get(2)?,
             run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
             start_commit: r.get(4)?,
+            note: r.get(5)?,
             earlier: Vec::new(),
         })
     })?;
     let mut out: Vec<Cleanable> = rows.collect::<rusqlite::Result<_>>()?;
     let mut older = conn.prepare(
-        "SELECT a.thread_id, a.run_dir, a.start_commit FROM attempts a
+        "SELECT a.thread_id, a.run_dir, a.start_commit, a.clean_note FROM attempts a
          WHERE a.plan_id = ?1 AND a.key = ?2
            AND a.number < (SELECT MAX(b.number) FROM attempts b
                            WHERE b.plan_id = a.plan_id AND b.key = a.key)
@@ -949,6 +958,7 @@ pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
                 thread: r.get(0)?,
                 run_dir: PathBuf::from(OsString::from_vec(r.get(1)?)),
                 start_commit: r.get(2)?,
+                note: r.get(3)?,
             })
         })?;
         c.earlier = rows.collect::<rusqlite::Result<_>>()?;
@@ -964,6 +974,8 @@ pub struct Cleanable {
     pub thread: String,
     pub run_dir: PathBuf,
     pub start_commit: String,
+    /// The note stored for the newest attempt's thread, if any.
+    pub note: Option<String>,
     pub earlier: Vec<EarlierAttempt>,
 }
 
@@ -972,6 +984,85 @@ pub struct EarlierAttempt {
     pub thread: String,
     pub run_dir: PathBuf,
     pub start_commit: String,
+    pub note: Option<String>,
+}
+
+/// Store `note` as the clean note of the attempt with this thread, or clear it
+/// with `None`; nothing is written when it already is that.
+pub fn set_clean_note(conn: &mut Connection, thread: &str, note: Option<&str>) -> Result<()> {
+    let tx = immediate(conn)?;
+    tx.execute(
+        "UPDATE attempts SET clean_note = ?2 WHERE thread_id = ?1 AND clean_note IS NOT ?2",
+        params![thread, note],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// A `cancelled` task that has a pull request: its key, the URL, and the
+/// thread and run folder of each of its attempts.
+pub struct CancelledWithPr {
+    pub key: String,
+    pub pr_url: String,
+    pub attempts: Vec<(String, PathBuf)>,
+}
+
+/// Each `cancelled` task of the plan that has a `pr_url`, in key order.
+pub fn cancelled_with_pr(conn: &Connection, plan_id: &str) -> Result<Vec<CancelledWithPr>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, pr_url FROM tasks
+         WHERE plan_id = ?1 AND state = 'cancelled' AND pr_url IS NOT NULL ORDER BY key",
+    )?;
+    let tasks: Vec<(String, String)> = stmt
+        .query_map(params![plan_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut att = conn.prepare(
+        "SELECT thread_id, run_dir FROM attempts WHERE plan_id = ?1 AND key = ?2 ORDER BY number",
+    )?;
+    let mut out = Vec::new();
+    for (key, pr_url) in tasks {
+        let attempts = att
+            .query_map(params![plan_id, key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    PathBuf::from(OsString::from_vec(r.get(1)?)),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        out.push(CancelledWithPr {
+            key,
+            pr_url,
+            attempts,
+        });
+    }
+    Ok(out)
+}
+
+/// An attempt that has a clean note.
+pub struct CleanNote {
+    pub plan_id: String,
+    pub key: String,
+    pub thread: String,
+    pub run_dir: PathBuf,
+    pub note: String,
+}
+
+/// Each attempt that has a clean note, in plan, key and attempt order.
+pub fn clean_notes(conn: &Connection) -> Result<Vec<CleanNote>> {
+    let mut stmt = conn.prepare(
+        "SELECT plan_id, key, thread_id, run_dir, clean_note FROM attempts
+         WHERE clean_note IS NOT NULL ORDER BY plan_id, key, number",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(CleanNote {
+            plan_id: r.get(0)?,
+            key: r.get(1)?,
+            thread: r.get(2)?,
+            run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
+            note: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The plan id, key and current state of the task that has an attempt whose
@@ -2553,6 +2644,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("k".to_string(), None));
+    }
+
+    #[test]
+    fn the_clean_note_column_is_added_on_open_and_a_note_is_stored_replaced_and_cleared() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, thread_id TEXT, task_hash TEXT, parent_key TEXT, from_commit TEXT);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO attempts (plan_id, key, thread_id) VALUES ('p', 'k', 't1')",
+            [],
+        )
+        .unwrap();
+        let has_column = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('attempts') WHERE name = 'clean_note'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(has_column(&c), 0);
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(has_column(&c), 1);
+        let note = |c: &Connection| -> Option<String> {
+            c.query_row("SELECT clean_note FROM attempts", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(note(&c), None);
+        set_clean_note(&mut c, "t1", Some("first")).unwrap();
+        assert_eq!(note(&c), Some("first".to_string()));
+        set_clean_note(&mut c, "t1", Some("second")).unwrap();
+        assert_eq!(note(&c), Some("second".to_string()));
+        set_clean_note(&mut c, "t1", None).unwrap();
+        assert_eq!(note(&c), None);
     }
 
     /// A temporary run root, and task `a` running with an open attempt whose

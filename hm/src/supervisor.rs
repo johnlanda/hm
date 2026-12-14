@@ -934,9 +934,15 @@ impl Supervisor {
                 let why = match done {
                     Ok(true) => {
                         eprintln!("hm work: {thread} is cleaned");
+                        work::set_clean_note(&mut self.conn, thread, None)?;
                         continue;
                     }
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        if crate::queue::thread_cleaned(run_dir, thread) == Some(true) {
+                            work::set_clean_note(&mut self.conn, thread, None)?;
+                        }
+                        continue;
+                    }
                     Err(e) => format!("{e:#}")
                         .lines()
                         .rev()
@@ -946,7 +952,24 @@ impl Supervisor {
                 if before.get(thread) != Some(&why) {
                     eprintln!("hm work: {thread} is not cleaned: {why}");
                 }
+                work::set_clean_note(&mut self.conn, thread, Some(&why))?;
                 self.uncleaned.insert(thread.clone(), why);
+            }
+        }
+        // A task cancelled with a pull request is not cleaned here: each of
+        // its attempts that is not recorded as cleaned says so.
+        for t in work::cancelled_with_pr(&self.conn, plan_id)? {
+            if !plan.tasks.iter().any(|p| p.key == t.key) {
+                continue;
+            }
+            let note = format!(
+                "skipped: pull request {} is recorded for this task; a person runs hm clean",
+                t.pr_url
+            );
+            for (thread, run_dir) in &t.attempts {
+                let note = (crate::queue::thread_cleaned(run_dir, thread) != Some(true))
+                    .then_some(note.as_str());
+                work::set_clean_note(&mut self.conn, thread, note)?;
             }
         }
         Ok(())
@@ -1386,10 +1409,17 @@ impl Supervisor {
                 .iter()
                 .filter(|c| listed(&c.key))
             {
-                let earlier = c.earlier.iter().map(|e| &e.thread);
-                if std::iter::once(&c.thread)
+                // Owed, not recorded as cleaned and with no note; a thread
+                // tried in this process that had nothing to clean is not
+                // waited on again.
+                let earlier = c.earlier.iter().map(|e| (&e.thread, &e.run_dir, &e.note));
+                if std::iter::once((&c.thread, &c.run_dir, &c.note))
                     .chain(earlier)
-                    .any(|t| !self.tried.contains(t))
+                    .any(|(t, dir, note)| {
+                        note.is_none()
+                            && !self.tried.contains(t)
+                            && crate::queue::thread_cleaned(dir, t) != Some(true)
+                    })
                 {
                     return Ok(true);
                 }
@@ -1652,9 +1682,7 @@ impl Supervisor {
         // A plan halted in the last pass (its destination could not be
         // fetched, say) is in the report even when its approval still verifies.
         let waiting = self.one.is_none()
-            && (!self.uncleaned.is_empty()
-                || !self.halts.is_empty()
-                || !needs::lines(&self.conn, &self.repo)?.is_empty());
+            && (!self.halts.is_empty() || !needs::lines(&self.conn, &self.repo)?.is_empty());
         Ok(if waiting {
             ExitCode::from(1)
         } else {

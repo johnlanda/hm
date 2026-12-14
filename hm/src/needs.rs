@@ -1,9 +1,10 @@
 //! What waits on a person (`hm/docs/panel.md` P6, P8): the lines of the work
 //! database and the stored plans that `hm work` will not act on itself.
 //!
-//! The kinds are fixed: `needs_person`, `publish`, `blocked` and `halted`.
-//! A finished plan, one with task rows that are all `merged` or `cancelled`,
-//! gives no line. A task that only waits for another, or is held, gives none.
+//! The kinds are fixed: `needs_person`, `publish`, `blocked`, `halted` and
+//! `cleanup` (an attempt with a clean note whose thread is not recorded as
+//! cleaned, whatever its plan). A finished plan, one with task rows that are
+//! all `merged` or `cancelled`, gives no other line. A task that only waits for another, or is held, gives none.
 
 use std::path::Path;
 
@@ -20,6 +21,7 @@ pub enum Kind {
     Publish,
     Blocked,
     Halted,
+    Cleanup,
 }
 
 impl Kind {
@@ -29,6 +31,7 @@ impl Kind {
             Kind::Publish => "publish",
             Kind::Blocked => "blocked",
             Kind::Halted => "halted",
+            Kind::Cleanup => "cleanup",
         }
     }
 }
@@ -96,8 +99,22 @@ fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>>
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let observed = work::observable(conn)?;
+    // A note whose thread a person has cleaned by hand gives no line.
+    let notes: Vec<_> = work::clean_notes(conn)?
+        .into_iter()
+        .filter(|n| queue::thread_cleaned(&n.run_dir, &n.thread) != Some(true))
+        .collect();
     let mut out = Vec::new();
     for (id, standing) in plans {
+        // Whether the plan is finished or not, an uncleaned thread waits.
+        for n in notes.iter().filter(|n| &n.plan_id == id) {
+            out.push(Line {
+                kind: Kind::Cleanup,
+                plan_id: id.clone(),
+                key: Some(n.key.clone()),
+                reason: format!("{}: {}", n.thread, n.note),
+            });
+        }
         let mine: Vec<_> = tasks.iter().filter(|t| &t.0 == id).collect();
         let finished = mine
             .iter()
@@ -374,6 +391,54 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A run folder whose `run.db` records `p1-a-1` as cleaned when `cleaned`.
+    fn run_folder(name: &str, cleaned: bool) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hm-needs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Connection::open(dir.join("run.db")).unwrap();
+        c.execute_batch("CREATE TABLE cleaned (thread_id TEXT PRIMARY KEY, at INTEGER NOT NULL);")
+            .unwrap();
+        if cleaned {
+            c.execute(
+                "INSERT INTO cleaned (thread_id, at) VALUES ('p1-a-1', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn an_attempt_with_a_note_and_no_cleaned_record_is_a_cleanup_line() {
+        let dir = run_folder("note", false);
+        let c = db(("merged", None), ("merged", None), AUTO);
+        c.execute(
+            "UPDATE attempts SET clean_note = 'branch is checked out', run_dir = ?1",
+            [dir.as_os_str().as_encoded_bytes()],
+        )
+        .unwrap();
+        // The plan is finished, and the thread still waits.
+        assert_eq!(
+            of(&c, Standing::Served(plan())),
+            one(Kind::Cleanup, "a", "p1-a-1: branch is checked out")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_whose_thread_is_recorded_as_cleaned_gives_no_line() {
+        let dir = run_folder("cleaned", true);
+        let c = db(("merged", None), ("merged", None), AUTO);
+        c.execute(
+            "UPDATE attempts SET clean_note = 'branch is checked out', run_dir = ?1",
+            [dir.as_os_str().as_encoded_bytes()],
+        )
+        .unwrap();
+        assert_eq!(of(&c, Standing::Served(plan())), vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

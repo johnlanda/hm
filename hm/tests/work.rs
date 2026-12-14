@@ -1574,7 +1574,8 @@ fn every_approved_plan_gets_a_thread_in_one_run_and_the_lock_says_repository() {
     let w = s.spawn_repo("all", &[]);
     let pid = w.child.id();
     let f = w.finish();
-    assert!(f.ok, "{}", f.err);
+    // The tasks wait for a person to publish them.
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[
@@ -1597,7 +1598,7 @@ fn the_plan_approved_first_starts_first() {
     s.approve(&p2);
     s.approve(&p1);
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         s.lines("starts"),
         [format!("{p2}-b-1"), format!("{p1}-a-1")]
@@ -1617,7 +1618,7 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let p2 = s.plan(&plan_text(None, &[("b", "pa/x", &[]), ("c", "pc", &[])]));
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     let starts = s.lines("starts");
     let together = s.lines("together");
     let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
@@ -1683,7 +1684,7 @@ fn an_edited_plan_is_halted_alone_and_a_new_approval_is_picked_up() {
     assert_eq!(s.lines("starts"), [format!("{p2}-b-1")]);
     s.approve(&p1);
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[
@@ -1714,7 +1715,7 @@ fn a_finished_plan_is_never_halted_whatever_its_approval() {
     drop(conn);
     std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[(&p2, "approved", &["b  approved"])])
@@ -1827,7 +1828,7 @@ fn a_plan_approved_while_watching_is_started_without_a_restart() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     // The fake `gh` opens the pull request, which stays open.
     let o = s
         .hm(&["pr", "--run-dir"])
@@ -1864,4 +1865,140 @@ impl Setup {
             )
             .unwrap_or_default()
     }
+}
+
+impl Setup {
+    fn supervisor_record(&self) -> Option<work::SupervisorRecord> {
+        work::read_supervisor(&self.db()).unwrap()
+    }
+
+    fn wake(&self) -> i64 {
+        work::wake_count(&self.db()).unwrap()
+    }
+
+    fn wait_for_err(&self, w: &Work, text: &str) {
+        wait_for(text, || {
+            std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains(text))
+        });
+    }
+}
+
+#[test]
+fn a_second_supervisor_waits_for_one_that_is_leaving_and_starts_the_plan_approved_meanwhile() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &[]);
+    s.wait_for_starts(1);
+    let second = s.spawn_repo("second", &[]);
+    s.wait_for_err(
+        &second,
+        &format!("hm work: waiting for pid {} to exit", first.child.id()),
+    );
+    // The second is paused while it waits, so it cannot take the lock and
+    // finish before the plan is approved; the first leaves, and only then is
+    // the plan approved, so the first cannot be the one to start it.
+    let signal = |sig: &str| {
+        let o = Command::new("kill")
+            .args([sig, &second.child.id().to_string()])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    signal("-STOP");
+    let first_pid = first.child.id();
+    assert_eq!(first.finish().code, Some(1));
+    let r = s.supervisor_record().unwrap();
+    assert_eq!((r.pid, r.leaving), (first_pid, true));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    signal("-CONT");
+    let f = second.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.task(&p2, "b").0, "approved");
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p1}-a-1"), format!("{p2}-b-1")]
+    );
+    assert_eq!(s.wake(), 2);
+}
+
+#[test]
+fn a_second_supervisor_is_refused_at_once_by_a_watching_one() {
+    let s = Setup::new(&config(2, 3), 5, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &["--watch"]);
+    s.wait_for_starts(1);
+    let f = s.spawn_repo("second", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(f.err.contains("another hm work holds"), "{}", f.err);
+    assert!(!f.err.contains("waiting"), "{}", f.err);
+    kill(first);
+}
+
+#[test]
+fn a_second_supervisor_is_refused_by_one_serving_a_single_plan() {
+    let s = Setup::new(&config(2, 3), 5, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn(&p1, "first");
+    s.wait_for_starts(1);
+    let f = s.spawn_repo("second", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(
+        f.err.contains(&format!(
+            "hm work for {p1} holds the lock and serves that plan only"
+        )),
+        "{}",
+        f.err
+    );
+    kill(first);
+}
+
+#[test]
+fn a_third_supervisor_is_refused_while_one_waits() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &[]);
+    s.wait_for_starts(1);
+    let second = s.spawn_repo("second", &[]);
+    s.wait_for_err(&second, "waiting for pid");
+    let f = s.spawn_repo("third", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(
+        f.err.contains("another hm work is already waiting"),
+        "{}",
+        f.err
+    );
+    first.finish();
+    second.finish();
+}
+
+#[test]
+fn a_repository_supervisor_that_has_exited_left_its_record_leaving() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let w = s.spawn_repo("all", &[]);
+    let pid = w.child.id();
+    w.finish();
+    let r = s.supervisor_record().unwrap();
+    assert_eq!(
+        (r.scope.as_str(), r.leaving, r.watch, r.pid),
+        ("repository", true, false, pid)
+    );
+}
+
+#[test]
+fn approving_raises_the_wake_counter_and_a_refused_approval_does_not() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    assert_eq!(s.wake(), 0);
+    let id = s.import(&plan_text(None, &[("a", "pa", &[])]));
+    assert_eq!(s.wake(), 0);
+    s.approve(&id);
+    assert_eq!(s.wake(), 1);
+    let o = s
+        .hm(&["plan", "approve", "p99", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(s.wake(), 1);
 }

@@ -224,7 +224,8 @@ pub fn is_held(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM holds)", [], |r| r.get(0))?)
 }
 
-/// Hold (`true`) or release (`false`) starts. Repeating either changes nothing.
+/// Hold (`true`) or release (`false`) starts. Repeating either changes nothing
+/// but the wake counter, which a release raises.
 pub fn set_held(conn: &mut Connection, held: bool) -> Result<()> {
     let tx = immediate(conn)?;
     tx.execute_batch(HOLDS_TABLE)?;
@@ -232,8 +233,105 @@ pub fn set_held(conn: &mut Connection, held: bool) -> Result<()> {
         tx.execute("INSERT OR IGNORE INTO holds (id) VALUES (1)", [])?;
     } else {
         tx.execute("DELETE FROM holds", [])?;
+        raise_wake(&tx)?;
     }
     Ok(tx.commit()?)
+}
+
+/// The wake counter: one row, made when it is first raised. A database from
+/// before the table existed has none, which reads as 0.
+const WAKE_TABLE: &str = "CREATE TABLE IF NOT EXISTS wake (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    n  INTEGER NOT NULL
+)";
+
+/// The supervisor record: one row, written by `hm work` after it takes the
+/// lock. A database from before the table existed has none.
+const SUPERVISOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS supervisor (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    pid     INTEGER NOT NULL,
+    scope   TEXT NOT NULL,
+    watch   INTEGER NOT NULL,
+    leaving INTEGER NOT NULL
+)";
+
+/// Add 1 to the wake counter inside `tx`, the transaction of a change that
+/// gives a supervisor something to do.
+pub fn raise_wake(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(WAKE_TABLE)?;
+    tx.execute(
+        "INSERT INTO wake (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = n + 1",
+        [],
+    )?;
+    Ok(())
+}
+
+/// The wake counter; 0 when it was never raised. Reads only.
+pub fn wake_count(conn: &Connection) -> Result<i64> {
+    if !has_table(conn, "wake")? {
+        return Ok(0);
+    }
+    Ok(conn
+        .query_row("SELECT n FROM wake WHERE id = 1", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// What the supervisor holding `hm/work.lock` wrote about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorRecord {
+    pub pid: u32,
+    /// `repository` or a plan id.
+    pub scope: String,
+    pub watch: bool,
+    pub leaving: bool,
+}
+
+/// Write the record of this supervisor, with `leaving` 0, replacing any other.
+pub fn write_supervisor(conn: &mut Connection, pid: u32, scope: &str, watch: bool) -> Result<()> {
+    let tx = immediate(conn)?;
+    tx.execute_batch(SUPERVISOR_TABLE)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO supervisor (id, pid, scope, watch, leaving)
+         VALUES (1, ?1, ?2, ?3, 0)",
+        params![pid, scope, watch],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// The supervisor record; none in a database from before it existed. Reads only.
+pub fn read_supervisor(conn: &Connection) -> Result<Option<SupervisorRecord>> {
+    if !has_table(conn, "supervisor")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT pid, scope, watch, leaving FROM supervisor WHERE id = 1",
+            [],
+            |r| {
+                Ok(SupervisorRecord {
+                    pid: r.get(0)?,
+                    scope: r.get(1)?,
+                    watch: r.get::<_, i64>(2)? != 0,
+                    leaving: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// In one immediate transaction: if the wake counter is still `seen`, set
+/// `leaving` and return true; if it moved, change nothing and return false.
+pub fn record_leaving(conn: &mut Connection, seen: i64) -> Result<bool> {
+    let tx = immediate(conn)?;
+    if wake_count(&tx)? != seen {
+        return Ok(false);
+    }
+    if has_table(&tx, "supervisor")? {
+        tx.execute("UPDATE supervisor SET leaving = 1 WHERE id = 1", [])?;
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 /// The error of `record_attempt` when starts are held: nothing was recorded.
@@ -717,6 +815,7 @@ pub fn continue_task(
         "UPDATE tasks SET state = 'planned', reason = NULL WHERE plan_id = ?1 AND key = ?2",
         params![plan_id, key],
     )?;
+    raise_wake(&tx)?;
     tx.commit()?;
     Ok(thread)
 }
@@ -752,6 +851,24 @@ pub fn set_reason_if_approved(
     let tx = immediate(conn)?;
     let changed = tx.execute(
         "UPDATE tasks SET reason = ?3 WHERE plan_id = ?1 AND key = ?2 AND state = 'approved'",
+        params![plan_id, key, reason],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Store `reason` on a task that is still `planned`, when it differs from the
+/// one stored; whether anything changed. Nothing else about the task changes.
+pub fn set_reason_if_planned(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    reason: &str,
+) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET reason = ?3 WHERE plan_id = ?1 AND key = ?2 AND state = 'planned'
+           AND reason IS NOT ?3",
         params![plan_id, key, reason],
     )?;
     tx.commit()?;
@@ -2544,5 +2661,122 @@ mod tests {
         );
         assert_eq!(requests(&c), 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_wake_counter_is_0_and_the_record_absent_in_a_new_or_older_database() {
+        assert_eq!(wake_count(&conn()).unwrap(), 0);
+        assert_eq!(read_supervisor(&conn()).unwrap(), None);
+        // From before the change: neither table exists.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        assert_eq!(wake_count(&old).unwrap(), 0);
+        assert_eq!(read_supervisor(&old).unwrap(), None);
+    }
+
+    #[test]
+    fn continue_and_release_raise_the_counter_on_success_only() {
+        let (mut c, id) = stalled(1, "stalled", "stalled");
+        let (mut r, rid) = stalled(1, "stalled", "stalled");
+        r.execute("UPDATE tasks SET state = 'running' WHERE key = 'a'", [])
+            .unwrap();
+        assert!(continue_task(&mut r, "p3", "a", rid, 2).is_err());
+        assert_eq!(wake_count(&r).unwrap(), 0);
+        continue_task(&mut c, "p3", "a", id, 2).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 1);
+        set_held(&mut c, true).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 1);
+        set_held(&mut c, false).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 2);
+    }
+
+    fn approval_row() -> crate::approval::Approval {
+        crate::approval::Approval {
+            id: 0,
+            plan_id: "p3".into(),
+            plan_hash: "h".into(),
+            config_hash: "c".into(),
+            destination: crate::approval::Destination {
+                remote: "origin".into(),
+                push_url: "/r.git".into(),
+                repo: "o/r".into(),
+                branch: "main".into(),
+            },
+            approved_at: 1,
+        }
+    }
+
+    fn full_conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!("{}{SCHEMA}", crate::approval::SCHEMA))
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn an_approval_raises_the_counter_by_one() {
+        let mut c = full_conn();
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        let mut a = approval_row();
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 1);
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        assert_eq!(wake_count(&c).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_refused_approval_records_nothing_and_leaves_the_counter() {
+        let mut c = full_conn();
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        let mut a = approval_row();
+        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        ensure_tasks(&mut c, "p3", &plan).unwrap();
+        // An attempt whose recorded task hash is not the plan's.
+        let mut n = new("a", a.id, 3);
+        n.task_hash = "not the hash";
+        record_attempt(&mut c, &n).unwrap();
+        let before = wake_count(&c).unwrap();
+        let e = crate::approval::insert(&mut c, &plan, &mut approval_row()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has changed since attempt"),
+            "{e:#}"
+        );
+        assert_eq!(wake_count(&c).unwrap(), before);
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_release_that_fails_keeps_the_hold_and_the_counter() {
+        let mut c = conn();
+        set_held(&mut c, true).unwrap();
+        // A counter table that refuses the raise, so the release cannot commit.
+        c.execute_batch(
+            "CREATE TABLE wake (id INTEGER PRIMARY KEY CHECK (id = 1),
+                                n INTEGER NOT NULL CHECK (n < 1))",
+        )
+        .unwrap();
+        assert!(set_held(&mut c, false).is_err());
+        assert!(is_held(&c).unwrap());
+        assert_eq!(wake_count(&c).unwrap(), 0);
+    }
+
+    #[test]
+    fn leaving_is_recorded_only_if_the_counter_did_not_move() {
+        let mut c = conn();
+        write_supervisor(&mut c, 7, "repository", false).unwrap();
+        let seen = wake_count(&c).unwrap();
+        set_held(&mut c, false).unwrap();
+        assert!(!record_leaving(&mut c, seen).unwrap());
+        let r = read_supervisor(&c).unwrap().unwrap();
+        assert_eq!(
+            (r.pid, r.scope.as_str(), r.watch, r.leaving),
+            (7, "repository", false, false)
+        );
+        let seen = wake_count(&c).unwrap();
+        assert!(record_leaving(&mut c, seen).unwrap());
+        assert!(read_supervisor(&c).unwrap().unwrap().leaving);
     }
 }

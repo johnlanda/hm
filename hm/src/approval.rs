@@ -16,7 +16,7 @@ use crate::config::{self, Publish};
 use crate::engine::system_clock;
 use crate::{backlog, git, plan, work};
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS approvals (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     plan_id     TEXT NOT NULL,
@@ -180,8 +180,22 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
         approved_at: system_clock(),
     };
     let mut conn = open(repo)?;
+    insert(&mut conn, &loaded, &mut approval)?;
+    Ok(Approved {
+        approval,
+        tasks: loaded.tasks.len(),
+    })
+}
+
+/// In one transaction: refuse if a task that has an attempt changed, else
+/// record `approval` (setting its row id) and raise the wake counter.
+pub(crate) fn insert(
+    conn: &mut Connection,
+    loaded: &plan::Plan,
+    approval: &mut Approval,
+) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    work::check_attempts_unchanged(&tx, id, &loaded)?;
+    work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;
     tx.execute(
         "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -194,11 +208,9 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
         ],
     )?;
     approval.id = tx.last_insert_rowid();
+    work::raise_wake(&tx)?;
     tx.commit()?;
-    Ok(Approved {
-        approval,
-        tasks: loaded.tasks.len(),
-    })
+    Ok(())
 }
 
 /// The newest recorded approval of plan `id`, if any.

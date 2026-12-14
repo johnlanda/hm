@@ -2958,3 +2958,270 @@ fn a_cancelled_task_with_a_pull_request_is_looked_up_on_every_pass() {
     assert!(s.work().ok);
     assert!(s.views_of(1) >= 1);
 }
+
+// `hm work` with no plan id: what keeps `--watch` up and the exit status.
+
+struct Exit {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+impl Setup {
+    /// `hm work` with no plan id and `extra` options, left running, its output
+    /// in `<tag>.out` and `<tag>.err`; `poll` is the poll interval in seconds.
+    fn spawn_repo(&self, tag: &str, extra: &[&str], poll: &str) -> std::process::Child {
+        self.hm(&["work", "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.p("runs"))
+            .args(extra)
+            .env("HM_WORK_POLL_SECS", poll)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(self.p(&format!("{tag}.out"))).unwrap())
+            .stderr(std::fs::File::create(self.p(&format!("{tag}.err"))).unwrap())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Wait up to `secs` for `child` to exit; it is killed and the test fails
+    /// if it does not.
+    fn exit_of(&self, mut child: std::process::Child, tag: &str, secs: u64) -> Exit {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("hm work did not exit within {secs}s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let read = |ext: &str| std::fs::read_to_string(self.p(&format!("{tag}.{ext}"))).unwrap();
+        Exit {
+            code: status.code(),
+            out: read("out"),
+            err: read("err"),
+        }
+    }
+
+    /// `hm work` with no plan id until it exits.
+    fn repo_work(&self, tag: &str, extra: &[&str]) -> Exit {
+        let child = self.spawn_repo(tag, extra, "1");
+        self.exit_of(child, tag, 60)
+    }
+
+    /// The text of `hm queue`.
+    fn queue(&self) -> String {
+        let o = self
+            .hm(&["queue", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).into()
+    }
+
+    /// Import and approve a plan of `tasks`; returns its id.
+    fn another_plan(&self, tasks: &[(&str, &str)]) -> String {
+        std::fs::write(self.p("plan2.yaml"), plan_text(tasks)).unwrap();
+        let o = self
+            .hm(&["plan", "import", "plan2.yaml", "--repo"])
+            .arg(&self.repo)
+            .current_dir(&self.root.0)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let o = self
+            .hm(&["plan", "approve", &id, "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        id
+    }
+
+    /// Where the stored text of plan `id` is.
+    fn stored_plan(&self, id: &str) -> PathBuf {
+        std::fs::canonicalize(self.repo.join(".git/hm/plans"))
+            .unwrap()
+            .join(id)
+            .join("plan.yaml")
+    }
+
+    /// Task `a` approved, published and open on GitHub, as the only task.
+    fn open_alone() -> (Setup, String) {
+        let s = Setup::with_plan(&[("a", "")]);
+        assert!(s.work().ok);
+        s.by_hand("pr", "a");
+        let head = s.approved_commit("a");
+        s.view("OPEN", "main", &head, None);
+        (s, head)
+    }
+
+    /// Stacked `a` and `b`, with `a`'s request open for the first two looks
+    /// and closed after (while the file `later` exists); `view` is open.
+    fn closed_parent() -> (Setup, String, String) {
+        let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
+        let s = Setup::with_config(&[("a", ""), ("b", "a")], &config);
+        s.until_pr_is_opened();
+        let head = s.approved_commit("a");
+        // The two observations before the first pass see the request open; the
+        // check before the stacked start sees it closed (when `later` exists).
+        script(
+            &s.p("gh"),
+            "d=$(dirname \"$0\")\ncase \"$1 $2\" in\n\
+             \"pr view\") n=$(( $(cat \"$d/n\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$d/n\"; \
+             if [ -f \"$d/later\" ] && [ $n -gt 2 ]; then cat \"$d/later\"; \
+             else cat \"$d/view\"; fi;;\n\
+             \"pr list\") echo '[]';;\n\
+             *) exit 9;;\nesac\n",
+        );
+        s.view("CLOSED", "main", &head, None);
+        std::fs::rename(s.p("view"), s.p("later")).unwrap();
+        s.view("OPEN", "main", &head, None);
+        let why = format!("pull request {URL} of a is not open at its approved commit");
+        (s, head, why)
+    }
+}
+
+#[test]
+fn the_repository_supervisor_stays_up_for_an_open_request_until_it_is_merged_and_cleaned() {
+    let (s, head) = Setup::open_alone();
+    let mut w = s.spawn_repo("w", &["--watch"], "1");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let e = s.exit_of(w, "w", 30);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    assert_eq!(s.state("a"), "merged");
+    let cleaned = format!("{} is cleaned", s.thread("a"));
+    assert!(e.err.contains(&cleaned), "{}", e.err);
+}
+
+#[test]
+fn without_publish_auto_an_approved_task_ends_the_watch_with_status_one_at_once() {
+    let s = Setup::with_plan(&[("a", "")]);
+    // A poll interval that the test would not outlast.
+    let w = s.spawn_repo("w", &["--watch"], "600");
+    let e = s.exit_of(w, "w", 30);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.state("a"), "approved");
+    assert!(e.out.contains("a  approved"), "{}", e.out);
+}
+
+#[test]
+fn a_task_that_needs_a_person_ends_the_watch_with_status_one() {
+    let s = Setup::with_plan(&[("a", "")]);
+    std::fs::write(s.p("stall-a"), "").unwrap();
+    let e = s.repo_work("w", &["--watch"]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.state("a"), "needs_person");
+}
+
+#[test]
+fn held_starts_with_only_planned_tasks_end_the_watch_with_status_zero() {
+    let s = Setup::with_plan(&[("a", ""), ("b", "a")]);
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let e = s.repo_work("w", &["--watch"]);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    assert!(s.started().is_empty());
+    assert_eq!(s.state("a"), "planned");
+}
+
+#[test]
+fn a_plan_edited_after_approval_starts_nothing_and_ends_the_watch_with_status_one() {
+    let (s, head) = Setup::open_alone();
+    let p2 = s.another_plan(&[("c", "")]);
+    let stored = s.stored_plan(&p2);
+    let text = std::fs::read_to_string(&stored).unwrap();
+    std::fs::write(&stored, text + "# edited\n").unwrap();
+    let mut w = s.spawn_repo("w", &["--watch"], "1");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let e = s.exit_of(w, "w", 30);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert!(e.out.contains(&format!("{p2}  halted")), "{}", e.out);
+    assert_eq!(s.started(), [s.thread("a")]);
+}
+
+#[test]
+fn a_stacked_task_whose_parent_request_is_closed_keeps_its_reason_until_it_starts() {
+    let (s, _, why) = Setup::closed_parent();
+    // The open request keeps the watch up; the next observation sees it
+    // closed, which sends `a` to a person and ends the watch with status 1.
+    let e = s.repo_work("w", &["--watch"]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.state("a"), "needs_person");
+    assert!(
+        e.err.contains(&format!("b stays planned: {why}")),
+        "{}",
+        e.err
+    );
+    assert_eq!(s.task("b").0, "planned");
+    assert_eq!(s.task("b").1.as_deref(), Some(why.as_str()));
+    assert!(s.queue().contains(&why), "{}", s.queue());
+    // The request is open again and the check passes on a later run: the task
+    // starts and the reason is gone.
+    std::fs::remove_file(s.p("later")).unwrap();
+    let e = s.repo_work("w2", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.started(), [s.thread("a"), s.thread("b")]);
+    assert_eq!(s.task("b").0, "approved");
+    assert_eq!(s.task("b").1, None);
+}
+
+#[test]
+fn a_clean_that_fails_does_not_keep_the_watch_up_and_the_status_is_one() {
+    let (s, head) = Setup::open_alone();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    std::fs::write(s.run_dir("a").join("run.json"), "{}").unwrap();
+    let w = s.spawn_repo("w", &["--watch"], "600");
+    let e = s.exit_of(w, "w", 30);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.state("a"), "merged");
+    let line = format!("not cleaned  {}", s.thread("a"));
+    assert!(e.out.contains(&line), "{}", e.out);
+}
+
+#[test]
+fn a_plan_whose_destination_cannot_be_fetched_is_reported_halted_with_status_one() {
+    let s = Setup::with_plan(&[("a", "")]);
+    std::fs::rename(s.p("remote.git"), s.p("remote.gone")).unwrap();
+    let e = s.repo_work("w", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert!(e.out.contains(&format!("{}  halted", s.id)), "{}", e.out);
+    assert!(s.started().is_empty());
+}
+
+#[test]
+fn a_stacked_task_with_a_stored_reason_that_leaves_the_plan_ends_the_watch_with_status_zero() {
+    let (s, head, why) = Setup::closed_parent();
+    let e = s.repo_work("w", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.task("b").1.as_deref(), Some(why.as_str()));
+    // `b` leaves the plan, which is approved again.
+    std::fs::write(s.stored_plan(&s.id), plan_text(&[("a", "")])).unwrap();
+    let o = s
+        .hm(&["plan", "approve", &s.id, "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    std::fs::remove_file(s.p("later")).unwrap();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    let e = s.repo_work("w2", &["--watch"]);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    assert_eq!(s.state("a"), "merged");
+    let cleaned = format!("{} is cleaned", s.thread("a"));
+    assert!(e.err.contains(&cleaned), "{}", e.err);
+}

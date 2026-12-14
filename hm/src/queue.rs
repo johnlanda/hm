@@ -992,6 +992,9 @@ pub fn to_text(q: &Queue) -> String {
             out.push_str(&format!("  {}\n", n.text));
         }
     }
+    if q.held {
+        out.push_str("starts are held\n");
+    }
     match &q.supervisor {
         Some(SupervisorInfo { plan: Some(id), .. }) => {
             out.push_str(&format!("supervisor: plan {id}\n"))

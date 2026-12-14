@@ -160,7 +160,7 @@ If the thread was approved before the stop took effect, the attempt is finished 
 
 `hm hold [--repo <dir>]` and `hm release [--repo <dir>]` set and clear one flag for the repository, stored in the work database (`holds` table of `hm/work.db`) so that it is still set after any restart. A database from before the flag reads as not held. Each is idempotent, prints `starts are held` or `starts are released`, and exits 0.
 
-While the flag is set, `hm work` starts no new attempt of any task. It reads the flag on every pass before dispatching, and prints `hm work: starts are held; no task will start` once each time the flag changes to set. A planned task that would otherwise start is listed in the final report as `<key>  planned  starts are held`. `hm queue` prints `starts are held` as its first line (not in `--json`) while the flag is set, and nothing extra otherwise.
+While the flag is set, `hm work` starts no new attempt of any task. It reads the flag on every pass before dispatching, and prints `hm work: starts are held; no task will start` once each time the flag changes to set. A planned task that would otherwise start is listed in the final report as `<key>  planned  starts are held`. `hm queue` prints `starts are held` (not in `--json`) while the flag is set, first, or right after the `Needs you:` section when that is printed, and nothing extra otherwise.
 
 A hold does not cancel a task, stop a thread that is running (including one `hm work` adopts or starts again after a crash), or stop observing, publishing (`publish.auto`) or cleaning up. It is for the whole repository; there is none per plan or per task. `hm work` does not wait for a release: with only held tasks left it exits, as it does for any task that waits on a person.
 

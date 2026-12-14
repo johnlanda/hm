@@ -316,9 +316,6 @@ fn real_main() -> Result<ExitCode> {
         if json {
             println!("{}", hm::queue::to_json(&queue));
         } else {
-            if queue.held {
-                println!("starts are held");
-            }
             print!("{}", hm::queue::to_text(&queue));
         }
         return Ok(ExitCode::SUCCESS);

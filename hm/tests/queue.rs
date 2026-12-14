@@ -1307,7 +1307,23 @@ fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
     drop(lock);
     // Nothing is needed once the only task waits for a person.
     fx.set("p1", "a", "needs_person", Some("stalled"), None);
-    assert_eq!(first(&fx), "Needs you:");
+    let text = fx.ok(&["queue"]);
+    assert_eq!(
+        text,
+        "Needs you:\n  a of p1 needs you: stalled\np1  approved\n  a  needs_person  stalled\n"
+    );
+}
+
+#[test]
+fn starts_are_held_follows_the_needs_you_section() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    fx.ok(&["hold"]);
+    assert_eq!(
+        fx.ok(&["queue"]),
+        "Needs you:\n  a of p1 needs you: stalled\nstarts are held\n\
+         p1  approved\n  a  needs_person  stalled\n"
+    );
 }
 
 #[test]

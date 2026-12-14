@@ -227,6 +227,8 @@ pub struct EngineConfig {
     pub task: String,
     /// The commit the thread's branch started from.
     pub base_commit: String,
+    /// The commit a continued run started from, when it is not the base.
+    pub from_commit: Option<String>,
     /// The gate command, as stored for the thread.
     pub gate_command: String,
     /// How long a claim is held. A turn is cut off before the lease ends.
@@ -469,14 +471,26 @@ impl Engine {
         // Git decides which commit is submitted, not the agent.
         let head = git::head(&worktree)?;
         if head == before {
-            // No commit is a failed turn, not a gate failure. Any edits are
-            // left in place for the next attempt.
-            let why = if git::is_clean(&worktree)? {
-                "builder made no new commit and no changes"
-            } else {
-                "builder made no new commit; uncommitted changes were left in the worktree"
-            };
-            return self.release(m, generation, why);
+            let clean = git::is_clean(&worktree)?;
+            // A continued run's first turn may add nothing: the kept commit
+            // is then the request, and the gate and reviewer judge it.
+            let kept = m.in_reply_to.is_none()
+                && clean
+                && self
+                    .cfg
+                    .from_commit
+                    .as_deref()
+                    .is_some_and(|from| from != self.cfg.base_commit);
+            if !kept {
+                // No commit is a failed turn, not a gate failure. Any edits
+                // are left in place for the next attempt.
+                let why = if clean {
+                    "builder made no new commit and no changes"
+                } else {
+                    "builder made no new commit; uncommitted changes were left in the worktree"
+                };
+                return self.release(m, generation, why);
+            }
         }
         let exists = git::is_ancestor(&worktree, &self.cfg.base_commit, &head)?;
         let reply = Reply {

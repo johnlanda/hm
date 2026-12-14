@@ -207,6 +207,7 @@ struct Rig {
     db: PathBuf,
     worktree: PathBuf,
     base: String,
+    from: Option<String>,
     builds: Rc<RefCell<VecDeque<Build>>>,
     reviews: Rc<RefCell<VecDeque<Review>>>,
     checks: Rc<RefCell<VecDeque<Check>>>,
@@ -263,6 +264,7 @@ impl Rig {
             db,
             worktree,
             base,
+            from: None,
             builds: Rc::new(RefCell::new(builds.iter().copied().collect())),
             reviews: Rc::new(RefCell::new(reviews.iter().copied().collect())),
             checks: Rc::new(RefCell::new(checks.iter().copied().collect())),
@@ -284,6 +286,7 @@ impl Rig {
                 worktree: self.worktree.clone(),
                 task: "Do the work.".into(),
                 base_commit: self.base.clone(),
+                from_commit: self.from.clone(),
                 gate_command: "sh gate.sh".into(),
                 lease_secs: 100,
             },
@@ -445,6 +448,66 @@ fn a_builder_that_keeps_failing_exhausts_its_claims() {
     assert_eq!(rig.notice().reason, Reason::ClaimsExhausted);
     assert_eq!(rig.calls.borrow().builder, 2);
     rig.check();
+}
+
+/// Commit in the worktree and make that commit the run's `--from`.
+fn start_from_a_kept_commit(rig: &mut Rig) -> String {
+    std::fs::write(rig.worktree.join("kept.txt"), "kept").unwrap();
+    sh(&rig.worktree, &["add", "-A"]);
+    sh(&rig.worktree, &["commit", "-q", "-m", "kept"]);
+    let kept = rig.head();
+    rig.from = Some(kept.clone());
+    kept
+}
+
+fn released_for(rig: &Rig, why: &str) -> bool {
+    format!("{:?}", rig.store().events(TID).unwrap()).contains(why)
+}
+
+#[test]
+fn a_continued_run_whose_builder_adds_nothing_reviews_the_kept_commit() {
+    let mut rig = Rig::new(&[Build::Nothing], &[Review::Approve], &[Check::Pass]);
+    let kept = start_from_a_kept_commit(&mut rig);
+    let t = rig.engine().run().unwrap();
+
+    assert_eq!(t.phase, Phase::Approved);
+    assert_eq!(t.approved_commit, Some(kept.clone()));
+    assert_eq!(t.round, 1);
+    assert_eq!(rig.count("claim_expired"), 0);
+    let seen = rig.seen.borrow();
+    assert_eq!((seen[0].0, seen[0].1.as_str()), (1, kept.as_str()));
+    assert_eq!(rig.calls.borrow().gate, 1);
+}
+
+#[test]
+fn a_run_without_from_is_released_when_the_builder_adds_nothing() {
+    let rig = Rig::new(&[Build::Nothing], &[], &[]);
+    let mut engine = rig.engine();
+    engine.recover().unwrap();
+    engine.step().unwrap();
+
+    assert_eq!(rig.count("claim_expired"), 1);
+    assert_eq!(rig.calls.borrow().gate, 0);
+    assert!(released_for(
+        &rig,
+        "builder made no new commit and no changes"
+    ));
+}
+
+#[test]
+fn a_continued_run_with_uncommitted_changes_is_released() {
+    let mut rig = Rig::new(&[Build::EditOnly], &[], &[]);
+    start_from_a_kept_commit(&mut rig);
+    let mut engine = rig.engine();
+    engine.recover().unwrap();
+    engine.step().unwrap();
+
+    assert_eq!(rig.count("claim_expired"), 1);
+    assert_eq!(rig.calls.borrow().gate, 0);
+    assert!(released_for(
+        &rig,
+        "builder made no new commit; uncommitted changes were left in the worktree"
+    ));
 }
 
 #[test]

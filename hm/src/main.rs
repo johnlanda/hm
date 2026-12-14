@@ -1419,7 +1419,16 @@ fn pr(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
             if dry {
                 if json {
                     let (commit, text) = hm::pr::preview_text(&store, &cfg)?;
-                    print_pr_json(&cfg, &commit, &text, None, Some(&url))?;
+                    // The base the pull request was opened against, as the
+                    // stack stands now.
+                    let base = match &conn {
+                        Some(conn) => match hm::pr::stack_base_below(conn, &cfg, &run_dir)? {
+                            hm::pr::StackBase::Branch(b) => Some(b),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    print_pr_json(&cfg, &commit, &text, base.as_deref(), Some(&url))?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 println!("{url}");

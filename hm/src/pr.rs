@@ -209,6 +209,16 @@ pub fn stack_base(
     if let Some(pr) = store.pull_request(cfg_str(cfg, "id")?)? {
         return Ok(StackBase::Recorded(pr.url));
     }
+    stack_base_below(conn, cfg, run_dir)
+}
+
+/// `stack_base` without looking for a recorded pull request: the branch below
+/// the run's, as it would be now.
+pub fn stack_base_below(
+    conn: &rusqlite::Connection,
+    cfg: &Value,
+    run_dir: &Path,
+) -> Result<StackBase> {
     let Some(at) = crate::work::attempt_of_run(conn, run_dir)? else {
         return Ok(StackBase::Unstacked);
     };
@@ -369,23 +379,14 @@ pub fn check_expected(store: &Store, cfg: &Value, expected: &Expected) -> Result
     let repo = Path::new(cfg_str(cfg, "repo")?);
     let (commit, text) = prepare(store, cfg)?;
     let destination = recorded_destination_hash(cfg)?;
-    if expected.destination.is_some() && destination.is_none() {
-        bail!(
-            "--expect-destination is refused: this thread has no recorded destination; \
-             nothing was changed"
-        );
-    }
+    let destination = destination.unwrap_or_else(|| "null".to_string());
     let text = match &expected.text {
         Some(_) => text_hash(repo, &text)?,
         None => String::new(),
     };
     for (name, now, want) in [
         ("commit", &commit, &expected.commit),
-        (
-            "destination",
-            &destination.unwrap_or_default(),
-            &expected.destination,
-        ),
+        ("destination", &destination, &expected.destination),
         ("text", &text, &expected.text),
     ] {
         if let Some(want) = want

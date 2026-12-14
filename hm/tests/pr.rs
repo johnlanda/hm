@@ -1129,6 +1129,62 @@ fn a_dry_run_of_a_recorded_plan_task_prints_the_url_and_the_scan_line() {
     );
 }
 
+fn preview_json(f: &Fixture) -> serde_json::Value {
+    let o = f.hm_no_repo(&["--dry-run", "--json"]);
+    assert!(o.status.success(), "{o:?}");
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn a_stale_confirmation_leaves_an_approved_plan_task_approved() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    let worktree = with_scan(&f, "touch \"$HM_SCAN_LOG.ran\"\n");
+    let v = preview_json(&f);
+    assert_eq!(v["base"], "hm/p1-a-1");
+    let other = f.path("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    sh(&other, &["init", "-q", "-b", "main"]);
+    let wrong = "0".repeat(40);
+    let before = f.remote_branches();
+    for (opt, value) in [
+        ("--expect-commit", wrong.clone()),
+        ("--expect-destination", wrong.clone()),
+        ("--expect-text", wrong.clone()),
+        ("--expect-repo", other.to_str().unwrap().to_string()),
+    ] {
+        let o = f.hm_no_repo(&[opt, &value]);
+        assert_eq!(o.status.code(), Some(1), "{opt}: {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("the confirmation no longer matches: ")
+                && err.contains("; nothing was changed"),
+            "{opt}: {err}"
+        );
+        assert_eq!(task_state(&f, "k"), "approved", "{opt}");
+        assert_eq!(f.remote_branches(), before, "{opt}");
+        assert_eq!(f.calls(), "", "{opt}");
+        assert!(!f.run_dir.join("scan.log").exists(), "{opt}");
+        assert_eq!(fetched(&f), "", "{opt}");
+    }
+    drop(worktree);
+}
+
+#[test]
+fn the_json_preview_of_a_recorded_stacked_task_keeps_its_base() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    let before = preview_json(&f);
+    assert_eq!(before["base"], "hm/p1-a-1");
+    assert_eq!(before["url"], serde_json::Value::Null);
+    assert!(f.hm_no_repo(&[]).status.success());
+    let after = preview_json(&f);
+    assert_eq!(after["base"], "hm/p1-a-1");
+    assert_eq!(after["url"], URL);
+    assert_eq!(after["text_hash"], before["text_hash"]);
+}
+
 const PARENT_URL: &str = "https://example.test/pull/10";
 const MIDDLE_URL: &str = "https://example.test/pull/11";
 

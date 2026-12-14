@@ -3104,6 +3104,18 @@ fn the_repository_supervisor_stays_up_for_an_open_request_until_it_is_merged_and
 }
 
 #[test]
+fn an_invalid_live_configuration_does_not_stop_the_watch_of_an_open_request() {
+    let (s, head) = Setup::open_alone();
+    std::fs::write(s.repo.join(".hm/config.yaml"), "not: [valid").unwrap();
+    let mut w = s.spawn_repo("w", &["--watch"], "1");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
+    let _ = head;
+    let _ = w.kill();
+    let _ = w.wait();
+}
+
+#[test]
 fn without_publish_auto_an_approved_task_ends_the_watch_with_status_one_at_once() {
     let s = Setup::with_plan(&[("a", "")]);
     // A poll interval that the test would not outlast.

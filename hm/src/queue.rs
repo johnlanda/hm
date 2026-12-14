@@ -492,7 +492,10 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     // existed) has nothing for a supervisor to do.
     let remains = db.is_file()
         && open_read_only(&db)
-            .and_then(|c| needs::work_remains(&c, repo, &served, stack, &clean_owed))
+            .and_then(|c| {
+                let owed = needs::owed_cleans(&c, repo, &served, &clean_owed)?;
+                needs::work_remains(&c, repo, &served, &|| Ok(stack), &owed)
+            })
             .unwrap_or(false);
     let covered = supervisor
         .as_ref()

@@ -1411,14 +1411,10 @@ impl Supervisor {
             .filter(|p| !self.is_halted(p))
             .cloned()
             .collect();
-        let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
-        needs::work_remains(
-            &self.conn,
-            &self.repo,
-            &served,
-            stack,
-            &crate::queue::clean_owed,
-        )
+        let owed = needs::owed_cleans(&self.conn, &self.repo, &served, &crate::queue::clean_owed)?;
+        // Read only when a task's readiness is asked for.
+        let stack = || Ok(config::load(&self.repo)?.is_some_and(|c| c.work.stack));
+        needs::work_remains(&self.conn, &self.repo, &served, &stack, &owed)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or

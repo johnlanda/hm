@@ -6,6 +6,7 @@
 //! cleaned, whatever its plan). A finished plan, one with task rows that are
 //! all `merged` or `cancelled`, gives no other line. A task that only waits for another, or is held, gives none.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
@@ -110,6 +111,42 @@ pub fn built_on_cancelled(conn: &Connection, plan_id: &str) -> Result<Vec<BuiltO
     Ok(out)
 }
 
+/// The threads of the `served` plans' listed tasks that are owed a clean:
+/// `merged`, or `cancelled` with no pull request, with no clean note, and for
+/// which `owed(run_dir, thread, merged)` (a look at the run folder, which the
+/// caller does) says so. The work database and the stored plans give the
+/// candidates.
+pub fn owed_cleans(
+    conn: &Connection,
+    repo: &Path,
+    served: &[String],
+    owed: &dyn Fn(&Path, &str, bool) -> bool,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for plan_id in served {
+        let Ok(plan) = plan::load_stored(plan_id, repo) else {
+            continue;
+        };
+        for c in work::cleanable(conn, plan_id)?
+            .iter()
+            .filter(|c| plan.tasks.iter().any(|t| t.key == c.key))
+        {
+            let earlier = c
+                .earlier
+                .iter()
+                .map(|e| (&e.thread, &e.run_dir, &e.note, false));
+            for (t, dir, note, merged) in
+                std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged)).chain(earlier)
+            {
+                if note.is_none() && owed(dir, t, merged) {
+                    out.insert(t.clone());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a repository supervisor with `--watch` has something left to do,
 /// from the work database and the stored plans alone: a task `running`,
 /// `cancelling` or `pr_open`, or `pushing` under `publish.auto`, of any plan;
@@ -119,15 +156,15 @@ pub fn built_on_cancelled(conn: &Connection, plan_id: &str) -> Result<Vec<BuiltO
 /// owed, or a clean owed (not recorded as cleaned, no note). A plan whose rows
 /// are all `merged` or `cancelled` has nothing to start.
 ///
-/// What is read elsewhere is given: `stack` is `work.stack` of the
-/// configuration, and `clean_owed(run_dir, thread, merged)` says whether a
-/// thread is owed a clean from its run folder.
+/// What is read elsewhere is given: `stack` returns `work.stack` of the
+/// configuration and is called only to decide whether a task may start, and
+/// `owed` holds the threads `owed_cleans` found owed a clean.
 pub fn work_remains(
     conn: &Connection,
     repo: &Path,
     served: &[String],
-    stack: bool,
-    clean_owed: &dyn Fn(&Path, &str, bool) -> bool,
+    stack: &dyn Fn() -> Result<bool>,
+    owed: &BTreeSet<String>,
 ) -> Result<bool> {
     let observed = work::observable(conn)?;
     let auto = |t: &work::Observed| auto_publish(&t.config_text);
@@ -168,7 +205,7 @@ pub fn work_remains(
                 .map(|e| (&e.thread, &e.run_dir, &e.note, false));
             if std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged))
                 .chain(earlier)
-                .any(|(t, dir, note, merged)| note.is_none() && clean_owed(dir, t, merged))
+                .any(|(t, _, note, _)| note.is_none() && owed.contains(t))
             {
                 return Ok(true);
             }
@@ -199,7 +236,7 @@ pub fn work_remains(
                 },
             })
             .collect();
-        let ready = work::next_ready(&plan, &rows, &[], stack).key;
+        let ready = work::next_ready(&plan, &rows, &[], stack()?).key;
         if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
             return Ok(true);
         }

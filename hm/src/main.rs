@@ -82,6 +82,12 @@ USAGE
       database. Both are idempotent and print `starts are held` or
       `starts are released`.
 
+  hm cancel, stop, continue, hold and release also take --expect-repo <dir>;
+  cancel, stop and continue also take --expect-approval <n|none> and
+  --expect-attempt <n>. They are refused, changing nothing, unless <dir> is
+  in the same repository and the plan's newest approval (its row id, or
+  none) and the task's newest attempt (its number, or 0) are as given.
+
   hm work [<plan id>] [--repo <path>] [--run-root <path>] [--watch]
       Supervise the approved plan: start its tasks as threads, up to the
       configuration's work.max_parallel for the repository, until every task
@@ -322,11 +328,10 @@ fn real_main() -> Result<ExitCode> {
     }
     if command == "hold" || command == "release" {
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm {command}`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, _) = parse_expectations(&opts, &raw, &command, false)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
         let hold = command == "hold";
         hm::work::set_held(&mut hm::approval::open(&repo)?, hold)?;
         println!("starts are {}", if hold { "held" } else { "released" });
@@ -339,12 +344,11 @@ fn real_main() -> Result<ExitCode> {
             bail!(CANCEL_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm cancel`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "cancel", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::cancel(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!("{}", hm::queue::cancel(&repo, &plan_id, &key, &expect)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stop" {
@@ -354,12 +358,11 @@ fn real_main() -> Result<ExitCode> {
             bail!(STOP_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm stop`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "stop", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::stop_task(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!("{}", hm::queue::stop_task(&repo, &plan_id, &key, &expect)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "continue" {
@@ -369,12 +372,14 @@ fn real_main() -> Result<ExitCode> {
             bail!(CONTINUE_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm continue`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "continue", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::continue_task(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!(
+            "{}",
+            hm::queue::continue_task(&repo, &plan_id, &key, &expect)?
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {
@@ -565,6 +570,59 @@ fn require_utf8(raw: &RawOptions, paths: &[&str]) -> Result<()> {
         if !paths.contains(&name.as_str()) && value.to_str().is_none() {
             bail!("--{name} is not valid UTF-8");
         }
+    }
+    Ok(())
+}
+
+/// The `--expect-*` options of `hm cancel`, `stop`, `continue`, `hold` and
+/// `release`, after refusing every other option but `--repo`. `task` says
+/// whether the command takes `--expect-approval` and `--expect-attempt`.
+fn parse_expectations(
+    opts: &Options,
+    raw: &RawOptions,
+    command: &str,
+    task: bool,
+) -> Result<(Option<PathBuf>, hm::work::Expect)> {
+    let allowed: &[&str] = if task {
+        &["repo", "expect-repo", "expect-approval", "expect-attempt"]
+    } else {
+        &["repo", "expect-repo"]
+    };
+    if let Some(name) = opts.keys().find(|n| !allowed.contains(&n.as_str())) {
+        bail!("--{name} is not an option of `hm {command}`");
+    }
+    let mut expect = hm::work::Expect::default();
+    if let Some(v) = opts.get("expect-approval") {
+        expect.approval = Some(match v.as_str() {
+            "none" => None,
+            n => Some(
+                n.parse::<i64>()
+                    .map_err(|_| anyhow!("--expect-approval needs a number or none, not {v:?}"))?,
+            ),
+        });
+    }
+    if let Some(v) = opts.get("expect-attempt") {
+        expect.attempt = Some(
+            v.parse::<i64>()
+                .map_err(|_| anyhow!("--expect-attempt needs a number, not {v:?}"))?,
+        );
+    }
+    Ok((raw.get("expect-repo").map(PathBuf::from), expect))
+}
+
+/// Refuse unless `expected` and `repo` have the same common Git directory.
+fn check_expected_repo(expected: Option<&Path>, repo: &Path) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let want = std::fs::canonicalize(hm::git::common_dir(expected)?)?;
+    let now = std::fs::canonicalize(hm::git::common_dir(repo)?)?;
+    if want != now {
+        bail!(
+            "the confirmation no longer matches: repository is {}, not {}; nothing was changed",
+            now.display(),
+            want.display()
+        );
     }
     Ok(())
 }

@@ -97,6 +97,8 @@ pub struct QueuedPlan {
     pub finished: bool,
     /// The time of the plan's newest approval, as stored.
     pub approved_at: Option<i64>,
+    /// The row id of the plan's newest approval.
+    pub approval_id: Option<i64>,
     pub tasks: Vec<QueuedTask>,
     /// The groups of pull requests ready to merge; none for a plan that does
     /// not load or is finished.
@@ -305,6 +307,8 @@ struct Snapshot {
     attempts: HashMap<(String, String), Vec<AttemptRow>>,
     /// The time of each plan's newest approval.
     approved_at: HashMap<String, i64>,
+    /// The row id of each plan's newest approval.
+    approval_ids: HashMap<String, i64>,
     /// The tasks with a stop request.
     stops: Vec<(String, String)>,
 }
@@ -357,10 +361,18 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
         }
     }
     if has("approvals") {
-        let mut stmt = conn.prepare("SELECT plan_id, approved_at FROM approvals ORDER BY id")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut stmt =
+            conn.prepare("SELECT plan_id, approved_at, id FROM approvals ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (id, at) = row?;
+            let (id, at, row_id) = row?;
+            s.approval_ids.insert(id.clone(), row_id);
             if s.approved_at.insert(id.clone(), at).is_none() {
                 s.plan_ids.push(id.clone());
                 s.approved.push(id);
@@ -908,6 +920,7 @@ fn plans(
             halted: if finished { None } else { standing },
             finished,
             approved_at: snap.approved_at.get(&id).copied(),
+            approval_id: snap.approval_ids.get(&id).copied(),
             id,
             tasks,
         });
@@ -951,6 +964,7 @@ pub fn to_json(q: &Queue) -> Value {
             "halted": p.halted,
             "finished": p.finished,
             "approved_at": p.approved_at,
+            "approval_id": p.approval_id,
             "tasks": p.tasks.iter().map(|t| json!({
                 "key": t.key,
                 "title": t.title,
@@ -1051,16 +1065,22 @@ pub fn to_text(q: &Queue) -> String {
 
 /// Cancel a task that is not running and say what changed. The stored plan
 /// must load.
-pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+pub fn cancel(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> Result<String> {
     let plan = plan::load_stored(plan_id, repo)?;
     if !plan.tasks.iter().any(|t| t.key == key) {
         bail!("{plan_id} has no task {key}");
     }
     let mut conn = approval::open(repo)?;
-    // A plan that has not been run has no rows yet.
-    work::ensure_tasks(&mut conn, plan_id, &plan)?;
+    // A plan that has not been run has no rows yet. With an expectation they
+    // are made by the cancelling transaction, so a refusal writes nothing.
+    let ensure = if expect.is_empty() {
+        work::ensure_tasks(&mut conn, plan_id, &plan)?;
+        None
+    } else {
+        Some(&plan)
+    };
     // What changed is reported by the cancelling transaction itself.
-    let done = work::cancel(&mut conn, plan_id, key)?;
+    let done = work::cancel_expecting(&mut conn, plan_id, key, expect, ensure)?;
     let mut out = match (&done.pr_url, done.pending) {
         (Some(url), true) => format!(
             "Cancel of {key} of {plan_id} requested (it was {}); hm work closes {url} first.\n",
@@ -1091,7 +1111,7 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
 
 /// Ask a running task's thread to stop, and say so. Needs no approval check:
 /// stopping must work whatever has changed since.
-pub fn stop_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+pub fn stop_task(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> Result<String> {
     // The recorded task decides, read without creating or changing anything:
     // an edited or unloadable plan does not hide a running task, and a
     // refusal leaves no database behind.
@@ -1114,13 +1134,18 @@ pub fn stop_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
         }
     }
     let mut conn = approval::open(repo)?;
-    work::request_stop(&mut conn, plan_id, key)?;
+    work::request_stop_expecting(&mut conn, plan_id, key, expect)?;
     Ok(format!("{key} of {plan_id} will stop\n"))
 }
 
 /// Return a stalled task to `planned` with its work kept, if the plan's newest
 /// approval verifies, and say so. The task starts under `hm work`.
-pub fn continue_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
+pub fn continue_task(
+    repo: &Path,
+    plan_id: &str,
+    key: &str,
+    expect: &work::Expect,
+) -> Result<String> {
     let plan = plan::load_stored(plan_id, repo)?;
     if !plan.tasks.iter().any(|t| t.key == key) {
         bail!("{plan_id} has no task {key}");
@@ -1135,7 +1160,14 @@ pub fn continue_task(repo: &Path, plan_id: &str, key: &str) -> Result<String> {
     }
     // A task with no row yet is planned; nothing is written for it.
     let mut conn = approval::open(repo)?;
-    let thread = work::continue_task(&mut conn, plan_id, key, approval.id, config.work.max_starts)?;
+    let thread = work::continue_task_expecting(
+        &mut conn,
+        plan_id,
+        key,
+        approval.id,
+        config.work.max_starts,
+        expect,
+    )?;
     Ok(format!("{key} of {plan_id} will continue from {thread}\n"))
 }
 

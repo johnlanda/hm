@@ -352,6 +352,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
             keys(p),
             [
                 "approval",
+                "approval_id",
                 "approved_at",
                 "finished",
                 "halted",
@@ -861,6 +862,101 @@ fn queue_says_starts_are_held_only_while_they_are() {
     assert_eq!(v["held"], true);
     assert_eq!(fx.ok(&["release"]), "starts are released\n");
     assert_eq!(fx.ok(&["queue"]), before);
+}
+
+// ------------------------------------------------------- confirmed values
+
+const NO_MATCH: &str = "the confirmation no longer matches";
+
+#[test]
+fn cancel_checks_the_confirmed_attempt() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &[])]);
+    let o = fx
+        .hm(&["cancel", &id, "a", "--expect-attempt", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&format!(
+            "{NO_MATCH}: attempt is 0, not 1; nothing was changed"
+        )),
+        "{o:?}"
+    );
+    // Nothing was written, not even the rows of a plan that was never run.
+    let rows: i64 = fx
+        .db()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(
+        fx.ok(&["cancel", &id, "a", "--expect-attempt", "0"]),
+        "Cancelled a of p1 (it was planned).\n"
+    );
+    assert_eq!(fx.state(&id, "a").0, "cancelled");
+    // A value that is not a number is an option error.
+    let o = fx
+        .hm(&["cancel", &id, "b", "--expect-attempt", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(NO_MATCH));
+    // A command that takes no task options refuses them.
+    let o = fx.hm(&["hold", "--expect-attempt", "0"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn hold_of_another_repository_is_refused_and_a_linked_worktree_is_accepted() {
+    let fx = Fx::new();
+    let other = TempDir::new("queue-other");
+    git(&other.0, &["init", "-q", "-b", "main"]);
+    let o = fx
+        .hm(&["hold", "--expect-repo", other.0.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains(NO_MATCH));
+    assert_eq!(queue_json(&fx)["held"], false);
+    let linked = fx.root.0.join("linked");
+    git(
+        &fx.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "-b",
+            "side",
+        ],
+    );
+    assert_eq!(
+        fx.ok(&["hold", "--expect-repo", linked.to_str().unwrap()]),
+        "starts are held\n"
+    );
+    assert_eq!(queue_json(&fx)["held"], true);
+    assert_eq!(
+        fx.ok(&["release", "--expect-repo", linked.to_str().unwrap()]),
+        "starts are released\n"
+    );
+    assert_eq!(queue_json(&fx)["held"], false);
+}
+
+#[test]
+fn queue_json_gives_the_newest_approval_row_id() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    assert_eq!(queue_json(&fx)["plans"][0]["approval_id"], Value::Null);
+    fx.ok(&["plan", "approve", &id]);
+    let first = queue_json(&fx)["plans"][0]["approval_id"].as_i64().unwrap();
+    fx.ok(&["plan", "approve", &id]);
+    let second = queue_json(&fx)["plans"][0]["approval_id"].as_i64().unwrap();
+    assert!(second > first);
+    let newest: i64 = fx
+        .db()
+        .query_row("SELECT MAX(id) FROM approvals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(second, newest);
 }
 
 // ---------------------------------------------------------------- v2 facts

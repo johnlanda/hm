@@ -1574,7 +1574,8 @@ fn every_approved_plan_gets_a_thread_in_one_run_and_the_lock_says_repository() {
     let w = s.spawn_repo("all", &[]);
     let pid = w.child.id();
     let f = w.finish();
-    assert!(f.ok, "{}", f.err);
+    // The tasks wait for a person to publish them.
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[
@@ -1597,7 +1598,7 @@ fn the_plan_approved_first_starts_first() {
     s.approve(&p2);
     s.approve(&p1);
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         s.lines("starts"),
         [format!("{p2}-b-1"), format!("{p1}-a-1")]
@@ -1617,7 +1618,7 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let p2 = s.plan(&plan_text(None, &[("b", "pa/x", &[]), ("c", "pc", &[])]));
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     let starts = s.lines("starts");
     let together = s.lines("together");
     let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
@@ -1683,7 +1684,7 @@ fn an_edited_plan_is_halted_alone_and_a_new_approval_is_picked_up() {
     assert_eq!(s.lines("starts"), [format!("{p2}-b-1")]);
     s.approve(&p1);
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[
@@ -1714,7 +1715,7 @@ fn a_finished_plan_is_never_halted_whatever_its_approval() {
     drop(conn);
     std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
         lines_of(&f),
         plan_lines(&[(&p2, "approved", &["b  approved"])])
@@ -1827,7 +1828,7 @@ fn a_plan_approved_while_watching_is_started_without_a_restart() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let f = s.work_all();
-    assert!(f.ok, "{}", f.err);
+    assert_eq!(f.code, Some(1), "{}", f.err);
     // The fake `gh` opens the pull request, which stays open.
     let o = s
         .hm(&["pr", "--run-dir"])

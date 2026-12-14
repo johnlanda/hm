@@ -758,6 +758,24 @@ pub fn set_reason_if_approved(
     Ok(changed == 1)
 }
 
+/// Store `reason` on a task that is still `planned`, when it differs from the
+/// one stored; whether anything changed. Nothing else about the task changes.
+pub fn set_reason_if_planned(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    reason: &str,
+) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET reason = ?3 WHERE plan_id = ?1 AND key = ?2 AND state = 'planned'
+           AND reason IS NOT ?3",
+        params![plan_id, key, reason],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
 /// Every task of every plan in `approved`, `pr_open`, `merged`, `needs_person`
 /// or `cancelling`, or `cancelled` with a pull request, with the newest approved attempt it has; a task without one
 /// is left out.

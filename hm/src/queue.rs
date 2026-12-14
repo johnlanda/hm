@@ -371,11 +371,14 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             .map(|(_, (row, pr_url))| match needs_of(&row.key) {
                 Some(needs) if row.state == "planned" => {
                     let state = |k: &str| states.get(k).copied();
-                    if stack && work::stackable(needs, state) {
+                    let waiting = if stack && work::stackable(needs, state) {
                         None
                     } else {
                         work::blocked_by_needs(needs, state)
-                    }
+                    };
+                    // What `hm work` stored when it left the task planned
+                    // comes first; what the needs say is the fallback.
+                    row.reason.clone().or(waiting)
                 }
                 _ if row.state == "running"
                     && snap.stops.contains(&(id.clone(), row.key.clone())) =>

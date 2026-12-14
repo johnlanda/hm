@@ -32,7 +32,7 @@ use crate::plan::{self, Plan, Task};
 use crate::protected;
 use crate::store::Store;
 use crate::work::{self, Attempt, NewAttempt, Observation, Outcome, TaskRow};
-use crate::{git, private, proc};
+use crate::{git, needs, private, proc};
 
 /// How often run locks that are waited on are looked at again.
 const DEFAULT_POLL_SECS: u64 = 30;
@@ -155,6 +155,12 @@ struct Supervisor {
     /// Whether the hold on starts was set when last looked at, so that the
     /// message is said once per change.
     held: bool,
+    /// The planned tasks `start_task` left planned in this pass, with why.
+    stays: BTreeMap<(String, String), String>,
+    /// Whether this pass recorded an attempt.
+    started: bool,
+    /// The threads whose clean was tried in this process, whatever came of it.
+    tried: BTreeSet<String>,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -222,6 +228,9 @@ pub fn run(
         view: PlanView::default(),
         uncleaned: BTreeMap::new(),
         held: false,
+        stays: BTreeMap::new(),
+        started: false,
+        tried: BTreeSet::new(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.read_plans()?;
@@ -244,8 +253,9 @@ pub fn run(
             sup.clean_threads(&plan_id, &before)?;
         }
         sup.dispatch()?;
+        sup.store_reasons()?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
-        if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.pr_may_merge()?)) {
+        if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.stays_up()?)) {
             break;
         }
         sup.wait()?;
@@ -526,6 +536,8 @@ impl Supervisor {
     /// destination cannot be fetched, is halted and the others go on.
     fn dispatch(&mut self) -> Result<()> {
         let mut skipped: Vec<(String, String)> = Vec::new();
+        self.stays.clear();
+        self.started = false;
         'again: loop {
             self.adopt_open(true)?;
             let plans: Vec<String> = self
@@ -717,10 +729,7 @@ impl Supervisor {
                 continue;
             };
             let waiting = (t.state == "approved" && t.reason.is_none()) || t.state == "pushing";
-            let auto = Config::parse(&t.config_text, "the recorded configuration")
-                .ok()
-                .and_then(|c| c.publish)
-                .is_some_and(|p| p.auto);
+            let auto = needs::auto_publish(&t.config_text);
             if !waiting || !auto {
                 continue;
             }
@@ -829,7 +838,9 @@ impl Supervisor {
                         .map(|e| (&e.thread, &e.run_dir, &e.start_commit, false)),
                 );
             for (thread, run_dir, start, merged) in threads {
-                let why = match self.clean_one(run_dir, thread, start, merged) {
+                let done = self.clean_one(run_dir, thread, start, merged);
+                self.tried.insert(thread.clone());
+                let why = match done {
                     Ok(true) => {
                         eprintln!("hm work: {thread} is cleaned");
                         continue;
@@ -955,7 +966,7 @@ impl Supervisor {
                     start = commit;
                     parent = Some(p.as_str());
                 }
-                Err(why) => return Ok(self.stays_planned(task, &why)),
+                Err(why) => return Ok(self.stays_planned(plan_id, task, &why)),
             }
             // A sibling merged after the parent branched: wait for the
             // parent to be rebased, as for the parent itself.
@@ -968,7 +979,7 @@ impl Supervisor {
                     && !git::is_ancestor(&self.repo, m, &start)?
                 {
                     let why = format!("{start} does not contain {m}, the merge commit of {need}");
-                    return Ok(self.stays_planned(task, &why));
+                    return Ok(self.stays_planned(plan_id, task, &why));
                 }
             }
         }
@@ -986,9 +997,9 @@ impl Supervisor {
                         "{p} is now at {c}, not {}, the start commit",
                         e.start_commit
                     );
-                    return Ok(self.stays_planned(task, &why));
+                    return Ok(self.stays_planned(plan_id, task, &why));
                 }
-                Err(why) => return Ok(self.stays_planned(task, &why)),
+                Err(why) => return Ok(self.stays_planned(plan_id, task, &why)),
             }
         }
         let thread = work::next_thread_id(&self.conn, plan_id, &task.key)?;
@@ -1062,7 +1073,10 @@ impl Supervisor {
             from_commit.as_deref(),
         );
         let attempt = match recorded {
-            Ok(a) => a,
+            Ok(a) => {
+                self.started = true;
+                a
+            }
             // Held since the pass began: nothing was recorded, the task stays
             // planned, and the next look at the flag says so.
             Err(e) if e.downcast_ref::<work::Held>().is_some() => return Ok(false),
@@ -1098,11 +1112,28 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// Print the one line saying why `task` is not started; always false.
-    fn stays_planned(&self, task: &Task, why: &str) -> bool {
+    /// Print the one line saying why `task` is not started, and keep the
+    /// reason for `store_reasons`; always false.
+    fn stays_planned(&mut self, plan_id: &str, task: &Task, why: &str) -> bool {
         let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
         eprintln!("hm work: {} stays planned: {why}", task.key);
+        self.stays
+            .insert((plan_id.to_string(), task.key.clone()), why);
         false
+    }
+
+    /// At the end of a pass, store on each task that stayed `planned` the
+    /// reason it did, replacing a different one. A task that started has none.
+    fn store_reasons(&mut self) -> Result<()> {
+        let stays = std::mem::take(&mut self.stays);
+        // `hm work <plan id>` stores nothing.
+        if self.one.is_some() {
+            return Ok(());
+        }
+        for ((plan_id, key), why) in stays {
+            work::set_reason_if_planned(&mut self.conn, &plan_id, &key, &why)?;
+        }
+        Ok(())
     }
 
     /// The approved commit of the `pr_open` task `parent`, when its pull
@@ -1218,6 +1249,61 @@ impl Supervisor {
             }
         }
         Ok(None)
+    }
+
+    /// Whether `--watch` keeps this process up with no attempt open. For a
+    /// single plan, `pr_may_merge`. For the repository, only what this
+    /// process will do itself: a task `cancelling` or `pr_open`, or `pushing`
+    /// under `publish.auto`, of any plan; and, for the served plans that are
+    /// not halted, an `approved` task with no reason under `publish.auto`, a
+    /// task `next_ready` names that has no stored reason while starts are not
+    /// held, a drop owed, or a clean not yet tried in this process. A pass
+    /// that started something stays up.
+    fn stays_up(&self) -> Result<bool> {
+        if self.one.is_some() {
+            return self.pr_may_merge();
+        }
+        let observed = work::observable(&self.conn)?;
+        let auto = |t: &work::Observed| needs::auto_publish(&t.config_text);
+        let any_state: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('cancelling', 'pr_open'))",
+            [],
+            |r| r.get(0),
+        )?;
+        if self.started || any_state || observed.iter().any(|t| t.state == "pushing" && auto(t)) {
+            return Ok(true);
+        }
+        let held = work::is_held(&self.conn)?;
+        for plan_id in self.view.served.iter().filter(|p| !self.is_halted(p)) {
+            let publishes = observed.iter().any(|t| {
+                &t.plan_id == plan_id && t.state == "approved" && t.reason.is_none() && auto(t)
+            });
+            if publishes || !self.built_on_cancelled(plan_id)?.is_empty() {
+                return Ok(true);
+            }
+            for c in work::cleanable(&self.conn, plan_id)? {
+                let earlier = c.earlier.iter().map(|e| &e.thread);
+                if std::iter::once(&c.thread)
+                    .chain(earlier)
+                    .any(|t| !self.tried.contains(t))
+                {
+                    return Ok(true);
+                }
+            }
+            if held || self.view.finished.contains(plan_id) {
+                continue;
+            }
+            let Ok(plan) = plan::load_stored(plan_id, &self.repo) else {
+                continue;
+            };
+            let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
+            let rows = work::task_rows(&self.conn, plan_id, &plan)?;
+            let ready = work::next_ready(&plan, &rows, &[], stack).key;
+            if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or
@@ -1446,17 +1532,13 @@ impl Supervisor {
     /// Every task of the plan with its state and reason; for the repository,
     /// each plan that is not finished, in plan order, with its approval.
     fn report(&self) -> Result<ExitCode> {
-        let mut halted = false;
         if let Some(one) = &self.one {
             self.report_tasks(one, "")?;
         } else {
             let (_, finished) = self.plans_with_rows()?;
             for id in self.view.ids.iter().filter(|id| !finished.contains(*id)) {
                 match self.halts.get(id) {
-                    Some(why) => {
-                        halted = true;
-                        println!("{id}  halted  {why}");
-                    }
+                    Some(why) => println!("{id}  halted  {why}"),
                     None => println!("{id}  approved"),
                 }
                 self.report_tasks(id, "  ")?;
@@ -1465,7 +1547,10 @@ impl Supervisor {
         for (thread, why) in &self.uncleaned {
             println!("not cleaned  {thread}  {why}");
         }
-        Ok(if halted {
+        // For the repository, 0 only when nothing waits on a person.
+        let waiting = self.one.is_none()
+            && (!self.uncleaned.is_empty() || !needs::lines(&self.conn, &self.repo)?.is_empty());
+        Ok(if waiting {
             ExitCode::from(1)
         } else {
             ExitCode::SUCCESS

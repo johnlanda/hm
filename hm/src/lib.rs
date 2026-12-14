@@ -16,6 +16,7 @@ pub mod herdr;
 pub mod invariants;
 pub mod lock;
 pub mod model;
+pub mod needs;
 pub mod notes;
 pub mod osc7501;
 pub mod plan;

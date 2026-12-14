@@ -1,0 +1,371 @@
+//! What waits on a person (`hm/docs/panel.md` P6, P8): the lines of the work
+//! database and the stored plans that `hm work` will not act on itself.
+//!
+//! The kinds are fixed: `needs_person`, `publish`, `blocked` and `halted`.
+//! A finished plan, one with task rows that are all `merged` or `cancelled`,
+//! gives no line. A task that only waits for another, or is held, gives none.
+
+use std::path::Path;
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+use crate::config::Config;
+use crate::plan::{self, Plan};
+use crate::{approval, queue, work};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    NeedsPerson,
+    Publish,
+    Blocked,
+    Halted,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::NeedsPerson => "needs_person",
+            Kind::Publish => "publish",
+            Kind::Blocked => "blocked",
+            Kind::Halted => "halted",
+        }
+    }
+}
+
+/// One thing that waits on a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub kind: Kind,
+    pub plan_id: String,
+    pub key: Option<String>,
+    pub reason: String,
+}
+
+/// Whether a plan is served (its approval verifies and it loads) or halted,
+/// and why: `not approved`, `changed` or `does not load`.
+pub enum Standing {
+    Served(Plan),
+    Halted(&'static str),
+}
+
+/// Whether the configuration recorded with an attempt has `publish.auto: true`.
+pub fn auto_publish(config_text: &str) -> bool {
+    Config::parse(config_text, "the recorded configuration")
+        .ok()
+        .and_then(|c| c.publish)
+        .is_some_and(|p| p.auto)
+}
+
+/// The standing of plan `id` as the supervisor reads it.
+pub fn standing(repo: &Path, id: &str) -> Result<Standing> {
+    let Ok(plan) = plan::load_stored(id, repo) else {
+        return Ok(Standing::Halted("does not load"));
+    };
+    if approval::latest(repo, id)?.is_none() {
+        return Ok(Standing::Halted("not approved"));
+    }
+    Ok(match approval::verify(repo, id) {
+        Ok(_) => Standing::Served(plan),
+        Err(_) => Standing::Halted("changed"),
+    })
+}
+
+/// The lines for every plan of the repository, in plan order.
+pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
+    let mut plans = Vec::new();
+    for id in queue::plan_ids(repo)? {
+        let standing = standing(repo, &id)?;
+        plans.push((id, standing));
+    }
+    collect(conn, &plans)
+}
+
+/// `lines` for plans whose standing is given.
+fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>> {
+    let mut stmt =
+        conn.prepare("SELECT plan_id, key, state, reason FROM tasks ORDER BY plan_id, key")?;
+    let tasks = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let observed = work::observable(conn)?;
+    let mut out = Vec::new();
+    for (id, standing) in plans {
+        let mine: Vec<_> = tasks.iter().filter(|t| &t.0 == id).collect();
+        let finished = mine
+            .iter()
+            .all(|t| matches!(t.2.as_str(), "merged" | "cancelled"));
+        if !mine.is_empty() && finished {
+            continue;
+        }
+        let line = |kind, key: Option<&str>, reason: &str| Line {
+            kind,
+            plan_id: id.clone(),
+            key: key.map(str::to_string),
+            reason: reason.to_string(),
+        };
+        if let Standing::Halted(why) = standing {
+            out.push(line(Kind::Halted, None, why));
+        }
+        for (_, key, state, reason) in mine {
+            let key = Some(key.as_str());
+            match state.as_str() {
+                "needs_person" => {
+                    let why = reason.as_deref().unwrap_or("needs a person");
+                    out.push(line(Kind::NeedsPerson, key, why));
+                }
+                "approved" | "pushing" => {
+                    let auto = observed
+                        .iter()
+                        .find(|o| &o.plan_id == id && Some(o.key.as_str()) == key)
+                        .is_some_and(|o| auto_publish(&o.config_text));
+                    match reason {
+                        Some(why) if state == "approved" => out.push(line(Kind::Publish, key, why)),
+                        _ if !auto => {
+                            out.push(line(Kind::Publish, key, "publish.auto is not true"));
+                        }
+                        _ => {}
+                    }
+                }
+                "planned" => {
+                    let Standing::Served(plan) = standing else {
+                        continue;
+                    };
+                    // A row of a task the approved plan no longer lists is not
+                    // reported anywhere, so it is not waited on either.
+                    let Some(task) = plan.tasks.iter().find(|t| Some(t.key.as_str()) == key) else {
+                        continue;
+                    };
+                    let cancelled = task.needs.iter().find(|n| {
+                        tasks
+                            .iter()
+                            .any(|o| &o.0 == id && &o.1 == *n && o.2 == "cancelled")
+                    });
+                    match (reason, cancelled) {
+                        (Some(why), _) => out.push(line(Kind::Blocked, key, why)),
+                        (None, Some(n)) => {
+                            let why = format!("needs {n}, which is cancelled");
+                            out.push(line(Kind::Blocked, key, &why));
+                        }
+                        (None, None) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUTO: &str = "version: 1\ngate: g\npublish:\n  repo: a/b\n  auto: true\n";
+    const MANUAL: &str = "version: 1\ngate: g\npublish:\n  repo: a/b\n";
+
+    fn plan() -> Plan {
+        let task = |k: &str, needs: &str| {
+            format!(
+                "- key: {k}\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [{k}]\n  needs: [{needs}]\n"
+            )
+        };
+        let y = format!("version: 1\ntasks:\n{}{}", task("a", ""), task("b", "a"));
+        plan::parse(y.as_bytes(), "t", 10).unwrap()
+    }
+
+    /// Tasks `a` and `b` of plan `p1` in the given states, `a` with an
+    /// approved attempt that recorded `config`.
+    fn db(a: (&str, Option<&str>), b: (&str, Option<&str>), config: &str) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(work::SCHEMA).unwrap();
+        for (k, (state, reason)) in [("a", a), ("b", b)] {
+            c.execute(
+                "INSERT INTO tasks (plan_id, key, state, reason) VALUES ('p1', ?1, ?2, ?3)",
+                rusqlite::params![k, state, reason],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+                 task_text, config_text, publish_json, approval_id, outcome, approved_commit,
+                 created_at)
+             VALUES ('p1', 'a', 1, 'p1-a-1', x'2f78', 's', 't', ?1, '{}', 1, 'approved', 'c', 0)",
+            [config],
+        )
+        .unwrap();
+        c
+    }
+
+    fn of(c: &Connection, standing: Standing) -> Vec<(Kind, Option<String>, String)> {
+        collect(c, &[("p1".to_string(), standing)])
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.kind, l.key, l.reason))
+            .collect()
+    }
+
+    fn one(kind: Kind, key: &str, why: &str) -> Vec<(Kind, Option<String>, String)> {
+        vec![(kind, Some(key.to_string()), why.to_string())]
+    }
+
+    #[test]
+    fn a_task_in_needs_person_is_a_line() {
+        let c = db(("needs_person", Some("stalled")), ("planned", None), AUTO);
+        assert_eq!(
+            of(&c, Standing::Served(plan())),
+            one(Kind::NeedsPerson, "a", "stalled")
+        );
+    }
+
+    #[test]
+    fn an_approved_task_with_a_reason_is_a_publish_line() {
+        let c = db(
+            ("approved", Some("publish failed: x")),
+            ("planned", None),
+            AUTO,
+        );
+        assert_eq!(
+            of(&c, Standing::Served(plan())),
+            one(Kind::Publish, "a", "publish failed: x")
+        );
+    }
+
+    #[test]
+    fn approved_or_pushing_without_auto_is_a_publish_line() {
+        for state in ["approved", "pushing"] {
+            let c = db((state, None), ("planned", None), MANUAL);
+            assert_eq!(
+                of(&c, Standing::Served(plan())),
+                one(Kind::Publish, "a", "publish.auto is not true")
+            );
+            let c = db((state, None), ("planned", None), AUTO);
+            assert_eq!(of(&c, Standing::Served(plan())), vec![]);
+        }
+    }
+
+    #[test]
+    fn a_planned_task_with_a_stored_reason_is_blocked() {
+        let c = db(("pr_open", None), ("planned", Some("a is not open")), AUTO);
+        assert_eq!(
+            of(&c, Standing::Served(plan())),
+            one(Kind::Blocked, "b", "a is not open")
+        );
+    }
+
+    #[test]
+    fn a_planned_row_the_plan_no_longer_lists_is_not_blocked() {
+        let c = db(("pr_open", None), ("planned", Some("stays planned")), AUTO);
+        let y = "version: 1\ntasks:\n- key: a\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [a]\n  needs: []\n";
+        let only_a = plan::parse(y.as_bytes(), "t", 10).unwrap();
+        assert_eq!(of(&c, Standing::Served(only_a)), vec![]);
+        let c = db(("cancelled", None), ("planned", None), AUTO);
+        let y = y.replace("key: a", "key: z");
+        let only_z = plan::parse(y.as_bytes(), "t", 10).unwrap();
+        assert_eq!(of(&c, Standing::Served(only_z)), vec![]);
+    }
+
+    #[test]
+    fn a_planned_task_that_needs_a_cancelled_task_is_blocked() {
+        let c = db(("cancelled", None), ("planned", None), AUTO);
+        assert_eq!(
+            of(&c, Standing::Served(plan())),
+            one(Kind::Blocked, "b", "needs a, which is cancelled")
+        );
+    }
+
+    /// A repository with a configuration that publishes to `origin`.
+    fn temp_repo() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hm-needs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".hm")).unwrap();
+        let remote = dir.join("remote.git");
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(
+            dir.join(".hm/config.yaml"),
+            "version: 1\ngate: \"true\"\npublish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Import the plan of the tests; returns its id and where it is stored.
+    fn import(repo: &Path) -> (String, std::path::PathBuf) {
+        let task = |k: &str| {
+            format!(
+                "- key: {k}\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [{k}]\n  needs: []\n"
+            )
+        };
+        let file = repo.join("plan.yaml");
+        std::fs::write(&file, format!("version: 1\ntasks:\n{}", task("a"))).unwrap();
+        let id = plan::import(&file, repo).unwrap();
+        let stored = crate::git::common_dir(repo)
+            .unwrap()
+            .join("hm/plans")
+            .join(&id)
+            .join("plan.yaml");
+        (id, stored)
+    }
+
+    #[test]
+    fn a_halted_plan_is_a_line_for_each_reason() {
+        let repo = temp_repo();
+        let (unapproved, _) = import(&repo);
+        let (edited, stored) = import(&repo);
+        approval::approve(&repo, &edited).unwrap();
+        assert!(matches!(
+            standing(&repo, &edited).unwrap(),
+            Standing::Served(_)
+        ));
+        let text = std::fs::read_to_string(&stored).unwrap();
+        std::fs::write(&stored, text + "# edited\n").unwrap();
+        let (broken, stored) = import(&repo);
+        approval::approve(&repo, &broken).unwrap();
+        std::fs::write(&stored, "not: [a plan").unwrap();
+        let conn = approval::open(&repo).unwrap();
+        let got: Vec<_> = lines(&conn, &repo)
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.kind, l.plan_id, l.key, l.reason))
+            .collect();
+        let halted = |id: &String, why: &str| (Kind::Halted, id.clone(), None, why.to_string());
+        assert_eq!(
+            got,
+            [
+                halted(&unapproved, "not approved"),
+                halted(&edited, "changed"),
+                halted(&broken, "does not load"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_finished_plan_and_a_held_planned_task_give_no_line() {
+        let c = db(("merged", None), ("cancelled", Some("r")), AUTO);
+        assert_eq!(of(&c, Standing::Halted("changed")), vec![]);
+        // `a` needs nothing, so it would start but for the hold.
+        let mut c = db(("planned", None), ("planned", None), AUTO);
+        work::set_held(&mut c, true).unwrap();
+        assert!(work::is_held(&c).unwrap());
+        assert_eq!(of(&c, Standing::Served(plan())), vec![]);
+    }
+}

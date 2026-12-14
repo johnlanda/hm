@@ -141,19 +141,27 @@ USAGE
   hm notice --run-dir <path> [--ack]
                                Read the final notice; --ack marks it read.
   hm pr     --run-dir <path> [--remote <name>] [--base <branch>] [--draft]
-            [--repo <owner>/<name>] [--dry-run]
+            [--repo <owner>/<name>] [--dry-run [--json]]
+            [--expect-repo <dir>] [--expect-commit <sha>]
+            [--expect-destination <hash>] [--expect-text <hash>]
                                Push an approved thread's commit to branch
                                hm/<id> on the remote (default origin) and open
                                a pull request with `gh`. Repeatable. Without
                                --repo the remote must be on github.com (not
                                so for a thread with a recorded destination).
                                --dry-run prints the title and body only (and
-                               the destination, for a thread that has one).
+                               the destination, for a thread that has one);
+                               with --json it prints one JSON object holding
+                               the commit, destination, text and their hashes.
+                               The --expect-* options refuse, changing
+                               nothing, unless the repository, commit,
+                               destination hash or text hash (title, newline,
+                               body) are those confirmed.
                                A thread started with publish in the
                                configuration is pushed to the address recorded
                                at its start; --remote, --repo and --base are
                                then refused.
-  hm clean  --run-dir <path> [--keep-remote | --abandon]
+  hm clean  --run-dir <path> [--keep-remote | --abandon] [--expect-repo <dir>]
                                After the pull request is merged, remove the
                                thread's worktree, local branch hm/<id> and
                                remote branch hm/<id> (--keep-remote keeps it).
@@ -217,6 +225,9 @@ fn real_main() -> Result<ExitCode> {
         let (opts, raw) = parse_os_options(args)?;
         if opts.contains_key("dry-run") {
             bail!("--dry-run is only for `hm pr`");
+        }
+        if opts.contains_key("json") {
+            bail!("--json is only for `hm pr --dry-run`");
         }
         if opts.contains_key("keep-remote") {
             bail!("--keep-remote is only for `hm clean`");
@@ -467,6 +478,9 @@ fn real_main() -> Result<ExitCode> {
             if opts.contains_key("dry-run") {
                 bail!("--dry-run is only for `hm pr`");
             }
+            if opts.contains_key("json") {
+                bail!("--json is only for `hm pr --dry-run`");
+            }
             if opts.contains_key("keep-remote") {
                 bail!("--keep-remote is only for `hm clean`");
             }
@@ -486,9 +500,17 @@ fn real_main() -> Result<ExitCode> {
         return result;
     }
     let (opts, raw) = parse_os_options(args)?;
-    require_utf8(&raw, &[])?;
+    let paths: &[&str] = if matches!(command.as_str(), "pr" | "clean") {
+        &["expect-repo"]
+    } else {
+        &[]
+    };
+    require_utf8(&raw, paths)?;
     if command != "pr" && opts.contains_key("dry-run") {
         bail!("--dry-run is only for `hm pr`");
+    }
+    if command != "pr" && opts.contains_key("json") {
+        bail!("--json is only for `hm pr --dry-run`");
     }
     if command != "clean" && opts.contains_key("keep-remote") {
         bail!("--keep-remote is only for `hm clean`");
@@ -499,8 +521,8 @@ fn real_main() -> Result<ExitCode> {
     match command.as_str() {
         "status" => status(&opts),
         "notice" => notice(&opts),
-        "pr" => pr(&opts),
-        "clean" => clean(&opts),
+        "pr" => pr(&opts, &raw),
+        "clean" => clean(&opts, &raw),
         "log" => {
             let (store, cfg) = open_run(&opts)?;
             print!("{}", store.export_jsonl(str_field(&cfg, "id")?)?);
@@ -547,7 +569,15 @@ fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
+            "abandon"
+                | "ack"
+                | "all"
+                | "dismiss"
+                | "draft"
+                | "dry-run"
+                | "json"
+                | "keep-remote"
+                | "watch"
         ) {
             opts.insert(name.to_string(), "true".to_string());
             raw.insert(name.to_string(), OsString::from("true"));
@@ -579,7 +609,15 @@ fn early_id(args: &[OsString]) -> Option<&str> {
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
+            "abandon"
+                | "ack"
+                | "all"
+                | "dismiss"
+                | "draft"
+                | "dry-run"
+                | "json"
+                | "keep-remote"
+                | "watch"
         ) {
             i += 1;
             continue;
@@ -1308,7 +1346,12 @@ fn status(opts: &Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn pr(opts: &Options) -> Result<ExitCode> {
+fn pr(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
+    let json = opts.contains_key("json");
+    if json && !opts.contains_key("dry-run") {
+        bail!("--json is only for `hm pr --dry-run`");
+    }
+    let expect_repo = raw.get("expect-repo").map(PathBuf::from);
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     // One `hm pr` at a time, and never beside a running engine.
     let _lock = RunLock::acquire(&run_dir)?;
@@ -1343,6 +1386,18 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         };
         bail!("task {key} of {plan_id} is {what}; nothing was pushed");
     }
+    // What a person confirmed, against what would be published now; before
+    // the scan, the fetch and the push intent.
+    check_expected_repo(expect_repo.as_deref(), Path::new(str_field(&cfg, "repo")?))?;
+    hm::pr::check_expected(
+        &store,
+        &cfg,
+        &hm::pr::Expected {
+            commit: opts.get("expect-commit").cloned(),
+            destination: opts.get("expect-destination").cloned(),
+            text: opts.get("expect-text").cloned(),
+        },
+    )?;
     // Before the base is looked up (which may fetch) and before the push
     // intent is recorded: a refusal touches nothing and changes no state.
     if !dry {
@@ -1362,6 +1417,11 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         hm::pr::StackBase::Unstacked => None,
         hm::pr::StackBase::Recorded(url) => {
             if dry {
+                if json {
+                    let (commit, text) = hm::pr::preview_text(&store, &cfg)?;
+                    print_pr_json(&cfg, &commit, &text, None, Some(&url))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 println!("{url}");
                 if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
                     println!("Scan: {scan} (not run)");
@@ -1391,6 +1451,18 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     };
     if dry {
         let text = hm::pr::dry_run(&store, &cfg)?;
+        if json {
+            let (commit, _) = hm::pr::preview_text(&store, &cfg)?;
+            let recorded_url = store.pull_request(str_field(&cfg, "id")?)?.map(|p| p.url);
+            print_pr_json(
+                &cfg,
+                &commit,
+                &text,
+                stack_base.as_deref(),
+                recorded_url.as_deref(),
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         if let Some(dest) = &recorded {
             println!("Destination:\n{}\n", dest.describe());
         }
@@ -1474,7 +1546,34 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn clean(opts: &Options) -> Result<ExitCode> {
+/// `hm pr --dry-run --json`: the commit, destination and text a person
+/// confirms, with the hashes to pass back.
+fn print_pr_json(
+    cfg: &Value,
+    commit: &str,
+    text: &hm::pr::PrText,
+    base: Option<&str>,
+    url: Option<&str>,
+) -> Result<()> {
+    let repo = Path::new(str_field(cfg, "repo")?);
+    let out = serde_json::json!({
+        "version": 1,
+        "thread": str_field(cfg, "id")?,
+        "commit": commit,
+        "destination": hm::pr::recorded_destination(cfg)?,
+        "destination_hash": hm::pr::recorded_destination_hash(cfg)?,
+        "base": base,
+        "title": text.title,
+        "body": text.body,
+        "text_hash": hm::pr::text_hash(repo, text)?,
+        "scan": cfg.get("scan").and_then(Value::as_str),
+        "url": url,
+    });
+    println!("{out}");
+    Ok(())
+}
+
+fn clean(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
     let (keep_remote, abandon) = (
         opts.contains_key("keep-remote"),
         opts.contains_key("abandon"),
@@ -1485,6 +1584,10 @@ fn clean(opts: &Options) -> Result<ExitCode> {
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     let _lock = RunLock::acquire(&run_dir)?;
     let (mut store, cfg) = open_run_dir(&run_dir)?;
+    check_expected_repo(
+        raw.get("expect-repo").map(PathBuf::from).as_deref(),
+        Path::new(str_field(&cfg, "repo")?),
+    )?;
     hm::clean::clean(&mut store, &cfg, keep_remote, abandon)?;
     Ok(ExitCode::SUCCESS)
 }

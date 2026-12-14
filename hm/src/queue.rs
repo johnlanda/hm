@@ -1063,9 +1063,20 @@ pub fn to_text(q: &Queue) -> String {
     out
 }
 
+/// Refuse a stale confirmation before any other check, reading the database
+/// without creating or changing it. The writing transaction checks again.
+fn precheck(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> Result<()> {
+    if expect.is_empty() {
+        return Ok(());
+    }
+    let db = approval::db_path(repo)?;
+    work::check_expect_stored(&db, plan_id, key, expect, open_read_only)
+}
+
 /// Cancel a task that is not running and say what changed. The stored plan
 /// must load.
 pub fn cancel(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> Result<String> {
+    precheck(repo, plan_id, key, expect)?;
     let plan = plan::load_stored(plan_id, repo)?;
     if !plan.tasks.iter().any(|t| t.key == key) {
         bail!("{plan_id} has no task {key}");
@@ -1112,6 +1123,7 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> R
 /// Ask a running task's thread to stop, and say so. Needs no approval check:
 /// stopping must work whatever has changed since.
 pub fn stop_task(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> Result<String> {
+    precheck(repo, plan_id, key, expect)?;
     // The recorded task decides, read without creating or changing anything:
     // an edited or unloadable plan does not hide a running task, and a
     // refusal leaves no database behind.
@@ -1146,6 +1158,7 @@ pub fn continue_task(
     key: &str,
     expect: &work::Expect,
 ) -> Result<String> {
+    precheck(repo, plan_id, key, expect)?;
     let plan = plan::load_stored(plan_id, repo)?;
     if !plan.tasks.iter().any(|t| t.key == key) {
         bail!("{plan_id} has no task {key}");

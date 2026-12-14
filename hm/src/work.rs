@@ -377,8 +377,11 @@ impl Expect {
 }
 
 /// Refuse unless the plan's newest approval and the task's newest attempt are
-/// what `expect` says. Reads only, inside the caller's transaction.
-fn check_expect(conn: &Connection, plan_id: &str, key: &str, expect: &Expect) -> Result<()> {
+/// what `expect` says. Reads only; a table that does not exist holds nothing.
+/// The writing commands call it inside their transaction; `check_expect_stored`
+/// calls it first so that a stale confirmation is named before any other
+/// refusal.
+pub fn check_expect(conn: &Connection, plan_id: &str, key: &str, expect: &Expect) -> Result<()> {
     let show = |v: Option<i64>| v.map_or("none".to_string(), |n| n.to_string());
     let mismatch = |name: &str, now: String, was: String| {
         anyhow!(
@@ -386,26 +389,54 @@ fn check_expect(conn: &Connection, plan_id: &str, key: &str, expect: &Expect) ->
         )
     };
     if let Some(want) = expect.approval {
-        let now: Option<i64> = conn.query_row(
-            "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
-            params![plan_id],
-            |r| r.get(0),
-        )?;
+        let now: Option<i64> = if has_table(conn, "approvals")? {
+            conn.query_row(
+                "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+                params![plan_id],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
         if now != want {
             return Err(mismatch("approval", show(now), show(want)));
         }
     }
     if let Some(want) = expect.attempt {
-        let now: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(number), 0) FROM attempts WHERE plan_id = ?1 AND key = ?2",
-            params![plan_id, key],
-            |r| r.get(0),
-        )?;
+        let now: i64 = if has_table(conn, "attempts")? {
+            conn.query_row(
+                "SELECT COALESCE(MAX(number), 0) FROM attempts WHERE plan_id = ?1 AND key = ?2",
+                params![plan_id, key],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
         if now != want {
             return Err(mismatch("attempt", now.to_string(), want.to_string()));
         }
     }
     Ok(())
+}
+
+/// `check_expect` against the database file at `db`, opened read-only and
+/// never created: no file holds no approval and no attempt.
+pub fn check_expect_stored(
+    db: &Path,
+    plan_id: &str,
+    key: &str,
+    expect: &Expect,
+    open: impl FnOnce(&Path) -> Result<Connection>,
+) -> Result<()> {
+    if expect.is_empty() {
+        return Ok(());
+    }
+    let conn = if db.is_file() {
+        open(db)?
+    } else {
+        Connection::open_in_memory()?
+    };
+    check_expect(&conn, plan_id, key, expect)
 }
 
 /// Insert a `planned` row for each task of `plan` that has none.
@@ -1545,6 +1576,7 @@ pub fn cancel_expecting(
     ensure: Option<&Plan>,
 ) -> Result<Cancelled> {
     let tx = immediate(conn)?;
+    check_expect(&tx, plan_id, key, expect)?;
     if let Some(plan) = ensure {
         for t in &plan.tasks {
             tx.execute(
@@ -1553,7 +1585,6 @@ pub fn cancel_expecting(
             )?;
         }
     }
-    check_expect(&tx, plan_id, key, expect)?;
     let was = match task_state(&tx, plan_id, key)?.as_deref() {
         None => bail!("{plan_id} has no task {key}"),
         Some("running") => bail!("task {key} is running; it cannot be cancelled"),
@@ -2851,136 +2882,180 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn mismatch(e: anyhow::Error, what: &str) {
-        assert_eq!(
-            e.to_string(),
-            format!("the confirmation no longer matches: {what}; nothing was changed")
-        );
-    }
+    mod expect {
+        use super::*;
 
-    #[test]
-    fn cancel_checks_the_confirmed_approval_and_attempt() {
-        let (mut c, id) = stalled(1, "stalled", "stalled");
-        let before = rows(&c);
-        let wrong_approval = Expect {
-            approval: Some(Some(id + 1)),
-            attempt: Some(1),
-        };
-        let e = cancel_expecting(&mut c, "p3", "a", &wrong_approval, None).unwrap_err();
-        mismatch(e, &format!("approval is {id}, not {}", id + 1));
-        let none = Expect {
-            approval: Some(None),
-            attempt: None,
-        };
-        let e = cancel_expecting(&mut c, "p3", "a", &none, None).unwrap_err();
-        mismatch(e, &format!("approval is {id}, not none"));
-        let wrong_attempt = Expect {
-            approval: Some(Some(id)),
-            attempt: Some(2),
-        };
-        let e = cancel_expecting(&mut c, "p3", "a", &wrong_attempt, None).unwrap_err();
-        mismatch(e, "attempt is 1, not 2");
-        assert_eq!(rows(&c), before);
-        let right = Expect {
-            approval: Some(Some(id)),
-            attempt: Some(1),
-        };
-        cancel_expecting(&mut c, "p3", "a", &right, None).unwrap();
-        assert_eq!(state(&c, "a").0, "cancelled");
-        // No attempt is 0, and a refusal makes no row for a task without one.
-        let mut fresh = conn();
-        let plan = plan_of(&[("a", &["pa"], &[])]);
-        let e = cancel_expecting(
-            &mut fresh,
-            "p3",
-            "a",
-            &Expect {
-                approval: None,
-                attempt: Some(1),
-            },
-            Some(&plan),
-        )
-        .unwrap_err();
-        mismatch(e, "attempt is 0, not 1");
-        assert!(rows(&fresh).is_empty());
-    }
+        fn mismatch(e: anyhow::Error, what: &str) {
+            assert_eq!(
+                e.to_string(),
+                format!("the confirmation no longer matches: {what}; nothing was changed")
+            );
+        }
 
-    #[test]
-    fn stop_checks_the_confirmed_approval_and_attempt() {
-        let (mut c, root, at) = running("expect");
-        let id: i64 = c
-            .query_row("SELECT MAX(id) FROM approvals", [], |r| r.get(0))
+        /// Every column of the task, attempt and stop request rows.
+        fn dump(c: &Connection) -> Vec<String> {
+            let mut out = Vec::new();
+            for table in ["tasks", "attempts", "stop_requests"] {
+                let mut stmt = c.prepare(&format!("SELECT * FROM {table}")).unwrap();
+                let n = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |r| {
+                        let mut line = format!("{table}:");
+                        for i in 0..n {
+                            line.push_str(&format!(
+                                " {:?}",
+                                r.get::<_, rusqlite::types::Value>(i)?
+                            ));
+                        }
+                        Ok(line)
+                    })
+                    .unwrap();
+                out.extend(rows.map(Result::unwrap));
+            }
+            out
+        }
+
+        /// Put a stop request on task `a`, so a command that touched it shows.
+        fn with_stop_request(c: &Connection) {
+            c.execute(
+                "INSERT INTO stop_requests (plan_id, key) VALUES ('p3', 'a')",
+                [],
+            )
             .unwrap();
-        let before = rows(&c);
-        let e = request_stop_expecting(
-            &mut c,
-            "p3",
-            "a",
-            &Expect {
+        }
+
+        #[test]
+        fn cancel_checks_the_confirmed_approval_and_attempt() {
+            let (mut c, id) = stalled(1, "stalled", "stalled");
+            with_stop_request(&c);
+            let before = dump(&c);
+            let wrong_approval = Expect {
                 approval: Some(Some(id + 1)),
                 attempt: Some(1),
-            },
-        )
-        .unwrap_err();
-        mismatch(e, &format!("approval is {id}, not {}", id + 1));
-        let e = request_stop_expecting(
-            &mut c,
-            "p3",
-            "a",
-            &Expect {
+            };
+            let e = cancel_expecting(&mut c, "p3", "a", &wrong_approval, None).unwrap_err();
+            mismatch(e, &format!("approval is {id}, not {}", id + 1));
+            assert_eq!(dump(&c), before);
+            let none = Expect {
+                approval: Some(None),
+                attempt: None,
+            };
+            let e = cancel_expecting(&mut c, "p3", "a", &none, None).unwrap_err();
+            mismatch(e, &format!("approval is {id}, not none"));
+            assert_eq!(dump(&c), before);
+            let wrong_attempt = Expect {
                 approval: Some(Some(id)),
-                attempt: Some(0),
-            },
-        )
-        .unwrap_err();
-        mismatch(e, "attempt is 1, not 0");
-        assert_eq!(rows(&c), before);
-        assert_eq!(requests(&c), 0);
-        assert!(!at.run_dir.join("stop").exists());
-        request_stop_expecting(
-            &mut c,
-            "p3",
-            "a",
-            &Expect {
+                attempt: Some(2),
+            };
+            let e = cancel_expecting(&mut c, "p3", "a", &wrong_attempt, None).unwrap_err();
+            mismatch(e, "attempt is 1, not 2");
+            assert_eq!(dump(&c), before);
+            let right = Expect {
                 approval: Some(Some(id)),
                 attempt: Some(1),
-            },
-        )
-        .unwrap();
-        assert_eq!(requests(&c), 1);
-        assert!(at.run_dir.join("stop").is_file());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn continue_checks_the_confirmed_approval_and_attempt() {
-        let (mut c, id) = stalled(1, "stalled", "stopped");
-        let before = rows(&c);
-        let go = |c: &mut Connection, approval, attempt| {
-            continue_task_expecting(
-                c,
+            };
+            cancel_expecting(&mut c, "p3", "a", &right, None).unwrap();
+            assert_eq!(state(&c, "a").0, "cancelled");
+            // No attempt is 0, and a refusal makes no row for a task without one.
+            let mut fresh = conn();
+            let plan = plan_of(&[("a", &["pa"], &[])]);
+            let e = cancel_expecting(
+                &mut fresh,
                 "p3",
                 "a",
-                id,
-                2,
                 &Expect {
-                    approval: Some(approval),
-                    attempt: Some(attempt),
+                    approval: None,
+                    attempt: Some(1),
+                },
+                Some(&plan),
+            )
+            .unwrap_err();
+            mismatch(e, "attempt is 0, not 1");
+            assert!(dump(&fresh).is_empty());
+        }
+
+        #[test]
+        fn stop_checks_the_confirmed_approval_and_attempt() {
+            let (mut c, root, at) = running("expect");
+            let id: i64 = c
+                .query_row("SELECT MAX(id) FROM approvals", [], |r| r.get(0))
+                .unwrap();
+            let before = dump(&c);
+            let e = request_stop_expecting(
+                &mut c,
+                "p3",
+                "a",
+                &Expect {
+                    approval: Some(Some(id + 1)),
+                    attempt: Some(1),
                 },
             )
-        };
-        mismatch(
-            go(&mut c, None, 1).unwrap_err(),
-            &format!("approval is {id}, not none"),
-        );
-        mismatch(
-            go(&mut c, Some(id + 1), 1).unwrap_err(),
-            &format!("approval is {id}, not {}", id + 1),
-        );
-        mismatch(go(&mut c, Some(id), 2).unwrap_err(), "attempt is 1, not 2");
-        assert_eq!(rows(&c), before);
-        assert_eq!(go(&mut c, Some(id), 1).unwrap(), "p3-a-1");
-        assert_eq!(state(&c, "a"), ("planned".into(), None));
+            .unwrap_err();
+            mismatch(e, &format!("approval is {id}, not {}", id + 1));
+            assert_eq!(dump(&c), before);
+            assert!(!at.run_dir.join("stop").exists());
+            let e = request_stop_expecting(
+                &mut c,
+                "p3",
+                "a",
+                &Expect {
+                    approval: Some(Some(id)),
+                    attempt: Some(0),
+                },
+            )
+            .unwrap_err();
+            mismatch(e, "attempt is 1, not 0");
+            assert_eq!(dump(&c), before);
+            assert_eq!(requests(&c), 0);
+            assert!(!at.run_dir.join("stop").exists());
+            request_stop_expecting(
+                &mut c,
+                "p3",
+                "a",
+                &Expect {
+                    approval: Some(Some(id)),
+                    attempt: Some(1),
+                },
+            )
+            .unwrap();
+            assert_eq!(requests(&c), 1);
+            assert!(at.run_dir.join("stop").is_file());
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn continue_checks_the_confirmed_approval_and_attempt() {
+            let (mut c, id) = stalled(1, "stalled", "stopped");
+            with_stop_request(&c);
+            let before = dump(&c);
+            let go = |c: &mut Connection, approval, attempt| {
+                continue_task_expecting(
+                    c,
+                    "p3",
+                    "a",
+                    id,
+                    2,
+                    &Expect {
+                        approval: Some(approval),
+                        attempt: Some(attempt),
+                    },
+                )
+            };
+            mismatch(
+                go(&mut c, None, 1).unwrap_err(),
+                &format!("approval is {id}, not none"),
+            );
+            assert_eq!(dump(&c), before);
+            mismatch(
+                go(&mut c, Some(id + 1), 1).unwrap_err(),
+                &format!("approval is {id}, not {}", id + 1),
+            );
+            assert_eq!(dump(&c), before);
+            mismatch(go(&mut c, Some(id), 2).unwrap_err(), "attempt is 1, not 2");
+            assert_eq!(dump(&c), before);
+            assert_eq!(go(&mut c, Some(id), 1).unwrap(), "p3-a-1");
+            assert_eq!(state(&c, "a"), ("planned".into(), None));
+        }
     }
 
     #[test]

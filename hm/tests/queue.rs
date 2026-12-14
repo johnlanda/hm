@@ -883,7 +883,23 @@ fn cancel_checks_the_confirmed_attempt() {
         )),
         "{o:?}"
     );
-    // Nothing was written, not even the rows of a plan that was never run.
+    // Nothing was written: no database was made, so no rows of a plan that
+    // was never run either.
+    assert!(!fx.repo.join(".git/hm/work.db").exists());
+    for cmd in ["stop", "continue"] {
+        let o = fx
+            .hm(&[cmd, &id, "a", "--expect-attempt", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!(
+                "{NO_MATCH}: attempt is 0, not 1; nothing was changed"
+            )),
+            "{cmd}: {o:?}"
+        );
+    }
+    assert!(!fx.repo.join(".git/hm/work.db").exists());
     let rows: i64 = fx
         .db()
         .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
@@ -916,7 +932,15 @@ fn hold_of_another_repository_is_refused_and_a_linked_worktree_is_accepted() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains(NO_MATCH));
+    let canon = |p: PathBuf| std::fs::canonicalize(p.join(".git")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&format!(
+            "{NO_MATCH}: repo is {}, not {}; nothing was changed",
+            canon(fx.repo.clone()).display(),
+            canon(other.0.clone()).display()
+        )),
+        "{o:?}"
+    );
     assert_eq!(queue_json(&fx)["held"], false);
     let linked = fx.root.0.join("linked");
     git(

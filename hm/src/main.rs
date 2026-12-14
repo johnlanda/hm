@@ -619,7 +619,7 @@ fn check_expected_repo(expected: Option<&Path>, repo: &Path) -> Result<()> {
     let now = std::fs::canonicalize(hm::git::common_dir(repo)?)?;
     if want != now {
         bail!(
-            "the confirmation no longer matches: repository is {}, not {}; nothing was changed",
+            "the confirmation no longer matches: repo is {}, not {}; nothing was changed",
             now.display(),
             want.display()
         );

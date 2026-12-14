@@ -17,6 +17,8 @@ use hm::notes::{backlog_pointer, filed_findings, filed_section, open_issues, ope
 use hm::store::Store;
 use hm::{git, invariants};
 
+const WORK_USAGE: &str = "usage: hm work [<plan id>] [--repo <dir>] [--run-root <dir>] [--watch]";
+
 const USAGE: &str = "\
 hm: a gated builder/reviewer loop (Phase 1)
 
@@ -80,13 +82,18 @@ USAGE
       database. Both are idempotent and print `starts are held` or
       `starts are released`.
 
-  hm work <plan id> [--repo <path>] [--run-root <path>] [--watch]
+  hm work [<plan id>] [--repo <path>] [--run-root <path>] [--watch]
       Supervise the approved plan: start its tasks as threads, up to the
       configuration's work.max_parallel for the repository, until every task
       has been started and finished as far as it can without a person. Takes
       an exclusive lock, so one `hm work` per repository. Waits for threads
       left running by an earlier `hm work`. Prints each task with its state
-      and reason, and exits 0. --run-root (default ~/.hm-runs/<hash of the
+      and reason, and exits 0. With no plan id it serves every plan of the
+      repository whose approval verifies, the one approved first before the
+      others, reading the plans again on each pass; a plan that stops
+      verifying is halted alone. It prints each plan that is not finished,
+      `<plan id>  approved` or `<plan id>  halted  <why>`, then its tasks
+      indented, and exits 1 when a plan is halted. --run-root (default ~/.hm-runs/<hash of the
       repository's Git directory>) holds one run
       folder per thread. HM_WORK_POLL_SECS (default 30) is how often run
       locks that are waited on are looked at again.
@@ -374,12 +381,16 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {
-        let plan_id = args
-            .next()
-            .and_then(|s| s.into_string().ok())
-            .ok_or_else(|| {
-                anyhow!("usage: hm work <plan id> [--repo <dir>] [--run-root <dir>] [--watch]")
-            })?;
+        // A first argument that is not an option is the plan id; with none,
+        // every approved plan of the repository is served.
+        let mut args = args.peekable();
+        let plan_id = match args.peek() {
+            Some(a) if !a.to_string_lossy().starts_with("--") => {
+                let id = args.next().and_then(|s| s.into_string().ok());
+                Some(id.ok_or_else(|| anyhow!(WORK_USAGE))?)
+            }
+            _ => None,
+        };
         let (opts, raw) = parse_os_options(args)?;
         require_utf8(&raw, &["repo", "run-root"])?;
         if let Some(name) = opts
@@ -391,7 +402,7 @@ fn real_main() -> Result<ExitCode> {
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         let run_root = raw.get("run-root").map(PathBuf::from);
         let watch = opts.contains_key("watch");
-        return hm::supervisor::run(&plan_id, &repo, run_root.as_deref(), watch);
+        return hm::supervisor::run(plan_id.as_deref(), &repo, run_root.as_deref(), watch);
     }
     if command == "init" {
         let (opts, raw) = parse_os_options(args)?;

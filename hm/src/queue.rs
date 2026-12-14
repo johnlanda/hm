@@ -266,12 +266,38 @@ pub fn held(repo: &Path) -> Result<bool> {
     work::is_held(&open_read_only(&db)?)
 }
 
-/// Every plan that is stored or has rows in the work database, in plan order.
-/// Reads only.
-pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+/// The ids of every plan that is stored or has rows or an approval in the work
+/// database, in plan order, as `gather` lists them. Reads only.
+pub fn plan_ids(repo: &Path) -> Result<Vec<String>> {
     let common = git::common_dir(repo)?;
-    let snap = snapshot(&common.join("hm").join("work.db"))?;
-    let mut ids = snap.plan_ids.clone();
+    let db = common.join("hm").join("work.db");
+    let mut ids = Vec::new();
+    if db.is_file() {
+        let conn = open_read_only(&db)?;
+        for table in ["tasks", "approvals"] {
+            let has = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if has {
+                let mut stmt = conn.prepare(&format!("SELECT DISTINCT plan_id FROM {table}"))?;
+                for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    ids.push(id?);
+                }
+            }
+        }
+    }
+    Ok(merge_ids(&common, ids))
+}
+
+fn all_ids(common: &Path, snap: &Snapshot) -> Vec<String> {
+    merge_ids(common, snap.plan_ids.clone())
+}
+
+fn merge_ids(common: &Path, mut ids: Vec<String>) -> Vec<String> {
     if let Ok(dir) = fs::read_dir(common.join("hm").join("plans")) {
         ids.extend(
             dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -283,6 +309,15 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
         (n.unwrap_or(u64::MAX), id.clone())
     });
     ids.dedup();
+    ids
+}
+
+/// Every plan that is stored or has rows in the work database, in plan order.
+/// Reads only.
+pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+    let common = git::common_dir(repo)?;
+    let snap = snapshot(&common.join("hm").join("work.db"))?;
+    let ids = all_ids(&common, &snap);
     let mut out = Vec::new();
     for id in ids {
         let loaded = plan::load_stored(&id, repo);

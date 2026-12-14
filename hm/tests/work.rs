@@ -75,6 +75,7 @@ struct Work {
 
 struct Finished {
     ok: bool,
+    code: Option<i32>,
     out: String,
     err: String,
 }
@@ -82,12 +83,13 @@ struct Finished {
 impl Work {
     fn finish(mut self) -> Finished {
         let status = self.child.wait().unwrap();
-        self.read(status.success())
+        self.read(status.success(), status.code())
     }
 
-    fn read(&self, ok: bool) -> Finished {
+    fn read(&self, ok: bool, code: Option<i32>) -> Finished {
         Finished {
             ok,
+            code,
             out: std::fs::read_to_string(&self.out).unwrap_or_default(),
             err: std::fs::read_to_string(&self.err).unwrap_or_default(),
         }
@@ -151,6 +153,17 @@ impl Setup {
                  \"$c\" \"$issues\" > \"$out\"\n"
             ),
         );
+        // A `gh` that opens pull request 1 and 2 in turn and shows what the
+        // file `view` holds.
+        script(
+            &root.0.join("gh"),
+            "d=$(dirname \"$0\")\n\
+             case \"$1 $2\" in\n\
+             \"pr create\") n=$(( $(cat \"$d/created\" 2>/dev/null || echo 0) + 1 )); \
+             echo $n > \"$d/created\"; echo https://github.com/org/repo/pull/$n;;\n\
+             \"pr view\") [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
+             *) exit 9;;\nesac\n",
+        );
         let path = format!(
             "{}:{}",
             bin.display(),
@@ -173,6 +186,7 @@ impl Setup {
             .env_remove("HERDR_PANE_ID")
             .env_remove("HM_OSC7501")
             .env("PATH", &self.path)
+            .env("HM_GH", self.p("gh"))
             .env("HM_WORK_POLL_SECS", "1")
             .env("LC_ALL", "C")
             .env("GIT_AUTHOR_NAME", "t")
@@ -183,8 +197,8 @@ impl Setup {
         cmd
     }
 
-    /// Import and approve a plan; returns its id.
-    fn plan(&self, text: &str) -> String {
+    /// Import a plan without approving it; returns its id.
+    fn import(&self, text: &str) -> String {
         std::fs::write(self.p("plan.yaml"), text).unwrap();
         let o = self
             .hm(&["plan", "import", "plan.yaml", "--repo"])
@@ -193,14 +207,51 @@ impl Setup {
             .output()
             .unwrap();
         assert!(o.status.success(), "{o:?}");
-        let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn approve(&self, id: &str) {
         let o = self
-            .hm(&["plan", "approve", &id, "--repo"])
+            .hm(&["plan", "approve", id, "--repo"])
             .arg(&self.repo)
             .output()
             .unwrap();
         assert!(o.status.success(), "{o:?}");
+    }
+
+    /// Import and approve a plan; returns its id.
+    fn plan(&self, text: &str) -> String {
+        let id = self.import(text);
+        self.approve(&id);
         id
+    }
+
+    /// `hm work` with no plan id and `extra` options, its output in files.
+    fn spawn_repo(&self, tag: &str, extra: &[&str]) -> Work {
+        let out = self.p(&format!("{tag}.out"));
+        let err = self.p(&format!("{tag}.err"));
+        let child = self
+            .hm(&["work", "--repo"])
+            .arg(&self.repo)
+            .arg("--run-root")
+            .arg(self.runs())
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        Work { child, out, err }
+    }
+
+    /// `hm work` with no plan id, until it exits.
+    fn work_all(&self) -> Finished {
+        self.spawn_repo("all", &[]).finish()
+    }
+
+    /// The text `hm work` records in its lock file.
+    fn lock_holder(&self) -> String {
+        std::fs::read_to_string(self.repo.join(".git/hm/work.lock")).unwrap()
     }
 
     fn spawn(&self, id: &str, tag: &str) -> Work {
@@ -1492,4 +1543,325 @@ fn resume_refuses_a_run_folder_that_has_a_stop_file() {
         String::from_utf8_lossy(&o.stderr).contains("stop request"),
         "{o:?}"
     );
+}
+
+// ---- `hm work` with no plan id: every approved plan of the repository ----
+
+/// `hm work` output of plans: for each `(plan, [task lines])`, the plan line
+/// and its tasks indented.
+fn plan_lines(plans: &[(&str, &str, &[&str])]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (id, state, tasks) in plans {
+        out.push(format!("{id}  {state}"));
+        out.extend(tasks.iter().map(|t| format!("  {t}")));
+    }
+    out
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn every_approved_plan_gets_a_thread_in_one_run_and_the_lock_says_repository() {
+    let s = Setup::new(&config(2, 3), 1, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let w = s.spawn_repo("all", &[]);
+    let pid = w.child.id();
+    let f = w.finish();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  approved"]),
+            (&p2, "approved", &["b  approved"]),
+        ])
+    );
+    assert_eq!(s.lock_holder().trim(), format!("pid {pid} repository"));
+    assert_eq!(s.max_running(), 2, "{:?}", s.lines("counts"));
+    assert_eq!(s.lines("starts").len(), 2);
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.task(&p2, "b").0, "approved");
+}
+
+#[test]
+fn the_plan_approved_first_starts_first() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let p1 = s.plan_unapproved(&[("a", "pa")]);
+    let p2 = s.plan_unapproved(&[("b", "pb")]);
+    s.approve(&p2);
+    s.approve(&p1);
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p2}-b-1"), format!("{p1}-a-1")]
+    );
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  approved"]),
+            (&p2, "approved", &["b  approved"]),
+        ])
+    );
+}
+
+#[test]
+fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts() {
+    let s = Setup::new(&config(3, 3), 1, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let p2 = s.plan(&plan_text(None, &[("b", "pa/x", &[]), ("c", "pc", &[])]));
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    let starts = s.lines("starts");
+    let together = s.lines("together");
+    let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
+    let (a, b, c) = (
+        format!("{p1}-a-1"),
+        format!("{p2}-b-1"),
+        format!("{p2}-c-1"),
+    );
+    // c, later in the plan, started beside a; b only once a was done.
+    assert!(at(&c) < at(&b), "{starts:?}");
+    assert!(together[at(&c)].contains(&a), "{together:?}");
+    assert!(!together[at(&b)].contains(&a), "{together:?}");
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  approved"]),
+            (&p2, "approved", &["b  approved", "c  approved"]),
+        ])
+    );
+}
+
+#[test]
+fn held_starts_start_nothing_in_any_plan_and_the_report_lists_both() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  planned  starts are held"]),
+            (&p2, "approved", &["b  planned  starts are held"]),
+        ])
+    );
+    assert!(s.lines("starts").is_empty());
+    assert_eq!(s.attempts(), 0);
+}
+
+#[test]
+fn an_edited_plan_is_halted_alone_and_a_new_approval_is_picked_up() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let tasks1: &[(&str, &str, &[&str])] = &[("a", "pa", &[])];
+    let p1 = s.plan(&plan_text(None, tasks1));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    let why = format!("{p1} is not as approved: the plan file differs from the approved one");
+    let mut expected = vec![format!("{p1}  halted  {why}")];
+    expected.extend(plan_lines(&[(&p2, "approved", &["b  approved"])]));
+    assert_eq!(lines_of(&f), expected);
+    assert_eq!(
+        f.err
+            .matches(&format!("hm work: {p1} is halted: {why}\n"))
+            .count(),
+        1,
+        "{}",
+        f.err
+    );
+    assert_eq!(s.lines("starts"), [format!("{p2}-b-1")]);
+    s.approve(&p1);
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  approved"]),
+            (&p2, "approved", &["b  approved"]),
+        ])
+    );
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p2}-b-1"), format!("{p1}-a-1")]
+    );
+}
+
+#[test]
+fn a_finished_plan_is_never_halted_whatever_its_approval() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let tasks1: &[(&str, &str, &[&str])] = &[("a", "pa", &[])];
+    let p1 = s.plan(&plan_text(None, tasks1));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let plan = hm::plan::load_stored(&p1, &s.repo).unwrap();
+    let mut conn = s.db();
+    work::ensure_tasks(&mut conn, &p1, &plan).unwrap();
+    conn.execute(
+        "UPDATE tasks SET state = 'merged' WHERE plan_id = ?1",
+        [&p1],
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[(&p2, "approved", &["b  approved"])])
+    );
+    assert!(!f.err.contains("halted"), "{}", f.err);
+    assert_eq!(s.lines("starts"), [format!("{p2}-b-1")]);
+}
+
+#[test]
+fn an_open_attempt_whose_plan_does_not_load_blocks_every_start_and_is_still_recorded() {
+    let s = Setup::new(&config(3, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&p1, "a", &start);
+    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    // The thread of a stays open until released.
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(1);
+    wait_for("no message", || {
+        std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("nothing starts while"))
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(w.child.try_wait().unwrap().is_none(), "exited with a open");
+    assert_eq!(s.lines("starts"), [format!("{p1}-a-1")]);
+    assert_ne!(s.task_state(&p2, "b"), "approved");
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let f = w.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    // Said once, though several passes ran while it was open.
+    assert_eq!(
+        f.err
+            .matches(&format!("hm work: nothing starts while {p1}-a-1 is open: "))
+            .count(),
+        1,
+        "{}",
+        f.err
+    );
+    // The outcome was recorded, and then the other plan went on.
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.open_attempts(), 0);
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p1}-a-1"), format!("{p2}-b-1")]
+    );
+    let out = lines_of(&f);
+    assert!(out[0].starts_with(&format!("{p1}  halted  ")), "{out:?}");
+    assert_eq!(
+        out[1..],
+        ["  a  approved", &format!("{p2}  approved"), "  b  approved"]
+    );
+}
+
+#[test]
+fn with_no_work_database_nothing_is_created_and_the_exit_status_is_one() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1));
+    assert!(
+        f.err
+            .contains("hm work: nothing is approved in this repository\n"),
+        "{}",
+        f.err
+    );
+    assert!(f.out.is_empty());
+    assert!(!approval::db_path(&s.repo).unwrap().exists());
+    assert!(!s.repo.join(".git/hm").exists());
+}
+
+#[test]
+fn an_unreadable_open_attempt_is_said_with_no_other_plan_and_under_a_hold() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&p1, "a", &start);
+    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(1);
+    wait_for("no message", || {
+        std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("nothing starts while"))
+    });
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let _ = w.child.wait();
+}
+
+#[test]
+fn an_unreadable_open_attempt_is_said_even_when_no_slot_is_free() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let _p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&p1, "a", &start);
+    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(1);
+    wait_for("no message", || {
+        std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("nothing starts while"))
+    });
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let _ = w.child.wait();
+}
+
+#[test]
+fn a_plan_approved_while_watching_is_started_without_a_restart() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work_all();
+    assert!(f.ok, "{}", f.err);
+    // The fake `gh` opens the pull request, which stays open.
+    let o = s
+        .hm(&["pr", "--run-dir"])
+        .arg(s.runs().join(format!("{p1}-a-1")))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.task(&p1, "a").0, "pr_open");
+    let mut w = s.spawn_repo("watch", &["--watch"]);
+    wait_for("no lock", || s.lock_holder().contains("repository"));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(w.child.try_wait().unwrap().is_none(), "left with a pr_open");
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    wait_for("b did not start", || s.task_state(&p2, "b") == "approved");
+    assert!(w.child.try_wait().unwrap().is_none());
+    assert_eq!(s.lines("starts").last(), Some(&format!("{p2}-b-1")));
+    kill(w);
+}
+
+impl Setup {
+    /// Import a plan of `(key, path)` tasks without approving it.
+    fn plan_unapproved(&self, tasks: &[(&str, &str)]) -> String {
+        let tasks: Vec<(&str, &str, &[&str])> =
+            tasks.iter().map(|(k, p)| (*k, *p, &[][..])).collect();
+        self.import(&plan_text(None, &tasks))
+    }
+
+    fn task_state(&self, plan: &str, key: &str) -> String {
+        self.db()
+            .query_row(
+                "SELECT state FROM tasks WHERE plan_id = ?1 AND key = ?2",
+                [plan, key],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
+    }
 }

@@ -38,7 +38,13 @@ USAGE
       Validate a plan file (check prints one line per task); import also
       stores it as hm/plans/p<n> in the repository's common Git directory
       and prints p<n>.
-  hm plan approve <id> [--repo <path>]
+  hm plan preview <id> [--repo <path>]
+      Print, as one JSON object and writing nothing, the stored plan's hash,
+      the configuration's hash and text, the resolved publish destination
+      with its hash, and each task as `hm plan render` prints it. Fails as
+      approve would.
+  hm plan approve <id> [--repo <path>] [--expect-repo <dir>]
+      [--expect-plan <hash>] [--expect-config <hash>] [--expect-destination <hash>]
       Record a person's approval of stored plan <id>: its hash, the hash of
       the configuration (which must have publish) and the resolved publish
       destination, which is printed with the number of tasks.
@@ -245,7 +251,7 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve <id> or \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview <id> or \
              hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -253,7 +259,7 @@ fn real_main() -> Result<ExitCode> {
             bail!(PLAN_USAGE);
         };
         let sub = sub.as_str();
-        if !matches!(sub, "check" | "import" | "approve" | "render") {
+        if !matches!(sub, "check" | "import" | "approve" | "preview" | "render") {
             bail!(PLAN_USAGE);
         }
         let key = if sub == "render" {
@@ -269,6 +275,14 @@ fn real_main() -> Result<ExitCode> {
         require_utf8(&raw, &["repo", "run-root"])?;
         let allowed: &[&str] = if sub == "render" {
             &["repo", "run-root"]
+        } else if sub == "approve" {
+            &[
+                "repo",
+                "expect-repo",
+                "expect-plan",
+                "expect-config",
+                "expect-destination",
+            ]
         } else {
             &["repo"]
         };
@@ -276,8 +290,17 @@ fn real_main() -> Result<ExitCode> {
             bail!("--{name} is not an option of `hm plan {sub}`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        if sub == "approve" {
+            let expect_repo = raw.get("expect-repo").map(PathBuf::from);
+            check_expected_repo(expect_repo.as_deref(), &repo)?;
+        }
         if let Some(key) = key {
             print!("{}", hm::queue::render_task(&file, &key, &repo)?);
+        } else if sub == "preview" {
+            let id = file
+                .to_str()
+                .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+            println!("{}", hm::approval::preview(&repo, id)?);
         } else if sub == "check" {
             print!("{}", hm::plan::summary(&hm::plan::check(&file, &repo)?));
         } else {
@@ -287,7 +310,12 @@ fn real_main() -> Result<ExitCode> {
                 let id = file
                     .to_str()
                     .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
-                let done = hm::approval::approve(&repo, id)?;
+                let expected = hm::approval::Expected {
+                    plan: opts.get("expect-plan").cloned(),
+                    config: opts.get("expect-config").cloned(),
+                    destination: opts.get("expect-destination").cloned(),
+                };
+                let done = hm::approval::approve_expecting(&repo, id, &expected)?;
                 println!(
                     "Approved plan {id}: {} task{}\n{}",
                     done.tasks,

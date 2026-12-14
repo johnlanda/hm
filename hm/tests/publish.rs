@@ -751,3 +751,144 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     assert!(s.approve(&id).status.success());
     assert_eq!(approvals(&conn), 4);
 }
+
+fn preview_of(s: &Setup, id: &str) -> Output {
+    s.hm(&["plan", "preview", id, "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap()
+}
+
+fn approve_expecting(s: &Setup, id: &str, v: &serde_json::Value) -> Output {
+    s.hm(&[
+        "plan",
+        "approve",
+        id,
+        "--expect-plan",
+        v["plan_hash"].as_str().unwrap(),
+        "--expect-config",
+        v["config_hash"].as_str().unwrap(),
+        "--expect-destination",
+        v["destination_hash"].as_str().unwrap(),
+        "--repo",
+    ])
+    .arg(&s.repo)
+    .output()
+    .unwrap()
+}
+
+fn approval_rows(s: &Setup) -> i64 {
+    if !s.work_db().exists() {
+        return 0;
+    }
+    rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn preview_hashes_are_what_approve_records_and_tasks_are_rendered() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let o = preview_of(&s, &id);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["plan"], id.as_str());
+    assert!(!s.work_db().exists());
+    assert!(s.approve(&id).status.success());
+    let a = s.verify(&id).unwrap();
+    assert_eq!(v["plan_hash"], a.plan_hash.as_str());
+    assert_eq!(v["config_hash"], a.config_hash.as_str());
+    assert_eq!(
+        v["destination_hash"],
+        approval::destination_hash(&s.repo, &a.destination)
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(v["destination"]["repo"], "org/repo");
+    assert!(v["config"].as_str().unwrap().contains("publish"));
+    let tasks = v["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    for t in tasks {
+        let key = t["key"].as_str().unwrap();
+        let r = s
+            .hm(&["plan", "render", &id, key, "--repo"])
+            .arg(&s.repo)
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        assert_eq!(t["text"].as_str().unwrap(), out(&r));
+        assert!(t["needs"].is_array() && t["title"].is_string());
+    }
+}
+
+#[test]
+fn approve_with_previewed_values_succeeds_and_stale_ones_are_refused() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let v: serde_json::Value = serde_json::from_str(&out(&preview_of(&s, &id))).unwrap();
+    let o = s
+        .hm(&["plan", "approve", &id, "--expect-config", "abc", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("config is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 0);
+    let o = approve_expecting(&s, &id, &v);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+
+    let plan = s.stored_plan(&id);
+    let original = std::fs::read_to_string(&plan).unwrap();
+    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    let o = approve_expecting(&s, &id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("plan is"), "{}", err(&o));
+    assert!(err(&o).contains("nothing was changed"));
+    assert_eq!(approval_rows(&s), 1);
+    std::fs::write(&plan, original).unwrap();
+
+    let cfg = s.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("gate: 'true'", "gate: 'false'")
+            .replace("gate: true", "gate: false"),
+    )
+    .unwrap();
+    let o = approve_expecting(&s, &id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("config is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+    std::fs::write(&cfg, text).unwrap();
+
+    s.repoint();
+    let o = approve_expecting(&s, &id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("destination is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+}
+
+#[test]
+fn preview_fails_without_json_for_a_bad_plan_or_no_publish() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    std::fs::write(s.stored_plan(&id), "version: 2\ntasks: []\n").unwrap();
+    let o = preview_of(&s, &id);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out(&o), "");
+
+    let s = Setup::new();
+    s.init(&[]);
+    let id = s.plan_import();
+    let o = preview_of(&s, &id);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out(&o), "");
+    assert!(err(&o).contains("publish"));
+}

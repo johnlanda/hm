@@ -166,11 +166,81 @@ fn current(repo: &Path, plan_bytes: &[u8]) -> Result<Current> {
     })
 }
 
+/// The hash of `destination` as the approvals table stores it.
+pub fn destination_hash(repo: &Path, destination: &Destination) -> Result<String> {
+    git::hash_bytes(repo, serde_json::to_string(destination)?.as_bytes())
+}
+
+/// Values a confirmation expects `approve` to record; `None` is not checked.
+#[derive(Debug, Default, Clone)]
+pub struct Expected {
+    pub plan: Option<String>,
+    pub config: Option<String>,
+    pub destination: Option<String>,
+}
+
+/// What `hm plan preview` prints. Writes nothing.
+pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
+    let (loaded, bytes) = plan::load_stored_bytes(id, repo)?;
+    let (cfg, publish) = publishing_config(repo)?;
+    let rendered = cfg.render()?;
+    let destination = resolve(repo, &publish)?;
+    let db = db_path(repo)?;
+    if db.is_file() {
+        let conn = crate::queue::open_read_only(&db)?;
+        if work::has_table(&conn, "attempts")? {
+            work::check_attempts_unchanged(&conn, id, &loaded)?;
+        }
+    }
+    let tasks: Vec<_> = loaded
+        .tasks
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "key": t.key, "title": t.title, "needs": t.needs, "text": plan::render(t),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "version": 1,
+        "plan": id,
+        "plan_hash": git::hash_bytes(repo, &bytes)?,
+        "config_hash": git::hash_bytes(repo, rendered.as_bytes())?,
+        "destination_hash": destination_hash(repo, &destination)?,
+        "destination": destination,
+        "config": rendered,
+        "tasks": tasks,
+    }))
+}
+
 /// Record the approval of the stored plan `id`. Writes nothing unless the
 /// plan, the configuration (with `publish`) and the destination all resolve.
 pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
+    approve_expecting(repo, id, &Expected::default())
+}
+
+/// `approve`, refusing before anything is written when a value in `expected`
+/// differs from the one about to be recorded.
+pub fn approve_expecting(repo: &Path, id: &str, expected: &Expected) -> Result<Approved> {
     let (loaded, bytes) = plan::load_stored_bytes(id, repo)?;
     let now = current(repo, &bytes)?;
+    let destination_hash = match &expected.destination {
+        Some(_) => destination_hash(repo, &now.destination)?,
+        None => String::new(),
+    };
+    for (name, now, want) in [
+        ("plan", &now.plan_hash, &expected.plan),
+        ("config", &now.config_hash, &expected.config),
+        ("destination", &destination_hash, &expected.destination),
+    ] {
+        if let Some(want) = want
+            && want != now
+        {
+            bail!(
+                "the confirmation no longer matches: {name} is {now}, not {want}; nothing was changed"
+            );
+        }
+    }
     let mut approval = Approval {
         id: 0,
         plan_id: id.to_string(),

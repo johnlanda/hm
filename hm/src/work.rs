@@ -547,7 +547,7 @@ pub fn abandon_attempt(conn: &mut Connection, thread: &str, reason: &str) -> Res
 }
 
 /// Whether `table` exists; a database from before a table was added has none.
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+pub(crate) fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [table],

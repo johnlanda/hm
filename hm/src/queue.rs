@@ -318,13 +318,13 @@ struct AttemptRow {
     note: Option<String>,
 }
 
-fn snapshot(db: &Path) -> Result<Snapshot> {
+/// What `conn`, a connection already in a read transaction, holds; nothing for
+/// no database.
+fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
     let mut s = Snapshot::default();
-    if !db.is_file() {
+    let Some(conn) = conn else {
         return Ok(s);
-    }
-    let conn = open_read_only(db)?;
-    conn.execute_batch("BEGIN")?;
+    };
     // A database made by an older `hm plan approve` has only `approvals`.
     let has = |table: &str| {
         conn.query_row(
@@ -519,17 +519,27 @@ fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
 pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     let common = git::common_dir(repo)?;
     let dir = common.join("hm");
-    let plans = plans(repo, run_root)?;
+    let db = dir.join("work.db");
+    // The plans and the list of what waits on the person are read in one
+    // transaction, so a task that moves meanwhile is in one place only.
+    let conn = if db.is_file() {
+        let c = open_read_only(&db)?;
+        c.execute_batch("BEGIN")?;
+        Some(c)
+    } else {
+        None
+    };
+    let plans = plans(repo, run_root, conn.as_ref())?;
+    let needs_you = needs_you(repo, conn.as_ref(), &plans)?;
+    drop(conn);
     let supervisor = supervisor_of(&dir)?;
     let supervisor_waiting = lock_held(&dir.join("work.wait.lock"));
-    let db = dir.join("work.db");
     let covered = supervisor
         .as_ref()
         .is_some_and(|s| s.scope == "repository" && s.watch)
         || supervisor_waiting;
     // What a covered queue needs is not asked.
     let remains = !covered && db.is_file() && work_remains(repo, &db, &plans)?;
-    let needs_you = needs_you(repo, &db, &plans)?;
     Ok(Queue {
         needs_you,
         held: held(repo)?,
@@ -544,23 +554,26 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
 /// plans as `plans` read them, and the ready groups, by kind, then plan, then
 /// the plan's task order. Reads only. A database from before the task tables
 /// has no rows, so the lines come from an empty one.
-fn needs_you(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<Vec<Need>> {
-    let tables = |c: &Connection| -> Result<bool> {
-        Ok(c.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'attempts')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? == 2)
+fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Result<Vec<Need>> {
+    let complete = match db {
+        Some(c) => {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'attempts')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? == 2
+        }
+        None => false,
     };
-    let mut conn = if db.is_file() {
-        open_read_only(db)?
-    } else {
-        Connection::open_in_memory()?
+    let empty;
+    let conn = match db {
+        Some(c) if complete => c,
+        _ => {
+            empty = Connection::open_in_memory()?;
+            empty.execute_batch(work::SCHEMA)?;
+            &empty
+        }
     };
-    if !tables(&conn)? {
-        conn = Connection::open_in_memory()?;
-        conn.execute_batch(work::SCHEMA)?;
-    }
     let standings: Vec<(String, needs::Standing)> = plans
         .iter()
         .map(|p| {
@@ -576,7 +589,7 @@ fn needs_you(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<Vec<Need>> 
             (p.id.clone(), standing)
         })
         .collect();
-    let lines = needs::collect(&conn, &standings)?;
+    let lines = needs::collect(conn, &standings)?;
     let mut out: Vec<(usize, usize, usize, Need)> = Vec::new();
     let position = |plan: &str, key: Option<&str>| {
         let i = plans
@@ -699,17 +712,15 @@ fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
 
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
-fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+fn plans(
+    repo: &Path,
+    run_root: Option<&Path>,
+    conn: Option<&Connection>,
+) -> Result<Vec<QueuedPlan>> {
     let common = git::common_dir(repo)?;
-    let db = common.join("hm").join("work.db");
-    let snap = snapshot(&db)?;
+    let snap = snapshot(conn)?;
     // Approvals are verified against what this connection reads; nothing is
     // created or migrated.
-    let conn = if db.is_file() {
-        Some(open_read_only(&db)?)
-    } else {
-        None
-    };
     let ids = all_ids(&common, &snap);
     let config = crate::config::load(repo).ok().flatten();
     let mut out = Vec::new();
@@ -719,10 +730,7 @@ fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             (Approval::Changed, Some("does not load"))
         } else if !snap.approved.contains(&id) {
             (Approval::NotApproved, Some("not approved"))
-        } else if conn
-            .as_ref()
-            .is_some_and(|c| approval::verify_in(c, repo, &id).is_ok())
-        {
+        } else if conn.is_some_and(|c| approval::verify_in(c, repo, &id).is_ok()) {
             (Approval::Approved, None)
         } else {
             (Approval::Changed, Some("changed"))
@@ -978,6 +986,12 @@ pub fn to_json(q: &Queue) -> Value {
 /// The text `hm queue` prints, from the same data as the JSON.
 pub fn to_text(q: &Queue) -> String {
     let mut out = String::new();
+    if !q.needs_you.is_empty() {
+        out.push_str("Needs you:\n");
+        for n in &q.needs_you {
+            out.push_str(&format!("  {}\n", n.text));
+        }
+    }
     match &q.supervisor {
         Some(SupervisorInfo { plan: Some(id), .. }) => {
             out.push_str(&format!("supervisor: plan {id}\n"))
@@ -985,12 +999,6 @@ pub fn to_text(q: &Queue) -> String {
         Some(_) => out.push_str("supervisor: repository\n"),
         None if q.supervisor_needed => out.push_str("supervisor needed: run hm work --watch\n"),
         None => {}
-    }
-    if !q.needs_you.is_empty() {
-        out.push_str("Needs you:\n");
-        for n in &q.needs_you {
-            out.push_str(&format!("  {}\n", crate::notes::one_line(&n.text)));
-        }
     }
     if q.plans.is_empty() {
         out.push_str("No plans.\n");

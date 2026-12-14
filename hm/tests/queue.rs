@@ -281,13 +281,13 @@ impl Fx {
 }
 
 const QUEUE: &str = "\
-supervisor needed: run hm work --watch
 Needs you:
   c of p1 needs you: stalled
   i of p1 is approved and not published: publish.auto is not true
   ready to merge: b of p1; merge https://github.com/org/repo/pull/2 first
   p2 is halted: not approved
   p3 is halted: changed
+supervisor needed: run hm work --watch
 p1  approved
   a  merged  https://github.com/org/repo/pull/1
   b  pr_open  https://github.com/org/repo/pull/2
@@ -1057,10 +1057,10 @@ fn a_not_cleaned_line_follows_its_task() {
     let text = fx.ok(&["queue"]);
     // `p1-a-1` has no note, so `hm work` still owes it a clean.
     let want = [
-        "supervisor needed: run hm work --watch",
         "Needs you:",
         "  p1-a-2 is not cleaned: branch is checked out",
         "  p1-b-1 is not cleaned: skipped: pull request is recorded",
+        "supervisor needed: run hm work --watch",
         "p1  approved",
         "  a  merged",
         "    not cleaned  p1-a-2  branch is checked out",
@@ -1363,16 +1363,18 @@ fn a_stack_of_two_open_pull_requests_is_a_ready_group() {
     );
     let line = format!("  ready to merge: a, b of {id}; merge {u1} first");
     let text = fx.ok(&["queue"]);
-    assert!(text.contains("\nNeeds you:\n"), "{text}");
+    assert!(text.starts_with("Needs you:\n"), "{text}");
     assert!(text.lines().any(|l| l == line), "{text}");
 }
 
 /// The scenario, plus a task that cannot start (`f`, after `e` is cancelled)
-/// and a thread with a clean note: a line of each of the six kinds.
+/// and a thread with a clean note, with `p3` finished so that only `p2` is
+/// halted: one line of each of the six kinds.
 fn every_kind() -> Fx {
     let fx = Fx::new();
     fx.scenario();
     fx.ok(&["cancel", "p1", "e"]);
+    fx.set("p3", "k", "merged", None, None);
     fx.db()
         .execute(
             "UPDATE attempts SET clean_note = 'branch is checked out' WHERE thread_id = 'p1-c-1'",
@@ -1418,7 +1420,6 @@ fn needs_you_has_a_line_of_each_kind_in_order() {
         ),
         ("ready:p1:b", "ready", ready.as_str()),
         ("halted:p2", "halted", "p2 is halted: not approved"),
-        ("halted:p3", "halted", "p3 is halted: changed"),
         (
             "cleanup:p1-c-1",
             "cleanup",
@@ -1436,9 +1437,9 @@ fn needs_you_has_a_line_of_each_kind_in_order() {
     assert_eq!(n[3]["key"], "b");
     assert_eq!(n[3]["thread"], Value::Null);
     assert_eq!(n[4]["key"], Value::Null);
-    assert_eq!(n[6]["plan"], "p1");
-    assert_eq!(n[6]["key"], "c");
-    assert_eq!(n[6]["thread"], "p1-c-1");
+    assert_eq!(n[5]["plan"], "p1");
+    assert_eq!(n[5]["key"], "c");
+    assert_eq!(n[5]["thread"], "p1-c-1");
 }
 
 #[test]
@@ -1453,9 +1454,21 @@ fn the_text_lists_what_waits_under_needs_you_and_nothing_when_nothing_does() {
         .map(|n| format!("  {}\n", n["text"].as_str().unwrap()))
         .collect();
     let want = format!("Needs you:\n{}", lines.concat());
-    let rest = text.strip_prefix("supervisor needed: run hm work --watch\n");
-    assert!(rest.unwrap_or(&text).starts_with(&want), "{text}");
-    assert_eq!(lines.len(), 7);
+    assert!(text.starts_with(&want), "{text}");
+    assert_eq!(lines.len(), 6);
+    // The text is the entry's text as it is, spaces and all.
+    fx.set(
+        "p1",
+        "i",
+        "approved",
+        Some("publish failed:  two  spaces"),
+        None,
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("\n  i of p1 is approved and not published: publish failed:  two  spaces\n"),
+        "{text}"
+    );
     // Nothing waits on the person: a task that is only planned.
     let fx = one_planned_task();
     let text = fx.ok(&["queue"]);

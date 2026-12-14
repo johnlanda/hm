@@ -883,14 +883,30 @@ pub fn set_reason_if_planned(
     Ok(changed == 1)
 }
 
+/// `a.<column>` of the attempts table, or `NULL` when a database from before
+/// the column existed lacks it (a read-only caller cannot migrate it).
+fn attempt_column(conn: &Connection, column: &str) -> Result<String> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name = ?1)",
+        [column],
+        |r| r.get(0),
+    )?;
+    Ok(if has {
+        format!("a.{column}")
+    } else {
+        "NULL".to_string()
+    })
+}
+
 /// Every task of every plan in `approved`, `pr_open`, `merged`, `needs_person`
 /// or `cancelling`, or `cancelled` with a pull request, with the newest approved attempt it has; a task without one
 /// is left out.
 pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
-    let mut stmt = conn.prepare(
+    let parent = attempt_column(conn, "parent_key")?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
                 a.thread_id, a.run_dir, a.approved_commit, a.publish_json,
-                a.config_text, a.start_commit, a.parent_key
+                a.config_text, a.start_commit, {parent}
          FROM tasks t JOIN attempts a
            ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
           AND a.approved_commit IS NOT NULL
@@ -899,8 +915,8 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
                             AND b.outcome = 'approved')
          WHERE (t.state IN ('approved', 'pushing', 'pr_open', 'merged', 'needs_person', 'cancelling')
                 OR (t.state = 'cancelled' AND t.pr_url IS NOT NULL))
-         ORDER BY t.plan_id, t.key",
-    )?;
+         ORDER BY t.plan_id, t.key"
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok(Observed {
             plan_id: r.get(0)?,
@@ -925,14 +941,15 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
 /// `pr_url`: its key, whether it is merged, and the thread and run folder of
 /// its newest attempt of any outcome, and that attempt's start commit.
 pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.key, t.state = 'merged', a.thread_id, a.run_dir, a.start_commit, a.clean_note
+    let note = attempt_column(conn, "clean_note")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT t.key, t.state = 'merged', a.thread_id, a.run_dir, a.start_commit, {note}
          FROM tasks t JOIN attempts a ON a.plan_id = t.plan_id AND a.key = t.key
           AND a.number = (SELECT MAX(b.number) FROM attempts b
                           WHERE b.plan_id = t.plan_id AND b.key = t.key)
          WHERE t.plan_id = ?1
-           AND (t.state = 'merged' OR (t.state = 'cancelled' AND t.pr_url IS NULL))",
-    )?;
+           AND (t.state = 'merged' OR (t.state = 'cancelled' AND t.pr_url IS NULL))"
+    ))?;
     let rows = stmt.query_map(params![plan_id], |r| {
         Ok(Cleanable {
             key: r.get(0)?,
@@ -945,13 +962,13 @@ pub fn cleanable(conn: &Connection, plan_id: &str) -> Result<Vec<Cleanable>> {
         })
     })?;
     let mut out: Vec<Cleanable> = rows.collect::<rusqlite::Result<_>>()?;
-    let mut older = conn.prepare(
-        "SELECT a.thread_id, a.run_dir, a.start_commit, a.clean_note FROM attempts a
+    let mut older = conn.prepare(&format!(
+        "SELECT a.thread_id, a.run_dir, a.start_commit, {note} FROM attempts a
          WHERE a.plan_id = ?1 AND a.key = ?2
            AND a.number < (SELECT MAX(b.number) FROM attempts b
                            WHERE b.plan_id = a.plan_id AND b.key = a.key)
-         ORDER BY a.number DESC",
-    )?;
+         ORDER BY a.number DESC"
+    ))?;
     for c in &mut out {
         let rows = older.query_map(params![plan_id, c.key], |r| {
             Ok(EarlierAttempt {

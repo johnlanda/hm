@@ -1158,6 +1158,67 @@ fn a_supervisor_is_needed_for_a_pr_open_task_not_for_one_that_needs_a_person() {
     assert_eq!(v["supervisor_needed"], true);
 }
 
+/// The names of the columns of `attempts`, read without changing anything.
+fn attempt_columns(fx: &Fx) -> Vec<String> {
+    // Not `fx.db()`, which migrates.
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('attempts')")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Make the attempts table as an older `hm` left it, without the two later
+/// columns.
+fn drop_late_attempt_columns(fx: &Fx) {
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE attempts DROP COLUMN clean_note; ALTER TABLE attempts DROP COLUMN parent_key;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn queue_does_not_migrate_the_database_of_an_older_hm() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "merged", None, None);
+    drop_late_attempt_columns(&fx);
+    let before = attempt_columns(&fx);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["approval"], "approved");
+    assert_eq!(v["plans"][0]["halted"], Value::Null);
+    assert_eq!(v["plans"][0]["finished"], true);
+    assert_eq!(v["plans"][0]["tasks"][0]["cleanup"][0]["note"], Value::Null);
+    assert_eq!(attempt_columns(&fx), before);
+    assert!(
+        !before
+            .iter()
+            .any(|c| c == "clean_note" || c == "parent_key")
+    );
+}
+
+#[test]
+fn a_pr_open_task_of_a_plan_that_does_not_load_needs_a_supervisor_on_an_older_database() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set(
+        "p1",
+        "a",
+        "pr_open",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    drop_late_attempt_columns(&fx);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["halted"], "does not load");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
 #[test]
 fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
     let fx = one_planned_task();

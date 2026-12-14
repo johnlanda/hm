@@ -114,19 +114,15 @@ pub fn built_on_cancelled(conn: &Connection, plan_id: &str) -> Result<Vec<BuiltO
 /// The threads of the `served` plans' listed tasks that are owed a clean:
 /// `merged`, or `cancelled` with no pull request, with no clean note, and for
 /// which `owed(run_dir, thread, merged)` (a look at the run folder, which the
-/// caller does) says so. The work database and the stored plans give the
+/// caller does) says so. The work database and the loaded plans give the
 /// candidates.
 pub fn owed_cleans(
     conn: &Connection,
-    repo: &Path,
-    served: &[String],
+    served: &[(String, Plan)],
     owed: &dyn Fn(&Path, &str, bool) -> bool,
 ) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for plan_id in served {
-        let Ok(plan) = plan::load_stored(plan_id, repo) else {
-            continue;
-        };
+    for (plan_id, plan) in served {
         for c in work::cleanable(conn, plan_id)?
             .iter()
             .filter(|c| plan.tasks.iter().any(|t| t.key == c.key))
@@ -148,41 +144,41 @@ pub fn owed_cleans(
 }
 
 /// Whether a repository supervisor with `--watch` has something left to do,
-/// from the work database and the stored plans alone: a task `running`,
+/// from the work database and the loaded plans alone: a task `running`,
 /// `cancelling` or `pr_open`, or `pushing` under `publish.auto`, of any plan;
-/// and, for the `served` plans, an `approved` task with no reason under
-/// `publish.auto`, a task `next_ready` names that has no stored reason while
-/// starts are not held (a task with no row yet counts as `planned`), a drop
-/// owed, or a clean owed (not recorded as cleaned, no note). A plan whose rows
-/// are all `merged` or `cancelled` has nothing to start.
+/// a clean owed; and, for the `served` plans (id and loaded plan), an
+/// `approved` task with no reason under `publish.auto`, a task `next_ready`
+/// names that has no stored reason while starts are not held (a task with no
+/// row yet counts as `planned`), or a drop owed. A plan whose rows are all
+/// `merged` or `cancelled` has nothing to start.
 ///
-/// What is read elsewhere is given: `stack` returns `work.stack` of the
-/// configuration and is called only to decide whether a task may start, and
-/// `owed` holds the threads `owed_cleans` found owed a clean.
+/// Nothing else is read: `owed` is what `owed_cleans` found (threads not
+/// recorded as cleaned, with no note), and `stack` is `work.stack` as the
+/// caller read it; an error there matters only when a task's readiness is
+/// asked for.
 pub fn work_remains(
     conn: &Connection,
-    repo: &Path,
-    served: &[String],
-    stack: &dyn Fn() -> Result<bool>,
+    served: &[(String, Plan)],
+    stack: &Result<bool>,
     owed: &BTreeSet<String>,
 ) -> Result<bool> {
-    let observed = work::observable(conn)?;
-    let auto = |t: &work::Observed| auto_publish(&t.config_text);
     let any_state: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('running', 'cancelling', 'pr_open'))",
         [],
         |r| r.get(0),
     )?;
-    if any_state || observed.iter().any(|t| t.state == "pushing" && auto(t)) {
+    if any_state || !owed.is_empty() {
+        return Ok(true);
+    }
+    let observed = work::observable(conn)?;
+    let auto = |t: &work::Observed| auto_publish(&t.config_text);
+    if observed.iter().any(|t| t.state == "pushing" && auto(t)) {
         return Ok(true);
     }
     let held = work::is_held(conn)?;
-    for plan_id in served {
-        // Publishing and cleaning visit the tasks the plan lists, so only
-        // those keep the process up.
-        let Ok(plan) = plan::load_stored(plan_id, repo) else {
-            continue;
-        };
+    for (plan_id, plan) in served {
+        // Publishing visits the tasks the plan lists, so only those keep the
+        // process up.
         let listed = |k: &str| plan.tasks.iter().any(|t| t.key == k);
         let publishes = observed.iter().any(|t| {
             &t.plan_id == plan_id
@@ -193,22 +189,6 @@ pub fn work_remains(
         });
         if publishes || !built_on_cancelled(conn, plan_id)?.is_empty() {
             return Ok(true);
-        }
-        for c in work::cleanable(conn, plan_id)?
-            .iter()
-            .filter(|c| listed(&c.key))
-        {
-            // Owed, not recorded as cleaned and with no note.
-            let earlier = c
-                .earlier
-                .iter()
-                .map(|e| (&e.thread, &e.run_dir, &e.note, false));
-            if std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged))
-                .chain(earlier)
-                .any(|(t, _, note, _)| note.is_none() && owed.contains(t))
-            {
-                return Ok(true);
-            }
         }
         let finished: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1)
@@ -222,7 +202,7 @@ pub fn work_remains(
         }
         // A task the plan lists with no row yet is `planned`, as `hm work`
         // will make it.
-        let mut stored = work::task_rows(conn, plan_id, &plan)?;
+        let mut stored = work::task_rows(conn, plan_id, plan)?;
         let rows: Vec<work::TaskRow> = plan
             .tasks
             .iter()
@@ -236,7 +216,8 @@ pub fn work_remains(
                 },
             })
             .collect();
-        let ready = work::next_ready(&plan, &rows, &[], stack()?).key;
+        let stack = stack.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let ready = work::next_ready(plan, &rows, &[], *stack).key;
         if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
             return Ok(true);
         }

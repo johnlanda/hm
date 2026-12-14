@@ -479,41 +479,57 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     let supervisor = supervisor_of(&dir)?;
     let supervisor_waiting = lock_held(&dir.join("work.wait.lock"));
     let db = dir.join("work.db");
-    let stack = crate::config::load(repo)
-        .ok()
-        .flatten()
-        .is_some_and(|c| c.work.stack);
-    let served: Vec<String> = plans
-        .iter()
-        .filter(|p| p.approval == Approval::Approved)
-        .map(|p| p.id.clone())
-        .collect();
-    // A database that cannot be read this way (one from before the tables
-    // existed) has nothing for a supervisor to do.
-    let remains = db.is_file()
-        && open_read_only(&db)
-            .and_then(|c| {
-                let owed = needs::owed_cleans(&c, repo, &served, &clean_owed)?;
-                needs::work_remains(&c, repo, &served, &|| Ok(stack), &owed)
-            })
-            .unwrap_or(false);
     let covered = supervisor
         .as_ref()
-        .is_some_and(|s| s.scope == "repository" && s.watch);
+        .is_some_and(|s| s.scope == "repository" && s.watch)
+        || supervisor_waiting;
+    // What a covered queue needs is not asked.
+    let remains = !covered && db.is_file() && work_remains(repo, &db, &plans)?;
     Ok(Queue {
         held: held(repo)?,
-        supervisor_needed: remains && !covered && !supervisor_waiting,
+        supervisor_needed: remains,
         supervisor,
         supervisor_waiting,
         plans,
     })
 }
 
+/// Whether `needs::work_remains` finds work for the plans whose approval
+/// verifies, with the work database `db` opened read-only. A database from
+/// before the task tables existed has none; any other failure is an error.
+fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
+    let conn = open_read_only(db)?;
+    let has_tasks: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_tasks {
+        return Ok(false);
+    }
+    let served: Vec<(String, plan::Plan)> = plans
+        .iter()
+        .filter(|p| p.approval == Approval::Approved)
+        .filter_map(|p| Some((p.id.clone(), plan::load_stored(&p.id, repo).ok()?)))
+        .collect();
+    let owed = needs::owed_cleans(&conn, &served, &clean_owed)?;
+    let stack = crate::config::load(repo).map(|c| c.is_some_and(|c| c.work.stack));
+    needs::work_remains(&conn, &served, &stack, &owed)
+}
+
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
 fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
     let common = git::common_dir(repo)?;
-    let snap = snapshot(&common.join("hm").join("work.db"))?;
+    let db = common.join("hm").join("work.db");
+    let snap = snapshot(&db)?;
+    // Approvals are verified against what this connection reads; nothing is
+    // created or migrated.
+    let conn = if db.is_file() {
+        Some(open_read_only(&db)?)
+    } else {
+        None
+    };
     let ids = all_ids(&common, &snap);
     let config = crate::config::load(repo).ok().flatten();
     let mut out = Vec::new();
@@ -523,7 +539,10 @@ fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             (Approval::Changed, Some("does not load"))
         } else if !snap.approved.contains(&id) {
             (Approval::NotApproved, Some("not approved"))
-        } else if approval::verify(repo, &id).is_ok() {
+        } else if conn
+            .as_ref()
+            .is_some_and(|c| approval::verify_in(c, repo, &id).is_ok())
+        {
             (Approval::Approved, None)
         } else {
             (Approval::Changed, Some("changed"))

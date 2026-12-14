@@ -1404,17 +1404,18 @@ impl Supervisor {
         if self.started {
             return Ok(true);
         }
-        let served: Vec<String> = self
+        // A plan that does not load has nothing to publish, clean or start.
+        let served: Vec<(String, plan::Plan)> = self
             .view
             .served
             .iter()
             .filter(|p| !self.is_halted(p))
-            .cloned()
+            .filter_map(|p| Some((p.clone(), plan::load_stored(p, &self.repo).ok()?)))
             .collect();
-        let owed = needs::owed_cleans(&self.conn, &self.repo, &served, &crate::queue::clean_owed)?;
-        // Read only when a task's readiness is asked for.
-        let stack = || Ok(config::load(&self.repo)?.is_some_and(|c| c.work.stack));
-        needs::work_remains(&self.conn, &self.repo, &served, &stack, &owed)
+        let owed = needs::owed_cleans(&self.conn, &served, &crate::queue::clean_owed)?;
+        // Only looked at when a task's readiness is asked for.
+        let stack = config::load(&self.repo).map(|c| c.is_some_and(|c| c.work.stack));
+        needs::work_remains(&self.conn, &served, &stack, &owed)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or

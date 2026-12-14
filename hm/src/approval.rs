@@ -187,7 +187,7 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     let destination = resolve(repo, &publish)?;
     let db = db_path(repo)?;
     if db.is_file() {
-        let conn = crate::queue::open_read_only(&db)?;
+        let conn = crate::queue::open_run_db(&db)?;
         if work::has_table(&conn, "attempts")? {
             work::check_attempts_unchanged(&conn, id, &loaded)?;
         }

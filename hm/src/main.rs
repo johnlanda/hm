@@ -272,7 +272,7 @@ fn real_main() -> Result<ExitCode> {
             None
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo", "run-root"])?;
+        require_utf8(&raw, &["repo", "run-root", "expect-repo"])?;
         let allowed: &[&str] = if sub == "render" {
             &["repo", "run-root"]
         } else if sub == "approve" {

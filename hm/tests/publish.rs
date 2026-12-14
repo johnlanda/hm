@@ -802,6 +802,20 @@ fn preview_hashes_are_what_approve_records_and_tasks_are_rendered() {
     let a = s.verify(&id).unwrap();
     assert_eq!(v["plan_hash"], a.plan_hash.as_str());
     assert_eq!(v["config_hash"], a.config_hash.as_str());
+    let stored: String = rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .query_row(
+            "SELECT destination FROM approvals WHERE plan_id = ?1 ORDER BY id DESC LIMIT 1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        v["destination_hash"],
+        hm::git::hash_bytes(&s.repo, stored.as_bytes())
+            .unwrap()
+            .as_str()
+    );
     assert_eq!(
         v["destination_hash"],
         approval::destination_hash(&s.repo, &a.destination)
@@ -843,15 +857,26 @@ fn approve_with_previewed_values_succeeds_and_stale_ones_are_refused() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(approval_rows(&s), 1);
 
-    let plan = s.stored_plan(&id);
-    let original = std::fs::read_to_string(&plan).unwrap();
-    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
-    let o = approve_expecting(&s, &id, &v);
+    // The source is edited and imported again: a new plan id.
+    let source = s.p("plan.yaml");
+    let edited = std::fs::read_to_string(&source)
+        .unwrap()
+        .replace("Title of a", "Another title");
+    std::fs::write(&source, edited).unwrap();
+    let o = s
+        .hm(&["plan", "import", "plan.yaml", "--repo"])
+        .arg(&s.repo)
+        .current_dir(&s.root.0)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let new_id = out(&o).trim().to_string();
+    assert_ne!(new_id, id);
+    let o = approve_expecting(&s, &new_id, &v);
     assert!(!o.status.success());
     assert!(err(&o).contains("plan is"), "{}", err(&o));
     assert!(err(&o).contains("nothing was changed"));
     assert_eq!(approval_rows(&s), 1);
-    std::fs::write(&plan, original).unwrap();
 
     let cfg = s.repo.join(".hm/config.yaml");
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -891,4 +916,32 @@ fn preview_fails_without_json_for_a_bad_plan_or_no_publish() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(out(&o), "");
     assert!(err(&o).contains("publish"));
+}
+
+fn db_files(s: &Setup) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(s.work_db().parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn preview_of_an_existing_database_writes_nothing_even_from_an_old_schema() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    assert!(s.approve(&id).status.success());
+    // An attempts table from before `task_hash`.
+    rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .execute_batch("ALTER TABLE attempts DROP COLUMN task_hash")
+        .unwrap();
+    let files = db_files(&s);
+    let bytes = std::fs::read(s.work_db()).unwrap();
+    let o = preview_of(&s, &id);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(db_files(&s), files);
+    assert_eq!(std::fs::read(s.work_db()).unwrap(), bytes);
 }

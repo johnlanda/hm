@@ -1661,8 +1661,17 @@ pub(crate) fn check_attempts_unchanged(
     plan_id: &str,
     plan: &Plan,
 ) -> Result<()> {
-    let mut stmt = conn
-        .prepare("SELECT key, thread_id, task_hash FROM attempts WHERE plan_id = ?1 ORDER BY id")?;
+    // A database from before `task_hash` is read as every hash null, as
+    // `migrate` leaves it, without changing it.
+    let has_hash: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('attempts') WHERE name = 'task_hash')",
+        [],
+        |r| r.get(0),
+    )?;
+    let column = if has_hash { "task_hash" } else { "NULL" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT key, thread_id, {column} FROM attempts WHERE plan_id = ?1 ORDER BY id"
+    ))?;
     let rows = stmt.query_map(params![plan_id], |r| {
         Ok((
             r.get::<_, String>(0)?,

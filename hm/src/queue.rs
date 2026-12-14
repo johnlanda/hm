@@ -196,7 +196,7 @@ fn open_immutable(path: &Path) -> Option<Result<Connection>> {
 /// A run database opened without writing to it, and without the `-wal` and
 /// `-shm` files a read-only open of a closed WAL-mode database can create in
 /// its folder: read as immutable unless a `-wal` file shows it is in use.
-fn open_run_db(path: &Path) -> Result<Connection> {
+pub(crate) fn open_run_db(path: &Path) -> Result<Connection> {
     match open_immutable(path) {
         Some(Ok(c)) => Ok(c),
         _ => open_read_only(path),

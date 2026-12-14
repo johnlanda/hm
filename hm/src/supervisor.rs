@@ -235,8 +235,6 @@ struct Supervisor {
     stays: BTreeMap<(String, String), String>,
     /// Whether this pass recorded an attempt.
     started: bool,
-    /// The threads whose clean was tried in this process, whatever came of it.
-    tried: BTreeSet<String>,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -313,7 +311,6 @@ pub fn run(
         held: false,
         stays: BTreeMap::new(),
         started: false,
-        tried: BTreeSet::new(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.read_plans()?;
@@ -338,6 +335,7 @@ pub fn run(
         for plan_id in sup.view.loads.clone() {
             sup.clean_threads(&plan_id, &before)?;
         }
+        sup.note_skipped()?;
         sup.dispatch()?;
         sup.store_reasons()?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
@@ -930,7 +928,6 @@ impl Supervisor {
                 );
             for (thread, run_dir, start, merged) in threads {
                 let done = self.clean_one(run_dir, thread, start, merged);
-                self.tried.insert(thread.clone());
                 let why = match done {
                     Ok(true) => {
                         eprintln!("hm work: {thread} is cleaned");
@@ -956,23 +953,57 @@ impl Supervisor {
                 self.uncleaned.insert(thread.clone(), why);
             }
         }
-        // A task cancelled with a pull request is not cleaned here: each of
-        // its attempts that is not recorded as cleaned says so.
-        for t in work::cancelled_with_pr(&self.conn, plan_id)? {
-            if !plan.tasks.iter().any(|p| p.key == t.key) {
-                continue;
+        Ok(())
+    }
+
+    /// A task cancelled with a pull request is not cleaned: each of its
+    /// attempts that is not recorded as cleaned says so. This looks at the
+    /// rows of the database in scope (the plan served, or every plan), whether
+    /// or not the plan still lists the task or loads.
+    fn note_skipped(&mut self) -> Result<()> {
+        let plans: Vec<String> = match &self.one {
+            Some(one) => vec![one.clone()],
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT DISTINCT plan_id FROM tasks ORDER BY plan_id")?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
             }
-            let note = format!(
-                "skipped: pull request {} is recorded for this task; a person runs hm clean",
-                t.pr_url
-            );
-            for (thread, run_dir) in &t.attempts {
-                let note = (crate::queue::thread_cleaned(run_dir, thread) != Some(true))
-                    .then_some(note.as_str());
-                work::set_clean_note(&mut self.conn, thread, note)?;
+        };
+        for plan_id in plans {
+            for t in work::cancelled_with_pr(&self.conn, &plan_id)? {
+                let note = format!(
+                    "skipped: pull request {} is recorded for this task; a person runs hm clean",
+                    t.pr_url
+                );
+                for (thread, run_dir) in &t.attempts {
+                    let note = (crate::queue::thread_cleaned(run_dir, thread) != Some(true))
+                        .then_some(note.as_str());
+                    work::set_clean_note(&mut self.conn, thread, note)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether `hm work` still owes this thread a clean, from what is
+    /// recorded now: its run folder has a database that does not record it
+    /// as cleaned (nor, for an abandoned thread, a pull request), or a run
+    /// folder set up in part, which `hm work` reports.
+    fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
+        let db = run_dir.join("run.db");
+        if !db.is_file() {
+            return run_dir.join("run.json").is_file();
+        }
+        let Ok(store) = Store::open(&db) else {
+            return true;
+        };
+        match (store.cleaned(thread), store.pull_request(thread)) {
+            (Ok(Some(_)), _) => false,
+            (Ok(None), Ok(Some(_))) => merged,
+            _ => true,
+        }
     }
 
     /// Verify a plan's approval. A failure halts the plan: for the rest of
@@ -1371,7 +1402,7 @@ impl Supervisor {
     /// under `publish.auto`, of any plan; and, for the served plans that are
     /// not halted, an `approved` task with no reason under `publish.auto`, a
     /// task `next_ready` names that has no stored reason while starts are not
-    /// held, a drop owed, or a clean not yet tried in this process. A pass
+    /// held, a drop owed, or a clean owed (not recorded as cleaned, no note). A pass
     /// that started something stays up.
     fn stays_up(&self) -> Result<bool> {
         if self.one.is_some() {
@@ -1409,16 +1440,15 @@ impl Supervisor {
                 .iter()
                 .filter(|c| listed(&c.key))
             {
-                // Owed, not recorded as cleaned and with no note; a thread
-                // tried in this process that had nothing to clean is not
-                // waited on again.
-                let earlier = c.earlier.iter().map(|e| (&e.thread, &e.run_dir, &e.note));
-                if std::iter::once((&c.thread, &c.run_dir, &c.note))
+                // Owed, not recorded as cleaned and with no note.
+                let earlier = c
+                    .earlier
+                    .iter()
+                    .map(|e| (&e.thread, &e.run_dir, &e.note, false));
+                if std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged))
                     .chain(earlier)
-                    .any(|(t, dir, note)| {
-                        note.is_none()
-                            && !self.tried.contains(t)
-                            && crate::queue::thread_cleaned(dir, t) != Some(true)
+                    .any(|(t, dir, note, merged)| {
+                        note.is_none() && Self::clean_owed(dir, t, merged)
                     })
                 {
                     return Ok(true);

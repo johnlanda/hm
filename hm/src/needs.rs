@@ -74,6 +74,140 @@ pub fn standing(repo: &Path, id: &str) -> Result<Standing> {
     })
 }
 
+/// Whether `hm work` still owes this thread a clean, from what is recorded
+/// now: no run database records it as cleaned (nor, for an abandoned thread, a
+/// pull request). A run folder that is missing or has no database is owed
+/// too, until a person cleans the thread. The run database is only read.
+fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
+    let db = run_dir.join("run.db");
+    if !db.is_file() {
+        return true;
+    }
+    let Ok(conn) = queue::open_read_only(&db) else {
+        return true;
+    };
+    let has = |table: &str| {
+        conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = ?1)"),
+            [thread],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    match (has("cleaned"), has("pull_requests")) {
+        (Ok(true), _) => false,
+        (Ok(false), Ok(true)) => merged,
+        _ => true,
+    }
+}
+
+/// What a task built on a cancelled task is: its key, the nearest cancelled
+/// task below it, and the key and pull request URL (if any) of each cancelled
+/// one below.
+pub type BuiltOnCancelled = (String, String, Vec<(String, Option<String>)>);
+
+/// The tasks of plan `plan_id` that are `needs_person`, `approved` or
+/// `pr_open` and have a `cancelled` task below, read from the tasks table.
+pub fn built_on_cancelled(conn: &Connection, plan_id: &str) -> Result<Vec<BuiltOnCancelled>> {
+    let mut stmt =
+        conn.prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
+    let rows = stmt
+        .query_map([plan_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (key, state, _) in &rows {
+        if !matches!(state.as_str(), "needs_person" | "approved" | "pr_open") {
+            continue;
+        }
+        let dead: Vec<_> = work::below(conn, plan_id, key)?
+            .into_iter()
+            .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
+            .collect();
+        if let Some(first) = dead.first() {
+            let below = dead.iter().map(|d| (d.0.clone(), d.2.clone())).collect();
+            out.push((key.clone(), first.0.clone(), below));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a repository supervisor with `--watch` has something left to do,
+/// from the work database and the stored plans alone: a task `cancelling` or
+/// `pr_open`, or `pushing` under `publish.auto`, of any plan; and, for the
+/// `served` plans, an `approved` task with no reason under `publish.auto`, a
+/// task `next_ready` names that has no stored reason while starts are not
+/// held, a drop owed, or a clean owed (not recorded as cleaned, no note). A
+/// plan whose rows are all `merged` or `cancelled` has nothing to start.
+pub fn work_remains(conn: &Connection, repo: &Path, served: &[String]) -> Result<bool> {
+    let observed = work::observable(conn)?;
+    let auto = |t: &work::Observed| auto_publish(&t.config_text);
+    let any_state: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('cancelling', 'pr_open'))",
+        [],
+        |r| r.get(0),
+    )?;
+    if any_state || observed.iter().any(|t| t.state == "pushing" && auto(t)) {
+        return Ok(true);
+    }
+    let held = work::is_held(conn)?;
+    for plan_id in served {
+        // Publishing and cleaning visit the tasks the plan lists, so only
+        // those keep the process up.
+        let Ok(plan) = plan::load_stored(plan_id, repo) else {
+            continue;
+        };
+        let listed = |k: &str| plan.tasks.iter().any(|t| t.key == k);
+        let publishes = observed.iter().any(|t| {
+            &t.plan_id == plan_id
+                && listed(&t.key)
+                && t.state == "approved"
+                && t.reason.is_none()
+                && auto(t)
+        });
+        if publishes || !built_on_cancelled(conn, plan_id)?.is_empty() {
+            return Ok(true);
+        }
+        for c in work::cleanable(conn, plan_id)?
+            .iter()
+            .filter(|c| listed(&c.key))
+        {
+            // Owed, not recorded as cleaned and with no note.
+            let earlier = c
+                .earlier
+                .iter()
+                .map(|e| (&e.thread, &e.run_dir, &e.note, false));
+            if std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged))
+                .chain(earlier)
+                .any(|(t, dir, note, merged)| note.is_none() && clean_owed(dir, t, merged))
+            {
+                return Ok(true);
+            }
+        }
+        let finished: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1)
+                AND NOT EXISTS(SELECT 1 FROM tasks WHERE plan_id = ?1
+                               AND state NOT IN ('merged', 'cancelled'))",
+            [plan_id],
+            |r| r.get(0),
+        )?;
+        if held || finished {
+            continue;
+        }
+        let stack = crate::config::load(repo)?.is_some_and(|c| c.work.stack);
+        let rows = work::task_rows(conn, plan_id, &plan)?;
+        let ready = work::next_ready(&plan, &rows, &[], stack).key;
+        if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The lines for every plan of the repository, in plan order.
 pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
     let mut plans = Vec::new();

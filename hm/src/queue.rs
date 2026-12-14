@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,6 +17,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
 use crate::model::Kind;
+use crate::needs;
 use crate::notes::task_issues;
 use crate::plan;
 use crate::work::{self, TaskRow};
@@ -54,6 +55,33 @@ pub struct QueuedTask {
     /// For a merged task with an attempt: whether its thread was cleaned;
     /// `None` for any other task or when that cannot be read.
     pub cleaned: Option<bool>,
+    /// The reason stored on the task's row.
+    pub reason: Option<String>,
+    /// The `parent_key` of the task's first attempt.
+    pub parent: Option<String>,
+    /// The number of the task's newest attempt.
+    pub attempt: Option<i64>,
+    /// The number of attempts the task has.
+    pub starts_used: i64,
+    /// `work.max_starts`, when the plan's approval verifies.
+    pub starts_allowed: Option<i64>,
+    /// The attempts of a merged or cancelled task whose thread is not
+    /// recorded as cleaned, newest first.
+    pub cleanup: Vec<Uncleaned>,
+}
+
+/// An attempt of a merged or cancelled task whose thread is not recorded as
+/// cleaned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uncleaned {
+    pub thread: String,
+    pub run_dir: String,
+    /// `merged` or `cancelled` for the newest attempt, `abandoned` for an
+    /// earlier one.
+    pub was: &'static str,
+    /// False only when `was` is `merged`.
+    pub abandon: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,14 +90,42 @@ pub struct QueuedPlan {
     pub approval: Approval,
     /// Why the stored plan does not load; shown in the text form only.
     pub load_error: Option<String>,
+    /// Why `hm work` serves nothing of the plan: `not approved`, `changed` or
+    /// `does not load`; never for a finished plan.
+    pub halted: Option<&'static str>,
+    /// Whether the plan has task rows and every one is `merged` or `cancelled`.
+    pub finished: bool,
+    /// The time of the plan's newest approval, as stored.
+    pub approved_at: Option<i64>,
     pub tasks: Vec<QueuedTask>,
+}
+
+/// The supervisor that holds `hm/work.lock`, from its record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorInfo {
+    /// `repository` or `plan`.
+    pub scope: &'static str,
+    pub plan: Option<String>,
+    pub watch: bool,
+    pub pid: u32,
+}
+
+/// What `hm queue` shows: the plans and the facts about the supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Queue {
+    pub held: bool,
+    pub supervisor: Option<SupervisorInfo>,
+    /// Whether another `hm work` holds `hm/work.wait.lock`.
+    pub supervisor_waiting: bool,
+    pub supervisor_needed: bool,
+    pub plans: Vec<QueuedPlan>,
 }
 
 /// A database opened without writing to it. SQLite may create `-wal` and
 /// `-shm` files beside a database in WAL mode; when that is refused (a folder
 /// that cannot be written) and no `-wal` file exists, so that the main file
 /// holds everything, the file is read as immutable instead.
-fn open_read_only(path: &Path) -> Result<Connection> {
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
     let first = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| {
         c.busy_timeout(Duration::from_secs(10))?;
         c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
@@ -175,10 +231,21 @@ struct Snapshot {
     approved: Vec<String>,
     /// The rows of each plan, in key order.
     rows: HashMap<String, Vec<TaskRecord>>,
-    /// The newest attempt of each task: thread, run folder, outcome.
-    last: HashMap<(String, String), (String, PathBuf, Option<String>)>,
+    /// The attempts of each task, oldest first.
+    attempts: HashMap<(String, String), Vec<AttemptRow>>,
+    /// The time of each plan's newest approval.
+    approved_at: HashMap<String, i64>,
     /// The tasks with a stop request.
     stops: Vec<(String, String)>,
+}
+
+struct AttemptRow {
+    number: i64,
+    thread: String,
+    dir: PathBuf,
+    outcome: Option<String>,
+    parent_key: Option<String>,
+    note: Option<String>,
 }
 
 fn snapshot(db: &Path) -> Result<Snapshot> {
@@ -220,11 +287,14 @@ fn snapshot(db: &Path) -> Result<Snapshot> {
         }
     }
     if has("approvals") {
-        let mut stmt = conn.prepare("SELECT DISTINCT plan_id FROM approvals")?;
-        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let id = id?;
-            s.plan_ids.push(id.clone());
-            s.approved.push(id);
+        let mut stmt = conn.prepare("SELECT plan_id, approved_at FROM approvals ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (id, at) = row?;
+            if s.approved_at.insert(id.clone(), at).is_none() {
+                s.plan_ids.push(id.clone());
+                s.approved.push(id);
+            }
         }
     }
     if has("stop_requests") {
@@ -235,22 +305,46 @@ fn snapshot(db: &Path) -> Result<Snapshot> {
         }
     }
     if has("attempts") {
-        let mut stmt = conn.prepare(
-            "SELECT plan_id, key, thread_id, run_dir, outcome FROM attempts ORDER BY number, id",
-        )?;
+        // A database made before these columns existed has neither.
+        let has_column = |column: &str| {
+            conn.query_row(
+                "SELECT 1 FROM pragma_table_info('attempts') WHERE name = ?1",
+                [column],
+                |_| Ok(()),
+            )
+            .is_ok()
+        };
+        let parent = if has_column("parent_key") {
+            "parent_key"
+        } else {
+            "NULL"
+        };
+        let note = if has_column("clean_note") {
+            "clean_note"
+        } else {
+            "NULL"
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT plan_id, key, thread_id, run_dir, outcome, number, {parent}, {note}
+             FROM attempts ORDER BY number, id"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                AttemptRow {
+                    thread: r.get(2)?,
+                    dir: PathBuf::from(OsString::from_vec(r.get::<_, Vec<u8>>(3)?)),
+                    outcome: r.get(4)?,
+                    number: r.get(5)?,
+                    parent_key: r.get(6)?,
+                    note: r.get(7)?,
+                },
             ))
         })?;
         for row in rows {
-            let (plan_id, key, thread, dir, outcome) = row?;
-            let dir = PathBuf::from(OsString::from_vec(dir));
-            s.last.insert((plan_id, key), (thread, dir, outcome));
+            let (plan_id, key, attempt) = row?;
+            s.attempts.entry((plan_id, key)).or_default().push(attempt);
         }
     }
     Ok(s)
@@ -312,23 +406,104 @@ fn merge_ids(common: &Path, mut ids: Vec<String>) -> Vec<String> {
     ids
 }
 
+/// Whether another process holds the lock file `path`: a shared lock is tried
+/// and let go at once. A file that is absent or cannot be opened is not held.
+fn lock_held(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+/// The supervisor holding `hm/work.lock`, from its record; none when the lock
+/// is free, or the record says it is leaving.
+fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
+    let db = dir.join("work.db");
+    if !lock_held(&dir.join("work.lock")) || !db.is_file() {
+        return Ok(None);
+    }
+    let Some(r) = work::read_supervisor(&open_read_only(&db)?)? else {
+        return Ok(None);
+    };
+    if r.leaving {
+        return Ok(None);
+    }
+    let repository = r.scope == "repository";
+    Ok(Some(SupervisorInfo {
+        scope: if repository { "repository" } else { "plan" },
+        plan: (!repository).then_some(r.scope),
+        watch: r.watch,
+        pid: r.pid,
+    }))
+}
+
+/// Everything `hm queue` shows. Reads only; the one thing it does besides is
+/// to take and release a shared lock on `hm/work.lock` and `hm/work.wait.lock`.
+pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
+    let common = git::common_dir(repo)?;
+    let dir = common.join("hm");
+    let plans = plans(repo, run_root)?;
+    let supervisor = supervisor_of(&dir)?;
+    let supervisor_waiting = lock_held(&dir.join("work.wait.lock"));
+    let db = dir.join("work.db");
+    let served: Vec<String> = plans
+        .iter()
+        .filter(|p| p.approval == Approval::Approved)
+        .map(|p| p.id.clone())
+        .collect();
+    // A database that cannot be read this way (one from before the tables
+    // existed) has nothing for a supervisor to do.
+    let remains = db.is_file()
+        && open_read_only(&db)
+            .and_then(|c| needs::work_remains(&c, repo, &served))
+            .unwrap_or(false);
+    let covered = supervisor
+        .as_ref()
+        .is_some_and(|s| s.scope == "repository" && s.watch);
+    Ok(Queue {
+        held: held(repo)?,
+        supervisor_needed: remains && !covered && !supervisor_waiting,
+        supervisor,
+        supervisor_waiting,
+        plans,
+    })
+}
+
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
-pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+fn plans(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
     let common = git::common_dir(repo)?;
     let snap = snapshot(&common.join("hm").join("work.db"))?;
     let ids = all_ids(&common, &snap);
+    let config = crate::config::load(repo).ok().flatten();
     let mut out = Vec::new();
     for id in ids {
         let loaded = plan::load_stored(&id, repo);
-        let approval = if loaded.is_err() {
-            Approval::Changed
+        let (approval, standing) = if loaded.is_err() {
+            (Approval::Changed, Some("does not load"))
         } else if !snap.approved.contains(&id) {
-            Approval::NotApproved
+            (Approval::NotApproved, Some("not approved"))
         } else if approval::verify(repo, &id).is_ok() {
-            Approval::Approved
+            (Approval::Approved, None)
         } else {
-            Approval::Changed
+            (Approval::Changed, Some("changed"))
+        };
+        let finished = snap.rows.get(&id).is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|(r, _)| matches!(r.state.as_str(), "merged" | "cancelled"))
+        });
+        let starts_allowed = match (approval, &config) {
+            (Approval::Approved, Some(c)) => Some(c.work.max_starts),
+            _ => None,
         };
         let mut db_rows = snap.rows.get(&id).cloned().unwrap_or_default();
         // The plan's tasks in its order (one with no row yet is `planned`, as
@@ -393,29 +568,60 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
             .into_iter()
             .zip(waits)
             .map(|((title, (row, pr_url)), waits_on)| {
-                let attempt = snap.last.get(&(id.clone(), row.key.clone()));
-                let dir = attempt.map(|(thread, recorded, _)| {
-                    let moved = run_root.map(|r| r.join(thread));
+                let all = snap
+                    .attempts
+                    .get(&(id.clone(), row.key.clone()))
+                    .map_or(&[][..], Vec::as_slice);
+                let attempt = all.last();
+                // Where a run folder is: as recorded, else under `--run-root`.
+                let locate = |a: &AttemptRow| {
+                    let moved = run_root.map(|r| r.join(&a.thread));
                     match moved {
                         Some(m)
-                            if !recorded.join("run.db").is_file() && m.join("run.db").is_file() =>
+                            if !a.dir.join("run.db").is_file() && m.join("run.db").is_file() =>
                         {
                             m
                         }
-                        _ => recorded.clone(),
+                        _ => a.dir.clone(),
                     }
-                });
+                };
+                let dir = attempt.map(locate);
                 let blocking = match (attempt, &dir) {
-                    (Some((thread, _, Some(o))), Some(dir)) if o == "stalled" => {
-                        blocking_per_round(dir, thread)
-                    }
+                    (
+                        Some(AttemptRow {
+                            thread,
+                            outcome: Some(o),
+                            ..
+                        }),
+                        Some(dir),
+                    ) if o == "stalled" => blocking_per_round(dir, thread),
                     _ => None,
                 };
                 let cleaned = match (attempt, &dir) {
-                    (Some((thread, _, _)), Some(dir)) if row.state == "merged" => {
-                        thread_cleaned(dir, thread)
-                    }
+                    (Some(a), Some(dir)) if row.state == "merged" => thread_cleaned(dir, &a.thread),
                     _ => None,
+                };
+                let cleanup = if matches!(row.state.as_str(), "merged" | "cancelled") {
+                    let newest = if row.state == "merged" {
+                        "merged"
+                    } else {
+                        "cancelled"
+                    };
+                    all.iter()
+                        .rev()
+                        .enumerate()
+                        .map(|(i, a)| (if i == 0 { newest } else { "abandoned" }, a, locate(a)))
+                        .filter(|(_, a, d)| thread_cleaned(d, &a.thread) != Some(true))
+                        .map(|(was, a, d)| Uncleaned {
+                            thread: a.thread.clone(),
+                            run_dir: d.to_string_lossy().into_owned(),
+                            was,
+                            abandon: was != "merged",
+                            note: a.note.clone(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 QueuedTask {
                     key: row.key,
@@ -423,16 +629,25 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
                     state: row.state,
                     waits_on,
                     pr_url,
-                    thread: attempt.map(|(t, _, _)| t.clone()),
+                    thread: attempt.map(|a| a.thread.clone()),
                     run_dir: dir.map(|d| d.to_string_lossy().into_owned()),
                     blocking_per_round: blocking,
                     cleaned,
+                    reason: row.reason,
+                    parent: all.first().and_then(|a| a.parent_key.clone()),
+                    attempt: attempt.map(|a| a.number),
+                    starts_used: all.len() as i64,
+                    starts_allowed,
+                    cleanup,
                 }
             })
             .collect();
         out.push(QueuedPlan {
             approval,
             load_error: loaded.err().map(|e| format!("{e:#}")),
+            halted: if finished { None } else { standing },
+            finished,
+            approved_at: snap.approved_at.get(&id).copied(),
             id,
             tasks,
         });
@@ -441,12 +656,24 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
 }
 
 /// The JSON `hm queue --json` prints.
-pub fn to_json(plans: &[QueuedPlan]) -> Value {
+pub fn to_json(q: &Queue) -> Value {
     json!({
-        "version": 1,
-        "plans": plans.iter().map(|p| json!({
+        "version": 2,
+        "held": q.held,
+        "supervisor": q.supervisor.as_ref().map(|s| json!({
+            "scope": s.scope,
+            "plan": s.plan,
+            "watch": s.watch,
+            "pid": s.pid,
+        })),
+        "supervisor_waiting": q.supervisor_waiting,
+        "supervisor_needed": q.supervisor_needed,
+        "plans": q.plans.iter().map(|p| json!({
             "id": p.id,
             "approval": p.approval.name(),
+            "halted": p.halted,
+            "finished": p.finished,
+            "approved_at": p.approved_at,
             "tasks": p.tasks.iter().map(|t| json!({
                 "key": t.key,
                 "title": t.title,
@@ -457,17 +684,39 @@ pub fn to_json(plans: &[QueuedPlan]) -> Value {
                 "run_dir": t.run_dir,
                 "blocking_per_round": t.blocking_per_round,
                 "cleaned": t.cleaned,
+                "reason": t.reason,
+                "parent": t.parent,
+                "attempt": t.attempt,
+                "starts_used": t.starts_used,
+                "starts_allowed": t.starts_allowed,
+                "cleanup": t.cleanup.iter().map(|c| json!({
+                    "thread": c.thread,
+                    "run_dir": c.run_dir,
+                    "was": c.was,
+                    "abandon": c.abandon,
+                    "note": c.note,
+                })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
 }
 
 /// The text `hm queue` prints, from the same data as the JSON.
-pub fn to_text(plans: &[QueuedPlan]) -> String {
-    if plans.is_empty() {
-        return "No plans.\n".to_string();
-    }
+pub fn to_text(q: &Queue) -> String {
     let mut out = String::new();
+    match &q.supervisor {
+        Some(SupervisorInfo { plan: Some(id), .. }) => {
+            out.push_str(&format!("supervisor: plan {id}\n"))
+        }
+        Some(_) => out.push_str("supervisor: repository\n"),
+        None if q.supervisor_needed => out.push_str("supervisor needed: run hm work --watch\n"),
+        None => {}
+    }
+    if q.plans.is_empty() {
+        out.push_str("No plans.\n");
+        return out;
+    }
+    let plans = &q.plans;
     for p in plans {
         let fact = match p.approval {
             Approval::Approved => "approved",
@@ -497,6 +746,13 @@ pub fn to_text(plans: &[QueuedPlan]) -> String {
                 None => {}
             }
             out.push('\n');
+            for c in &t.cleanup {
+                out.push_str(&format!("    not cleaned  {}", c.thread));
+                if let Some(note) = &c.note {
+                    out.push_str(&format!("  {}", crate::notes::one_line(note)));
+                }
+                out.push('\n');
+            }
         }
     }
     out
@@ -613,7 +869,12 @@ mod tests {
 
     #[test]
     fn empty_queue_text() {
-        assert_eq!(to_text(&[]), "No plans.\n");
-        assert_eq!(to_json(&[]), json!({"version": 1, "plans": []}));
+        let q = Queue::default();
+        assert_eq!(to_text(&q), "No plans.\n");
+        assert_eq!(
+            to_json(&q),
+            json!({"version": 2, "held": false, "supervisor": null,
+                   "supervisor_waiting": false, "supervisor_needed": false, "plans": []})
+        );
     }
 }

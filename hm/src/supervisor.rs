@@ -49,6 +49,28 @@ const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
 /// How long one `hm clean` run by the supervisor may take.
 const CLEAN_LIMIT: Duration = Duration::from_secs(120);
 
+/// How many times a lock is tried before it counts as held, and how long to
+/// wait between tries: `hm queue` takes a shared lock for an instant to see
+/// whether a supervisor holds the lock, which must not look like one.
+const LOCK_TRIES: u32 = 5;
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// Try the exclusive lock on `file`; false when another process holds it on
+/// every one of `LOCK_TRIES` tries.
+fn try_lock_settled(file: &File) -> std::io::Result<bool> {
+    for n in 0..LOCK_TRIES {
+        if n > 0 {
+            std::thread::sleep(LOCK_RETRY);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// The exclusive lock on `hm/work.lock`, held until the process ends. The
 /// operating system drops it however the process ends.
 struct WorkLock {
@@ -67,12 +89,8 @@ impl WorkLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("cannot lock {}", path.display()));
-            }
+        if !try_lock_settled(&file).with_context(|| format!("cannot lock {}", path.display()))? {
+            return Ok(None);
         }
         // For the next one to say who holds it; the lock carries the meaning.
         file.set_len(0)?;
@@ -149,12 +167,10 @@ impl WorkLock {
                     .write(true)
                     .open(&path)
                     .with_context(|| format!("cannot open {}", path.display()))?;
-                match file.try_lock() {
-                    Ok(()) => {}
-                    Err(TryLockError::WouldBlock) => bail!("another hm work is already waiting"),
-                    Err(TryLockError::Error(e)) => {
-                        return Err(e).with_context(|| format!("cannot lock {}", path.display()));
-                    }
+                if !try_lock_settled(&file)
+                    .with_context(|| format!("cannot lock {}", path.display()))?
+                {
+                    bail!("another hm work is already waiting");
                 }
                 eprintln!("hm work: waiting for pid {pid} to exit");
                 waiting = Some(file);
@@ -987,25 +1003,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Whether `hm work` still owes this thread a clean, from what is
-    /// recorded now: no run database records it as cleaned (nor, for an
-    /// abandoned thread, a pull request). A run folder that is missing or
-    /// has no database is owed too, until a person cleans the thread.
-    fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
-        let db = run_dir.join("run.db");
-        if !db.is_file() {
-            return true;
-        }
-        let Ok(store) = Store::open(&db) else {
-            return true;
-        };
-        match (store.cleaned(thread), store.pull_request(thread)) {
-            (Ok(Some(_)), _) => false,
-            (Ok(None), Ok(Some(_))) => merged,
-            _ => true,
-        }
-    }
-
     /// Verify a plan's approval. A failure halts the plan: for the rest of
     /// this process when one plan is served, else for the rest of this pass.
     fn verify_or_halt(&mut self, plan_id: &str) -> Option<approval::Approval> {
@@ -1397,74 +1394,24 @@ impl Supervisor {
     }
 
     /// Whether `--watch` keeps this process up with no attempt open. For a
-    /// single plan, `pr_may_merge`. For the repository, only what this
-    /// process will do itself: a task `cancelling` or `pr_open`, or `pushing`
-    /// under `publish.auto`, of any plan; and, for the served plans that are
-    /// not halted, an `approved` task with no reason under `publish.auto`, a
-    /// task `next_ready` names that has no stored reason while starts are not
-    /// held, a drop owed, or a clean owed (not recorded as cleaned, no note). A pass
-    /// that started something stays up.
+    /// single plan, `pr_may_merge`. For the repository, a pass that started
+    /// something stays up, and so does what `needs::work_remains` finds for
+    /// the served plans that are not halted.
     fn stays_up(&self) -> Result<bool> {
         if self.one.is_some() {
             return self.pr_may_merge();
         }
-        let observed = work::observable(&self.conn)?;
-        let auto = |t: &work::Observed| needs::auto_publish(&t.config_text);
-        let any_state: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('cancelling', 'pr_open'))",
-            [],
-            |r| r.get(0),
-        )?;
-        if self.started || any_state || observed.iter().any(|t| t.state == "pushing" && auto(t)) {
+        if self.started {
             return Ok(true);
         }
-        let held = work::is_held(&self.conn)?;
-        for plan_id in self.view.served.iter().filter(|p| !self.is_halted(p)) {
-            // Publishing and cleaning visit the tasks the plan lists, so only
-            // those keep the process up.
-            let Ok(plan) = plan::load_stored(plan_id, &self.repo) else {
-                continue;
-            };
-            let listed = |k: &str| plan.tasks.iter().any(|t| t.key == k);
-            let publishes = observed.iter().any(|t| {
-                &t.plan_id == plan_id
-                    && listed(&t.key)
-                    && t.state == "approved"
-                    && t.reason.is_none()
-                    && auto(t)
-            });
-            if publishes || !self.built_on_cancelled(plan_id)?.is_empty() {
-                return Ok(true);
-            }
-            for c in work::cleanable(&self.conn, plan_id)?
-                .iter()
-                .filter(|c| listed(&c.key))
-            {
-                // Owed, not recorded as cleaned and with no note.
-                let earlier = c
-                    .earlier
-                    .iter()
-                    .map(|e| (&e.thread, &e.run_dir, &e.note, false));
-                if std::iter::once((&c.thread, &c.run_dir, &c.note, c.merged))
-                    .chain(earlier)
-                    .any(|(t, dir, note, merged)| {
-                        note.is_none() && Self::clean_owed(dir, t, merged)
-                    })
-                {
-                    return Ok(true);
-                }
-            }
-            if held || self.view.finished.contains(plan_id) {
-                continue;
-            }
-            let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
-            let rows = work::task_rows(&self.conn, plan_id, &plan)?;
-            let ready = work::next_ready(&plan, &rows, &[], stack).key;
-            if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let served: Vec<String> = self
+            .view
+            .served
+            .iter()
+            .filter(|p| !self.is_halted(p))
+            .cloned()
+            .collect();
+        needs::work_remains(&self.conn, &self.repo, &served)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or
@@ -1477,49 +1424,11 @@ impl Supervisor {
                 [plan_id],
                 |r| r.get(0),
             )?;
-            if any || !self.built_on_cancelled(plan_id)?.is_empty() {
+            if any || !needs::built_on_cancelled(&self.conn, plan_id)?.is_empty() {
                 return Ok(true);
             }
         }
         Ok(false)
-    }
-
-    /// The tasks of plan `plan_id` that are `needs_person`, `approved` or `pr_open`
-    /// and have a `cancelled` task below, read from the tasks table: the key,
-    /// the nearest cancelled task below, and the key and pull request URL (if
-    /// any) of each cancelled one below.
-    #[allow(clippy::type_complexity)]
-    fn built_on_cancelled(
-        &self,
-        plan_id: &str,
-    ) -> Result<Vec<(String, String, Vec<(String, Option<String>)>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
-        let rows = stmt
-            .query_map([plan_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (key, state, _) in &rows {
-            if !matches!(state.as_str(), "needs_person" | "approved" | "pr_open") {
-                continue;
-            }
-            let dead: Vec<_> = work::below(&self.conn, plan_id, key)?
-                .into_iter()
-                .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
-                .collect();
-            if let Some(first) = dead.first() {
-                let below = dead.iter().map(|d| (d.0.clone(), d.2.clone())).collect();
-                out.push((key.clone(), first.0.clone(), below));
-            }
-        }
-        Ok(out)
     }
 
     /// Rule S3: cancel what is built on a cancelled task, once every
@@ -1528,7 +1437,7 @@ impl Supervisor {
     /// nothing on this pass; a task `work::cancel` refuses waits for a later one.
     fn drop_stacked(&mut self, plan_id: &str) -> Result<()> {
         let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
-        let owed = self.built_on_cancelled(plan_id)?;
+        let owed = needs::built_on_cancelled(&self.conn, plan_id)?;
         // Every cancelled task below, before any drop.
         let mut dead: Vec<&(String, Option<String>)> = owed.iter().flat_map(|o| &o.2).collect();
         dead.sort();

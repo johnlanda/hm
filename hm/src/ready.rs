@@ -51,7 +51,10 @@ pub fn ready_groups(tasks: &[TaskFacts], stack: bool) -> Vec<ReadyGroup> {
         .filter(|t| t.state == "pr_open" && on_nothing(t))
     {
         let mut members = vec![bottom];
-        while let Some(next) = tasks.iter().find(|t| on(t, members[members.len() - 1].key)) {
+        while let Some(next) = tasks
+            .iter()
+            .find(|t| t.state != "merged" && on(t, members[members.len() - 1].key))
+        {
             members.push(next);
         }
         let all_open = members.iter().all(|m| m.state == "pr_open");
@@ -187,6 +190,20 @@ mod tests {
             true,
         );
         assert_eq!(keys(&g), [vec!["a", "b"]]);
+    }
+
+    #[test]
+    fn a_merged_child_does_not_take_the_place_of_an_open_sibling() {
+        let (none, a) = (n(&[]), n(&["a"]));
+        let g = ready_groups(
+            &[
+                t("a", &none, "pr_open", None),
+                t("b", &a, "merged", Some("a")),
+                t("c", &a, "pr_open", Some("a")),
+            ],
+            true,
+        );
+        assert_eq!(keys(&g), [vec!["a", "c"]]);
     }
 
     #[test]

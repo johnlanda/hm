@@ -1017,6 +1017,10 @@ fn drive(
             worktree: PathBuf::from(str_field(cfg, "worktree")?),
             task: str_field(cfg, "task")?.to_string(),
             base_commit: str_field(cfg, "base_commit")?.to_string(),
+            from_commit: cfg
+                .get("from_commit")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             gate_command: gate.clone(),
             lease_secs: cfg.get("lease_secs").and_then(Value::as_i64).unwrap_or(900),
         },

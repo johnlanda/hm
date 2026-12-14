@@ -1275,13 +1275,26 @@ impl Supervisor {
         }
         let held = work::is_held(&self.conn)?;
         for plan_id in self.view.served.iter().filter(|p| !self.is_halted(p)) {
+            // Publishing and cleaning visit the tasks the plan lists, so only
+            // those keep the process up.
+            let Ok(plan) = plan::load_stored(plan_id, &self.repo) else {
+                continue;
+            };
+            let listed = |k: &str| plan.tasks.iter().any(|t| t.key == k);
             let publishes = observed.iter().any(|t| {
-                &t.plan_id == plan_id && t.state == "approved" && t.reason.is_none() && auto(t)
+                &t.plan_id == plan_id
+                    && listed(&t.key)
+                    && t.state == "approved"
+                    && t.reason.is_none()
+                    && auto(t)
             });
             if publishes || !self.built_on_cancelled(plan_id)?.is_empty() {
                 return Ok(true);
             }
-            for c in work::cleanable(&self.conn, plan_id)? {
+            for c in work::cleanable(&self.conn, plan_id)?
+                .iter()
+                .filter(|c| listed(&c.key))
+            {
                 let earlier = c.earlier.iter().map(|e| &e.thread);
                 if std::iter::once(&c.thread)
                     .chain(earlier)
@@ -1293,9 +1306,6 @@ impl Supervisor {
             if held || self.view.finished.contains(plan_id) {
                 continue;
             }
-            let Ok(plan) = plan::load_stored(plan_id, &self.repo) else {
-                continue;
-            };
             let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
             let rows = work::task_rows(&self.conn, plan_id, &plan)?;
             let ready = work::next_ready(&plan, &rows, &[], stack).key;
@@ -1548,8 +1558,12 @@ impl Supervisor {
             println!("not cleaned  {thread}  {why}");
         }
         // For the repository, 0 only when nothing waits on a person.
+        // A plan halted in the last pass (its destination could not be
+        // fetched, say) is in the report even when its approval still verifies.
         let waiting = self.one.is_none()
-            && (!self.uncleaned.is_empty() || !needs::lines(&self.conn, &self.repo)?.is_empty());
+            && (!self.uncleaned.is_empty()
+                || !self.halts.is_empty()
+                || !needs::lines(&self.conn, &self.repo)?.is_empty());
         Ok(if waiting {
             ExitCode::from(1)
         } else {

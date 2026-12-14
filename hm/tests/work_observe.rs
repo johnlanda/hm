@@ -3193,6 +3193,16 @@ fn a_clean_that_fails_does_not_keep_the_watch_up_and_the_status_is_one() {
 }
 
 #[test]
+fn a_plan_whose_destination_cannot_be_fetched_is_reported_halted_with_status_one() {
+    let s = Setup::with_plan(&[("a", "")]);
+    std::fs::rename(s.p("remote.git"), s.p("remote.gone")).unwrap();
+    let e = s.repo_work("w", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert!(e.out.contains(&format!("{}  halted", s.id)), "{}", e.out);
+    assert!(s.started().is_empty());
+}
+
+#[test]
 fn a_stacked_task_with_a_stored_reason_that_leaves_the_plan_ends_the_watch_with_status_zero() {
     let (s, head, why) = Setup::closed_parent();
     let e = s.repo_work("w", &[]);

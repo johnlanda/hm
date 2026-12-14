@@ -115,6 +115,11 @@ fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>>
             out.push(line(Kind::Halted, None, why));
         }
         for (_, key, state, reason) in mine {
+            // A row of a task the served plan no longer lists is not reported
+            // anywhere, so it is not waited on either.
+            if matches!(standing, Standing::Served(p) if !p.tasks.iter().any(|t| &t.key == key)) {
+                continue;
+            }
             let key = Some(key.as_str());
             match state.as_str() {
                 "needs_person" => {
@@ -138,8 +143,6 @@ fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>>
                     let Standing::Served(plan) = standing else {
                         continue;
                     };
-                    // A row of a task the approved plan no longer lists is not
-                    // reported anywhere, so it is not waited on either.
                     let Some(task) = plan.tasks.iter().find(|t| Some(t.key.as_str()) == key) else {
                         continue;
                     };
@@ -270,6 +273,21 @@ mod tests {
         let y = y.replace("key: a", "key: z");
         let only_z = plan::parse(y.as_bytes(), "t", 10).unwrap();
         assert_eq!(of(&c, Standing::Served(only_z)), vec![]);
+    }
+
+    #[test]
+    fn a_row_the_served_plan_no_longer_lists_gives_no_line_in_any_state() {
+        let y = "version: 1\ntasks:\n- key: a\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [a]\n  needs: []\n";
+        let only_a = || plan::parse(y.as_bytes(), "t", 10).unwrap();
+        for (state, reason) in [
+            ("needs_person", Some("stalled")),
+            ("approved", None),
+            ("approved", Some("publish failed: x")),
+            ("pushing", None),
+        ] {
+            let c = db(("pr_open", None), (state, reason), MANUAL);
+            assert_eq!(of(&c, Standing::Served(only_a())), vec![], "{state}");
+        }
     }
 
     #[test]

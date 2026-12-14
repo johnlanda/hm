@@ -114,18 +114,33 @@ impl WorkLock {
         let conn = approval::open(repo)?;
         let mut waiting: Option<File> = None;
         loop {
-            let record = work::read_supervisor(&conn)?;
-            if let Some(r) = &record {
-                if r.scope != "repository" {
-                    bail!(
-                        "hm work for {} holds the lock and serves that plan only",
-                        r.scope
-                    );
+            // The record is the holder's only if it names the pid the holder
+            // wrote in the lock file; until then the holder is still starting
+            // and the record is an earlier supervisor's.
+            let held_by = fs::read_to_string(dir.join("work.lock"))
+                .ok()
+                .and_then(|t| t.split_whitespace().nth(1)?.parse::<u32>().ok());
+            let record = match held_by {
+                Some(p) => work::read_supervisor(&conn)?.filter(|r| r.pid == p),
+                None => None,
+            };
+            let Some(record) = record else {
+                std::thread::sleep(WAIT_STEP);
+                if let Some(lock) = Self::try_acquire(&dir, &holder)? {
+                    return Ok(lock);
                 }
-                if r.watch && !r.leaving {
-                    return Err(Self::held_error(&dir));
-                }
+                continue;
+            };
+            if record.scope != "repository" {
+                bail!(
+                    "hm work for {} holds the lock and serves that plan only",
+                    record.scope
+                );
             }
+            if record.watch && !record.leaving {
+                return Err(Self::held_error(&dir));
+            }
+            let pid = record.pid;
             if waiting.is_none() {
                 let path = dir.join("work.wait.lock");
                 let file = OpenOptions::new()
@@ -141,10 +156,6 @@ impl WorkLock {
                         return Err(e).with_context(|| format!("cannot lock {}", path.display()));
                     }
                 }
-                let pid = match &record {
-                    Some(r) => r.pid.to_string(),
-                    None => "unknown".to_string(),
-                };
                 eprintln!("hm work: waiting for pid {pid} to exit");
                 waiting = Some(file);
             }

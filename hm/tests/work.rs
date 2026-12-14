@@ -1894,15 +1894,25 @@ fn a_second_supervisor_waits_for_one_that_is_leaving_and_starts_the_plan_approve
         &second,
         &format!("hm work: waiting for pid {} to exit", first.child.id()),
     );
-    // Approved only once the first has decided to leave, so it cannot be the
-    // one to start it.
-    wait_for("not leaving", || {
-        s.supervisor_record().is_some_and(|r| r.leaving)
-    });
+    // The second is paused while it waits, so it cannot take the lock and
+    // finish before the plan is approved; the first leaves, and only then is
+    // the plan approved, so the first cannot be the one to start it.
+    let signal = |sig: &str| {
+        let o = Command::new("kill")
+            .args([sig, &second.child.id().to_string()])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    signal("-STOP");
+    let first_pid = first.child.id();
+    assert_eq!(first.finish().code, Some(1));
+    let r = s.supervisor_record().unwrap();
+    assert_eq!((r.pid, r.leaving), (first_pid, true));
     let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    signal("-CONT");
     let f = second.finish();
     assert_eq!(f.code, Some(1), "{}", f.err);
-    assert_eq!(first.finish().code, Some(1));
     assert_eq!(s.task(&p1, "a").0, "approved");
     assert_eq!(s.task(&p2, "b").0, "approved");
     assert_eq!(

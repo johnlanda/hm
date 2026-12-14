@@ -2691,6 +2691,21 @@ mod tests {
     }
 
     #[test]
+    fn a_release_that_fails_keeps_the_hold_and_the_counter() {
+        let mut c = conn();
+        set_held(&mut c, true).unwrap();
+        // A counter table that refuses the raise, so the release cannot commit.
+        c.execute_batch(
+            "CREATE TABLE wake (id INTEGER PRIMARY KEY CHECK (id = 1),
+                                n INTEGER NOT NULL CHECK (n < 1))",
+        )
+        .unwrap();
+        assert!(set_held(&mut c, false).is_err());
+        assert!(is_held(&c).unwrap());
+        assert_eq!(wake_count(&c).unwrap(), 0);
+    }
+
+    #[test]
     fn leaving_is_recorded_only_if_the_counter_did_not_move() {
         let mut c = conn();
         write_supervisor(&mut c, 7, "repository", false).unwrap();

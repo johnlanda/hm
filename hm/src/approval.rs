@@ -180,8 +180,18 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
         approved_at: system_clock(),
     };
     let mut conn = open(repo)?;
+    insert(&mut conn, &loaded, &mut approval)?;
+    Ok(Approved {
+        approval,
+        tasks: loaded.tasks.len(),
+    })
+}
+
+/// In one transaction: refuse if a task that has an attempt changed, else
+/// record `approval` (setting its row id) and raise the wake counter.
+fn insert(conn: &mut Connection, loaded: &plan::Plan, approval: &mut Approval) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    work::check_attempts_unchanged(&tx, id, &loaded)?;
+    work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;
     tx.execute(
         "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -196,10 +206,7 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
     approval.id = tx.last_insert_rowid();
     work::raise_wake(&tx)?;
     tx.commit()?;
-    Ok(Approved {
-        approval,
-        tasks: loaded.tasks.len(),
-    })
+    Ok(())
 }
 
 /// The newest recorded approval of plan `id`, if any.
@@ -308,5 +315,88 @@ mod push_url_tests {
                 )
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!("{SCHEMA}{}", work::SCHEMA))
+            .unwrap();
+        c
+    }
+
+    fn plan() -> plan::Plan {
+        let y = "version: 1\ntasks:\n- key: a\n  title: t\n  why: w\n  change: [c]\n  \
+                 limits: [l]\n  done_when: [d]\n  paths: [x]\n  needs: []\n";
+        plan::parse(y.as_bytes(), "t", 10).unwrap()
+    }
+
+    fn approval() -> Approval {
+        Approval {
+            id: 0,
+            plan_id: "p3".into(),
+            plan_hash: "h".into(),
+            config_hash: "c".into(),
+            destination: Destination {
+                remote: "origin".into(),
+                push_url: "/r.git".into(),
+                repo: "o/r".into(),
+                branch: "main".into(),
+            },
+            approved_at: 1,
+        }
+    }
+
+    #[test]
+    fn an_approval_raises_the_wake_counter_by_one() {
+        let mut c = conn();
+        assert_eq!(work::wake_count(&c).unwrap(), 0);
+        let mut a = approval();
+        insert(&mut c, &plan(), &mut a).unwrap();
+        assert_eq!(work::wake_count(&c).unwrap(), 1);
+        insert(&mut c, &plan(), &mut a).unwrap();
+        assert_eq!(work::wake_count(&c).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_refused_approval_records_nothing_and_leaves_the_counter() {
+        let mut c = conn();
+        let plan = plan();
+        let mut a = approval();
+        insert(&mut c, &plan, &mut a).unwrap();
+        work::ensure_tasks(&mut c, "p3", &plan).unwrap();
+        // An attempt whose recorded task hash is not the plan's.
+        work::record_attempt(
+            &mut c,
+            &work::NewAttempt {
+                plan_id: "p3",
+                key: "a",
+                approval_id: a.id,
+                run_root: Path::new("/runs"),
+                start_commit: "abc",
+                task_text: "text",
+                task_hash: "not the hash",
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 3,
+                parent_key: None,
+            },
+        )
+        .unwrap();
+        let before = work::wake_count(&c).unwrap();
+        let e = insert(&mut c, &plan, &mut approval()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has changed since attempt"),
+            "{e:#}"
+        );
+        assert_eq!(work::wake_count(&c).unwrap(), before);
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -988,13 +988,13 @@ impl Supervisor {
     }
 
     /// Whether `hm work` still owes this thread a clean, from what is
-    /// recorded now: its run folder has a database that does not record it
-    /// as cleaned (nor, for an abandoned thread, a pull request), or a run
-    /// folder set up in part, which `hm work` reports.
+    /// recorded now: no run database records it as cleaned (nor, for an
+    /// abandoned thread, a pull request). A run folder that is missing or
+    /// has no database is owed too, until a person cleans the thread.
     fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
         let db = run_dir.join("run.db");
         if !db.is_file() {
-            return run_dir.join("run.json").is_file();
+            return true;
         }
         let Ok(store) = Store::open(&db) else {
             return true;

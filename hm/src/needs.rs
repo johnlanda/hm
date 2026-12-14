@@ -43,6 +43,8 @@ pub struct Line {
     pub kind: Kind,
     pub plan_id: String,
     pub key: Option<String>,
+    /// The thread of a `Cleanup` line; none for any other kind.
+    pub thread: Option<String>,
     pub reason: String,
 }
 
@@ -236,7 +238,7 @@ pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
 }
 
 /// `lines` for plans whose standing is given.
-fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>> {
+pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>> {
     let mut stmt =
         conn.prepare("SELECT plan_id, key, state, reason FROM tasks ORDER BY plan_id, key")?;
     let tasks = stmt
@@ -263,6 +265,7 @@ fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>>
                 kind: Kind::Cleanup,
                 plan_id: id.clone(),
                 key: Some(n.key.clone()),
+                thread: Some(n.thread.clone()),
                 reason: format!("{}: {}", n.thread, n.note),
             });
         }
@@ -277,6 +280,7 @@ fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>>
             kind,
             plan_id: id.clone(),
             key: key.map(str::to_string),
+            thread: None,
             reason: reason.to_string(),
         };
         if let Standing::Halted(why) = standing {

@@ -1075,6 +1075,10 @@ pub struct CleanNote {
 
 /// Each attempt that has a clean note, in plan, key and attempt order.
 pub fn clean_notes(conn: &Connection) -> Result<Vec<CleanNote>> {
+    // A database from before the column existed has no notes.
+    if !has_attempt_column(conn, "clean_note")? {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT plan_id, key, thread_id, run_dir, clean_note FROM attempts
          WHERE clean_note IS NOT NULL ORDER BY plan_id, key, number",

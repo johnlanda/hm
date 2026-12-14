@@ -113,9 +113,35 @@ pub struct SupervisorInfo {
     pub pid: u32,
 }
 
+/// One thing that waits on the person, as `hm queue` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// `<kind>:<plan>:<key>`, `halted:<plan>` or `cleanup:<thread>`.
+    pub id: String,
+    /// `needs_person`, `publish`, `blocked`, `ready`, `halted` or `cleanup`.
+    pub kind: &'static str,
+    pub text: String,
+    pub plan: String,
+    /// For `ready`, the bottom key.
+    pub key: Option<String>,
+    pub thread: Option<String>,
+}
+
+/// The order of the kinds in the list.
+const NEED_KINDS: [&str; 6] = [
+    "needs_person",
+    "publish",
+    "blocked",
+    "ready",
+    "halted",
+    "cleanup",
+];
+
 /// What `hm queue` shows: the plans and the facts about the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Queue {
+    /// Everything that waits on the person, most urgent first.
+    pub needs_you: Vec<Need>,
     pub held: bool,
     pub supervisor: Option<SupervisorInfo>,
     /// Whether another `hm work` holds `hm/work.wait.lock`.
@@ -503,13 +529,146 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
         || supervisor_waiting;
     // What a covered queue needs is not asked.
     let remains = !covered && db.is_file() && work_remains(repo, &db, &plans)?;
+    let needs_you = needs_you(repo, &db, &plans)?;
     Ok(Queue {
+        needs_you,
         held: held(repo)?,
         supervisor_needed: remains,
         supervisor,
         supervisor_waiting,
         plans,
     })
+}
+
+/// Everything that waits on the person: the lines of `needs::collect` for the
+/// plans as `plans` read them, and the ready groups, by kind, then plan, then
+/// the plan's task order. Reads only. A database from before the task tables
+/// has no rows, so the lines come from an empty one.
+fn needs_you(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<Vec<Need>> {
+    let tables = |c: &Connection| -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'attempts')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? == 2)
+    };
+    let mut conn = if db.is_file() {
+        open_read_only(db)?
+    } else {
+        Connection::open_in_memory()?
+    };
+    if !tables(&conn)? {
+        conn = Connection::open_in_memory()?;
+        conn.execute_batch(work::SCHEMA)?;
+    }
+    let standings: Vec<(String, needs::Standing)> = plans
+        .iter()
+        .map(|p| {
+            let standing = match (p.approval, &p.load_error) {
+                (Approval::Approved, None) => match plan::load_stored(&p.id, repo) {
+                    Ok(plan) => needs::Standing::Served(plan),
+                    Err(_) => needs::Standing::Halted("does not load"),
+                },
+                (_, Some(_)) => needs::Standing::Halted("does not load"),
+                (Approval::NotApproved, _) => needs::Standing::Halted("not approved"),
+                (Approval::Changed, _) => needs::Standing::Halted("changed"),
+            };
+            (p.id.clone(), standing)
+        })
+        .collect();
+    let lines = needs::collect(&conn, &standings)?;
+    let mut out: Vec<(usize, usize, usize, Need)> = Vec::new();
+    let position = |plan: &str, key: Option<&str>| {
+        let i = plans
+            .iter()
+            .position(|p| p.id == plan)
+            .unwrap_or(usize::MAX);
+        let j = key
+            .and_then(|k| plans.get(i)?.tasks.iter().position(|t| t.key == k))
+            .unwrap_or(usize::MAX);
+        (i, j)
+    };
+    for l in lines {
+        let key = l.key.clone().unwrap_or_default();
+        let (kind, id, text) = match l.kind {
+            needs::Kind::NeedsPerson => (
+                "needs_person",
+                format!("needs_person:{}:{key}", l.plan_id),
+                format!("{key} of {} needs you: {}", l.plan_id, l.reason),
+            ),
+            needs::Kind::Publish => (
+                "publish",
+                format!("publish:{}:{key}", l.plan_id),
+                format!(
+                    "{key} of {} is approved and not published: {}",
+                    l.plan_id, l.reason
+                ),
+            ),
+            needs::Kind::Blocked => (
+                "blocked",
+                format!("blocked:{}:{key}", l.plan_id),
+                format!("{key} of {} cannot start: {}", l.plan_id, l.reason),
+            ),
+            needs::Kind::Halted => (
+                "halted",
+                format!("halted:{}", l.plan_id),
+                format!("{} is halted: {}", l.plan_id, l.reason),
+            ),
+            needs::Kind::Cleanup => {
+                let thread = l.thread.clone().unwrap_or_default();
+                let why = l
+                    .reason
+                    .strip_prefix(&format!("{thread}: "))
+                    .unwrap_or(&l.reason);
+                (
+                    "cleanup",
+                    format!("cleanup:{thread}"),
+                    format!("{thread} is not cleaned: {why}"),
+                )
+            }
+        };
+        let rank = NEED_KINDS.iter().position(|k| *k == kind).unwrap_or(0);
+        let (i, j) = position(&l.plan_id, l.key.as_deref());
+        out.push((
+            rank,
+            i,
+            j,
+            Need {
+                id,
+                kind,
+                text,
+                key: if kind == "halted" { None } else { l.key },
+                thread: l.thread,
+                plan: l.plan_id,
+            },
+        ));
+    }
+    for (i, p) in plans.iter().enumerate() {
+        for g in &p.ready {
+            let bottom = g.members.first().cloned().unwrap_or_default();
+            let j = position(&p.id, Some(&bottom)).1;
+            out.push((
+                NEED_KINDS.iter().position(|k| *k == "ready").unwrap_or(0),
+                i,
+                j,
+                Need {
+                    id: format!("ready:{}:{bottom}", p.id),
+                    kind: "ready",
+                    text: format!(
+                        "ready to merge: {} of {}; merge {} first",
+                        g.members.join(", "),
+                        p.id,
+                        g.merge_first
+                    ),
+                    plan: p.id.clone(),
+                    key: Some(bottom),
+                    thread: None,
+                },
+            ));
+        }
+    }
+    out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
+    Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
 }
 
 /// Whether `needs::work_remains` finds work for the plans whose approval
@@ -770,6 +929,14 @@ pub fn to_json(q: &Queue) -> Value {
         })),
         "supervisor_waiting": q.supervisor_waiting,
         "supervisor_needed": q.supervisor_needed,
+        "needs_you": q.needs_you.iter().map(|n| json!({
+            "id": n.id,
+            "kind": n.kind,
+            "text": n.text,
+            "plan": n.plan,
+            "key": n.key,
+            "thread": n.thread,
+        })).collect::<Vec<_>>(),
         "plans": q.plans.iter().map(|p| json!({
             "id": p.id,
             "approval": p.approval.name(),
@@ -819,21 +986,17 @@ pub fn to_text(q: &Queue) -> String {
         None if q.supervisor_needed => out.push_str("supervisor needed: run hm work --watch\n"),
         None => {}
     }
+    if !q.needs_you.is_empty() {
+        out.push_str("Needs you:\n");
+        for n in &q.needs_you {
+            out.push_str(&format!("  {}\n", crate::notes::one_line(&n.text)));
+        }
+    }
     if q.plans.is_empty() {
         out.push_str("No plans.\n");
         return out;
     }
     let plans = &q.plans;
-    for p in plans {
-        for g in &p.ready {
-            out.push_str(&format!(
-                "ready to merge: {} of {}; merge {} first\n",
-                g.members.join(", "),
-                p.id,
-                g.merge_first
-            ));
-        }
-    }
     for p in plans {
         let fact = match p.approval {
             Approval::Approved => "approved",
@@ -991,7 +1154,8 @@ mod tests {
         assert_eq!(
             to_json(&q),
             json!({"version": 2, "held": false, "supervisor": null,
-                   "supervisor_waiting": false, "supervisor_needed": false, "plans": []})
+                   "supervisor_waiting": false, "supervisor_needed": false,
+                   "needs_you": [], "plans": []})
         );
     }
 }

@@ -312,14 +312,11 @@ fn real_main() -> Result<ExitCode> {
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         let run_root = raw.get("run-root").map(PathBuf::from);
-        let plans = hm::queue::gather(&repo, run_root.as_deref())?;
+        let queue = hm::queue::gather(&repo, run_root.as_deref())?;
         if json {
-            println!("{}", hm::queue::to_json(&plans));
+            println!("{}", hm::queue::to_json(&queue));
         } else {
-            if hm::queue::held(&repo)? {
-                println!("starts are held");
-            }
-            print!("{}", hm::queue::to_text(&plans));
+            print!("{}", hm::queue::to_text(&queue));
         }
         return Ok(ExitCode::SUCCESS);
     }

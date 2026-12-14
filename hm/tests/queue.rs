@@ -281,6 +281,13 @@ impl Fx {
 }
 
 const QUEUE: &str = "\
+Needs you:
+  c of p1 needs you: stalled
+  i of p1 is approved and not published: publish.auto is not true
+  ready to merge: b of p1; merge https://github.com/org/repo/pull/2 first
+  p2 is halted: not approved
+  p3 is halted: changed
+supervisor needed: run hm work --watch
 p1  approved
   a  merged  https://github.com/org/repo/pull/1
   b  pr_open  https://github.com/org/repo/pull/2
@@ -315,8 +322,23 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         k.sort();
         k
     };
-    assert_eq!(keys(&v), ["plans", "version"]);
-    assert_eq!(v["version"], 1);
+    assert_eq!(
+        keys(&v),
+        [
+            "held",
+            "needs_you",
+            "plans",
+            "ready",
+            "supervisor",
+            "supervisor_needed",
+            "supervisor_waiting",
+            "version"
+        ]
+    );
+    assert_eq!(v["version"], 2);
+    assert_eq!(v["held"], false);
+    assert_eq!(v["supervisor"], Value::Null);
+    assert_eq!(v["supervisor_waiting"], false);
     let plans = v["plans"].as_array().unwrap();
     let ids: Vec<_> = plans.iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["p1", "p2", "p3"]);
@@ -326,16 +348,32 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         .collect();
     assert_eq!(approvals, ["approved", "not_approved", "changed"]);
     for p in plans {
-        assert_eq!(keys(p), ["approval", "id", "tasks"]);
+        assert_eq!(
+            keys(p),
+            [
+                "approval",
+                "approved_at",
+                "finished",
+                "halted",
+                "id",
+                "tasks"
+            ]
+        );
         for t in p["tasks"].as_array().unwrap() {
             assert_eq!(
                 keys(t),
                 [
+                    "attempt",
                     "blocking_per_round",
                     "cleaned",
+                    "cleanup",
                     "key",
+                    "parent",
                     "pr_url",
+                    "reason",
                     "run_dir",
+                    "starts_allowed",
+                    "starts_used",
                     "state",
                     "thread",
                     "title",
@@ -356,15 +394,22 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         tasks[2],
         json!({"key": "c", "title": "Title of c", "state": "needs_person",
                "waits_on": "stalled", "pr_url": null, "thread": "p1-c-1",
-               "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null})
+               "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
+               "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
+               "starts_allowed": 2, "cleanup": []})
     );
     assert_eq!(
         tasks[0],
         json!({"key": "a", "title": "Title of a", "state": "merged",
                "waits_on": "https://github.com/org/repo/pull/1",
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
-               "run_dir": null, "blocking_per_round": null, "cleaned": null})
+               "run_dir": null, "blocking_per_round": null, "cleaned": null,
+               "reason": null, "parent": null, "attempt": null, "starts_used": 0,
+               "starts_allowed": 2, "cleanup": []})
     );
+    // Only an approved plan has a limit of starts to report.
+    assert_eq!(plans[1]["tasks"][0]["starts_allowed"], Value::Null);
+    assert_eq!(plans[2]["tasks"][0]["starts_allowed"], Value::Null);
     // A running task has a thread and a folder but no verdicts to count.
     assert_eq!(tasks[7]["thread"], "p1-h-1");
     assert_eq!(tasks[7]["run_dir"], run_dir("p1-h-1"));
@@ -443,7 +488,11 @@ fn queue_with_no_work_database_says_so_and_creates_nothing() {
     assert_eq!(fx.ok(&["queue"]), "No plans.\n");
     assert!(!fx.repo.join(".git/hm/work.db").exists());
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
-    assert_eq!(v, json!({"version": 1, "plans": []}));
+    assert_eq!(
+        v,
+        json!({"version": 2, "held": false, "supervisor": null, "supervisor_waiting": false,
+               "supervisor_needed": false, "needs_you": [], "plans": []})
+    );
 }
 
 #[test]
@@ -571,7 +620,10 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
     let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
     assert_eq!(
         fx.ok(&["queue"]),
-        format!("{id}  not approved\n  a  planned\n  b  planned  needs a, which is planned\n")
+        format!(
+            "Needs you:\n  {id} is halted: not approved\n\
+             {id}  not approved\n  a  planned\n  b  planned  needs a, which is planned\n"
+        )
     );
     assert_eq!(
         fx.ok(&["cancel", &id, "a"]),
@@ -585,19 +637,23 @@ fn a_moved_or_removed_publish_remote_changes_the_approval() {
     let fx = Fx::new();
     let id = imported(&fx, &[("a", &[])]);
     fx.ok(&["plan", "approve", &id]);
-    assert_eq!(fx.ok(&["queue"]), "p1  approved\n  a  planned\n");
+    assert_eq!(
+        fx.ok(&["queue"]),
+        "supervisor needed: run hm work --watch\np1  approved\n  a  planned\n"
+    );
     git(
         &fx.repo,
         &["remote", "set-url", "origin", "/elsewhere/remote.git"],
     );
-    assert!(fx.ok(&["queue"]).starts_with("p1  CHANGED"));
+    let changed = "Needs you:\n  p1 is halted: changed\np1  CHANGED";
+    assert!(fx.ok(&["queue"]).starts_with(changed));
     git(
         &fx.repo,
         &["remote", "set-url", "origin", "/nowhere/remote.git"],
     );
-    assert!(fx.ok(&["queue"]).starts_with("p1  approved"));
+    assert!(fx.ok(&["queue"]).contains("\np1  approved"));
     git(&fx.repo, &["remote", "remove", "origin"]);
-    assert!(fx.ok(&["queue"]).starts_with("p1  CHANGED"));
+    assert!(fx.ok(&["queue"]).starts_with(changed));
 }
 
 #[test]
@@ -612,7 +668,7 @@ fn only_the_current_tasks_of_a_reapproved_plan_are_queued() {
     // The cancelled row of `b` is not in the plan now: listed after its tasks.
     assert_eq!(
         fx.ok(&["queue"]),
-        "p1  approved\n  a  planned\n  b  cancelled\n"
+        "supervisor needed: run hm work --watch\np1  approved\n  a  planned\n  b  cancelled\n"
     );
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
     let tasks = v["plans"][0]["tasks"].as_array().unwrap();
@@ -639,7 +695,8 @@ fn a_plan_that_does_not_load_is_listed_from_the_database_and_cannot_be_cancelled
     .unwrap();
     // In key order, with no titles and the load error on the first line.
     let text = fx.ok(&["queue"]);
-    assert!(text.starts_with("p1  the plan does not load: "), "{text}");
+    let head = "Needs you:\n  p1 is halted: does not load\np1  the plan does not load: ";
+    assert!(text.starts_with(head), "{text}");
     assert!(text.ends_with("\n  a  planned\n  b  planned\n"), "{text}");
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
     assert_eq!(v["plans"][0]["approval"], "changed");
@@ -666,7 +723,8 @@ fn a_plan_that_does_not_load_is_changed_even_if_never_approved() {
     assert_eq!(v["plans"][0]["approval"], "changed");
     // The text does not claim an approval that never happened.
     let text = fx.ok(&["queue"]);
-    assert!(text.starts_with("p1  the plan does not load: "), "{text}");
+    let head = "Needs you:\n  p1 is halted: does not load\np1  the plan does not load: ";
+    assert!(text.starts_with(head), "{text}");
     assert!(!text.contains("approved"), "{text}");
 }
 
@@ -720,7 +778,7 @@ fn a_database_from_before_the_task_tables_still_lists_plans() {
     drop(conn);
     assert_eq!(
         fx.ok(&["queue"]),
-        format!("{id}  not approved\n  a  planned\n")
+        format!("Needs you:\n  {id} is halted: not approved\n{id}  not approved\n  a  planned\n")
     );
 }
 
@@ -798,8 +856,657 @@ fn queue_says_starts_are_held_only_while_they_are() {
     let held = fx.ok(&["queue"]);
     assert_eq!(held.lines().next(), Some("starts are held"));
     assert_eq!(held.lines().nth(1), Some("p1  approved"));
-    // The JSON form is unchanged.
-    assert!(serde_json::from_str::<Value>(&fx.ok(&["queue", "--json"])).is_ok());
+    // The JSON form says so too.
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    assert_eq!(v["held"], true);
     assert_eq!(fx.ok(&["release"]), "starts are released\n");
     assert_eq!(fx.ok(&["queue"]), before);
+}
+
+// ---------------------------------------------------------------- v2 facts
+
+fn queue_json(fx: &Fx) -> Value {
+    serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap()
+}
+
+/// A repository with plan `p1` of one task `a` that nothing blocks, approved,
+/// with its row made.
+fn one_planned_task() -> Fx {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    fx
+}
+
+/// Take the exclusive lock `name` of `hm/` from this process.
+fn hold(fx: &Fx, name: &str) -> std::fs::File {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(fx.repo.join(".git/hm").join(name))
+        .unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+#[test]
+fn halted_names_why_a_plan_is_not_served_and_a_finished_plan_is_never_halted() {
+    let fx = Fx::new();
+    fx.scenario();
+    // p4 was approved and then its stored plan broke.
+    let p4 = imported(&fx, &[("m", &[])]);
+    fx.ok(&["plan", "approve", &p4]);
+    std::fs::write(fx.repo.join(".git/hm/plans/p4/plan.yaml"), "not: [a plan").unwrap();
+    let v = queue_json(&fx);
+    let plans = v["plans"].as_array().unwrap();
+    let halted: Vec<_> = plans.iter().map(|p| p["halted"].clone()).collect();
+    assert_eq!(
+        halted,
+        [
+            Value::Null,
+            json!("not approved"),
+            json!("changed"),
+            json!("does not load")
+        ]
+    );
+    assert!(plans.iter().all(|p| p["finished"] == false));
+    // An approval records its time; a plan never approved has none.
+    assert!(plans[0]["approved_at"].is_i64());
+    assert_eq!(plans[1]["approved_at"], Value::Null);
+    // The edited plan is finished once every row is merged or cancelled.
+    fx.set("p3", "k", "merged", None, None);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][2]["finished"], true);
+    assert_eq!(v["plans"][2]["halted"], Value::Null);
+    assert_eq!(v["plans"][2]["approval"], "changed");
+}
+
+#[test]
+fn a_continued_stacked_task_reports_its_reason_parent_and_starts() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    let task = plan.tasks.iter().find(|t| t.key == "b").unwrap();
+    let record = || {
+        work::record_attempt(
+            &mut fx.db(),
+            &NewAttempt {
+                plan_id: &id,
+                key: "b",
+                approval_id: approval.id,
+                run_root: &fx.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 2,
+                parent_key: Some("a"),
+            },
+        )
+        .unwrap();
+    };
+    record();
+    work::finish_attempt(&mut fx.db(), "p1-b-1", Outcome::Stalled, None).unwrap();
+    fx.set(&id, "b", "planned", None, None);
+    record();
+    work::finish_attempt(&mut fx.db(), "p1-b-2", Outcome::Stalled, None).unwrap();
+    let v = queue_json(&fx);
+    let b = &v["plans"][0]["tasks"][1];
+    assert_eq!(b["state"], "needs_person");
+    assert_eq!(b["reason"], "stalled");
+    assert_eq!(b["parent"], "a");
+    assert_eq!(b["attempt"], 2);
+    assert_eq!(b["starts_used"], 2);
+    assert_eq!(b["starts_allowed"], 2);
+    assert_eq!(b["thread"], "p1-b-2");
+}
+
+/// Plan p1 of tasks a (merged, two attempts), b (cancelled, one attempt) and
+/// c (merged, its one attempt cleaned).
+fn uncleaned() -> Fx {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &[]), ("c", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    fx.record(&id, "a");
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None).unwrap();
+    fx.set(&id, "a", "planned", None, None);
+    fx.record(&id, "a");
+    fx.record(&id, "b");
+    fx.record(&id, "c");
+    for (key, state) in [("a", "merged"), ("b", "cancelled"), ("c", "merged")] {
+        fx.set(&id, key, state, None, None);
+    }
+    for (thread, note) in [
+        ("p1-a-2", "branch is checked out"),
+        ("p1-b-1", "skipped: pull request is recorded"),
+    ] {
+        fx.db()
+            .execute(
+                "UPDATE attempts SET clean_note = ?2 WHERE thread_id = ?1",
+                [thread, note],
+            )
+            .unwrap();
+    }
+    let dir = fx.runs().join("p1-c-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rusqlite::Connection::open(dir.join("run.db")).unwrap();
+    run.execute_batch(
+        "CREATE TABLE cleaned (thread_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+         INSERT INTO cleaned (thread_id, at) VALUES ('p1-c-1', 5);",
+    )
+    .unwrap();
+    fx
+}
+
+#[test]
+fn cleanup_lists_each_attempt_not_recorded_as_cleaned_with_what_it_was() {
+    let fx = uncleaned();
+    let v = queue_json(&fx);
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    let run_dir = |t: &str| {
+        std::path::absolute(fx.runs())
+            .unwrap()
+            .join(t)
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(
+        tasks[0]["cleanup"],
+        json!([
+            {"thread": "p1-a-2", "run_dir": run_dir("p1-a-2"), "was": "merged",
+             "abandon": false, "note": "branch is checked out"},
+            {"thread": "p1-a-1", "run_dir": run_dir("p1-a-1"), "was": "abandoned",
+             "abandon": true, "note": null}
+        ])
+    );
+    assert_eq!(
+        tasks[1]["cleanup"],
+        json!([
+            {"thread": "p1-b-1", "run_dir": run_dir("p1-b-1"), "was": "cancelled",
+             "abandon": true, "note": "skipped: pull request is recorded"}
+        ])
+    );
+    assert_eq!(tasks[2]["cleanup"], json!([]));
+}
+
+#[test]
+fn a_not_cleaned_line_follows_its_task() {
+    let fx = uncleaned();
+    let text = fx.ok(&["queue"]);
+    // `p1-a-1` has no note, so `hm work` still owes it a clean.
+    let want = [
+        "Needs you:",
+        "  p1-a-2 is not cleaned: branch is checked out",
+        "  p1-b-1 is not cleaned: skipped: pull request is recorded",
+        "supervisor needed: run hm work --watch",
+        "p1  approved",
+        "  a  merged",
+        "    not cleaned  p1-a-2  branch is checked out",
+        "    not cleaned  p1-a-1",
+        "  b  cancelled",
+        "    not cleaned  p1-b-1  skipped: pull request is recorded",
+        "  c  merged",
+        "",
+    ];
+    assert_eq!(text, want.join("\n"));
+}
+
+#[test]
+fn a_supervisor_that_holds_the_lock_is_reported_from_its_record() {
+    let fx = one_planned_task();
+    // A task is ready, so a supervisor is needed.
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor"], Value::Null);
+    assert_eq!(v["supervisor_needed"], true);
+    work::write_supervisor(&mut fx.db(), 4242, "repository", true).unwrap();
+    // The lock is free: the record of a supervisor that is gone says nothing.
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor"], Value::Null);
+    assert_eq!(v["supervisor_needed"], true);
+    let lock = hold(&fx, "work.lock");
+    let v = queue_json(&fx);
+    assert_eq!(
+        v["supervisor"],
+        json!({"scope": "repository", "plan": null, "watch": true, "pid": 4242})
+    );
+    assert_eq!(v["supervisor_needed"], false);
+    assert_eq!(v["supervisor_waiting"], false);
+    // A repository supervisor with no --watch is not enough.
+    work::write_supervisor(&mut fx.db(), 4242, "repository", false).unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor"]["watch"], false);
+    assert_eq!(v["supervisor_needed"], true);
+    // Nor is one that serves a single plan.
+    work::write_supervisor(&mut fx.db(), 4242, "p1", true).unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(
+        v["supervisor"],
+        json!({"scope": "plan", "plan": "p1", "watch": true, "pid": 4242})
+    );
+    assert_eq!(v["supervisor_needed"], true);
+    // One that is leaving is not reported.
+    work::write_supervisor(&mut fx.db(), 4242, "repository", true).unwrap();
+    let mut db = fx.db();
+    let wake = work::wake_count(&db).unwrap();
+    assert!(work::record_leaving(&mut db, wake).unwrap());
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor"], Value::Null);
+    assert_eq!(v["supervisor_needed"], true);
+    drop(lock);
+}
+
+#[test]
+fn a_supervisor_is_needed_right_after_approval_before_any_row_exists() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let rows: i64 = fx
+        .db()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "planned");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn a_supervisor_is_needed_while_a_single_plan_supervisor_runs_the_only_task() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    work::write_supervisor(&mut fx.db(), 4242, "p1", false).unwrap();
+    let _lock = hold(&fx, "work.lock");
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "running");
+    assert_eq!(v["supervisor"]["scope"], "plan");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn a_waiting_supervisor_means_none_is_needed() {
+    let fx = one_planned_task();
+    let wait = hold(&fx, "work.wait.lock");
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor_waiting"], true);
+    assert_eq!(v["supervisor"], Value::Null);
+    assert_eq!(v["supervisor_needed"], false);
+    drop(wait);
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor_waiting"], false);
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn a_supervisor_is_needed_for_a_pr_open_task_not_for_one_that_needs_a_person() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor_needed"], false);
+    fx.set(
+        "p1",
+        "a",
+        "pr_open",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    let v = queue_json(&fx);
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+/// The names of the columns of `attempts`, read without changing anything.
+fn attempt_columns(fx: &Fx) -> Vec<String> {
+    // Not `fx.db()`, which migrates.
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('attempts')")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Make the attempts table as an older `hm` left it, without the two later
+/// columns.
+fn drop_late_attempt_columns(fx: &Fx) {
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE attempts DROP COLUMN clean_note; ALTER TABLE attempts DROP COLUMN parent_key;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn queue_does_not_migrate_the_database_of_an_older_hm() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "merged", None, None);
+    drop_late_attempt_columns(&fx);
+    let before = attempt_columns(&fx);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["approval"], "approved");
+    assert_eq!(v["plans"][0]["halted"], Value::Null);
+    assert_eq!(v["plans"][0]["finished"], true);
+    assert_eq!(v["plans"][0]["tasks"][0]["cleanup"][0]["note"], Value::Null);
+    assert_eq!(attempt_columns(&fx), before);
+    assert!(
+        !before
+            .iter()
+            .any(|c| c == "clean_note" || c == "parent_key")
+    );
+}
+
+#[test]
+fn a_pr_open_task_of_a_plan_that_does_not_load_needs_a_supervisor_on_an_older_database() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set(
+        "p1",
+        "a",
+        "pr_open",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    drop_late_attempt_columns(&fx);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["halted"], "does not load");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn an_older_database_with_a_task_that_needs_a_person_is_read_to_the_end() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    drop_late_attempt_columns(&fx);
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch("ALTER TABLE attempts RENAME COLUMN config_text TO config_json;")
+        .unwrap();
+    drop(conn);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "needs_person");
+    assert_eq!(v["supervisor_needed"], false);
+}
+
+#[test]
+fn a_valid_approval_in_a_database_without_task_tables_needs_a_supervisor() {
+    let fx = one_planned_task();
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch("DROP TABLE tasks; DROP TABLE attempts;")
+        .unwrap();
+    drop(conn);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["approval"], "approved");
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "planned");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn queue_leaves_nothing_beside_a_closed_wal_run_database() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "cancelled", None, None);
+    let dir = fx.runs().join("p1-a-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rusqlite::Connection::open(dir.join("run.db")).unwrap();
+    run.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE cleaned (thread_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    drop(run);
+    let names = || {
+        let mut v: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = names();
+    assert_eq!(before.len(), 1, "{before:?}");
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["cleanup"][0]["thread"], "p1-a-1");
+    assert_eq!(names(), before);
+}
+
+#[test]
+fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
+    let fx = one_planned_task();
+    let first = |fx: &Fx| fx.ok(&["queue"]).lines().next().unwrap().to_string();
+    assert_eq!(first(&fx), "supervisor needed: run hm work --watch");
+    let lock = hold(&fx, "work.lock");
+    work::write_supervisor(&mut fx.db(), 7, "repository", true).unwrap();
+    assert_eq!(first(&fx), "supervisor: repository");
+    work::write_supervisor(&mut fx.db(), 7, "p1", true).unwrap();
+    assert_eq!(first(&fx), "supervisor: plan p1");
+    drop(lock);
+    // Nothing is needed once the only task waits for a person.
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    let text = fx.ok(&["queue"]);
+    assert_eq!(
+        text,
+        "Needs you:\n  a of p1 needs you: stalled\np1  approved\n  a  needs_person  stalled\n"
+    );
+}
+
+#[test]
+fn starts_are_held_follows_the_needs_you_section() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    fx.ok(&["hold"]);
+    assert_eq!(
+        fx.ok(&["queue"]),
+        "Needs you:\n  a of p1 needs you: stalled\nstarts are held\n\
+         p1  approved\n  a  needs_person  stalled\n"
+    );
+}
+
+#[test]
+fn a_stack_of_two_open_pull_requests_is_a_ready_group() {
+    let fx = Fx::new();
+    let cfg = fx.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("  max_tasks: 12\n", "  max_tasks: 12\n  stack: true\n"),
+    )
+    .unwrap();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    assert!(queue_json(&fx).get("ready").is_none());
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    for (key, parent) in [("a", None), ("b", Some("a"))] {
+        let task = plan.tasks.iter().find(|t| t.key == key).unwrap();
+        work::record_attempt(
+            &mut fx.db(),
+            &NewAttempt {
+                plan_id: &id,
+                key,
+                approval_id: approval.id,
+                run_root: &fx.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 2,
+                parent_key: parent,
+            },
+        )
+        .unwrap();
+    }
+    let (u1, u2) = (
+        "https://github.com/org/repo/pull/1",
+        "https://github.com/org/repo/pull/2",
+    );
+    fx.set(&id, "a", "pr_open", None, Some(u1));
+    fx.set(&id, "b", "pr_open", None, Some(u2));
+    assert_eq!(
+        queue_json(&fx)["ready"],
+        json!([{"plan": id, "members": ["a", "b"], "merge_first": u1}])
+    );
+    let line = format!("  ready to merge: a, b of {id}; merge {u1} first");
+    let text = fx.ok(&["queue"]);
+    assert!(text.starts_with("Needs you:\n"), "{text}");
+    assert!(text.lines().any(|l| l == line), "{text}");
+}
+
+/// The scenario, plus a task that cannot start (`f`, after `e` is cancelled)
+/// and a thread with a clean note, with `p3` finished so that only `p2` is
+/// halted: one line of each of the six kinds.
+fn every_kind() -> Fx {
+    let fx = Fx::new();
+    fx.scenario();
+    fx.ok(&["cancel", "p1", "e"]);
+    fx.set("p3", "k", "merged", None, None);
+    fx.db()
+        .execute(
+            "UPDATE attempts SET clean_note = 'branch is checked out' WHERE thread_id = 'p1-c-1'",
+            [],
+        )
+        .unwrap();
+    fx
+}
+
+#[test]
+fn needs_you_has_a_line_of_each_kind_in_order() {
+    let fx = every_kind();
+    let v = queue_json(&fx);
+    let got: Vec<(&str, &str, &str)> = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap(),
+                n["kind"].as_str().unwrap(),
+                n["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let u2 = "https://github.com/org/repo/pull/2";
+    let ready = format!("ready to merge: b of p1; merge {u2} first");
+    let want = [
+        (
+            "needs_person:p1:c",
+            "needs_person",
+            "c of p1 needs you: stalled",
+        ),
+        (
+            "publish:p1:i",
+            "publish",
+            "i of p1 is approved and not published: publish.auto is not true",
+        ),
+        (
+            "blocked:p1:f",
+            "blocked",
+            "f of p1 cannot start: needs e, which is cancelled",
+        ),
+        ("ready:p1:b", "ready", ready.as_str()),
+        ("halted:p2", "halted", "p2 is halted: not approved"),
+        (
+            "cleanup:p1-c-1",
+            "cleanup",
+            "p1-c-1 is not cleaned: branch is checked out",
+        ),
+    ];
+    assert_eq!(got, want);
+    let n = &v["needs_you"];
+    assert_eq!(
+        n[0],
+        json!({"id": "needs_person:p1:c", "kind": "needs_person",
+               "text": "c of p1 needs you: stalled", "plan": "p1", "key": "c",
+               "thread": null})
+    );
+    assert_eq!(n[3]["key"], "b");
+    assert_eq!(n[3]["thread"], Value::Null);
+    assert_eq!(n[4]["key"], Value::Null);
+    assert_eq!(n[5]["plan"], "p1");
+    assert_eq!(n[5]["key"], "c");
+    assert_eq!(n[5]["thread"], "p1-c-1");
+}
+
+#[test]
+fn the_text_lists_what_waits_under_needs_you_and_nothing_when_nothing_does() {
+    let fx = every_kind();
+    let text = fx.ok(&["queue"]);
+    let v = queue_json(&fx);
+    let lines: Vec<String> = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| format!("  {}\n", n["text"].as_str().unwrap()))
+        .collect();
+    let want = format!("Needs you:\n{}", lines.concat());
+    assert!(text.starts_with(&want), "{text}");
+    assert_eq!(lines.len(), 6);
+    // The text is the entry's text as it is, spaces and all.
+    fx.set(
+        "p1",
+        "i",
+        "approved",
+        Some("publish failed:  two  spaces"),
+        None,
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("\n  i of p1 is approved and not published: publish failed:  two  spaces\n"),
+        "{text}"
+    );
+    // Nothing waits on the person: a task that is only planned.
+    let fx = one_planned_task();
+    let text = fx.ok(&["queue"]);
+    assert!(!text.contains("Needs you:"), "{text}");
+    assert_eq!(queue_json(&fx)["needs_you"], json!([]));
+}
+
+#[test]
+fn a_held_planned_task_and_a_task_that_only_waits_give_no_entry() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    // `b` only waits for `a`; `a` starts but for the hold.
+    assert_eq!(queue_json(&fx)["needs_you"], json!([]));
+    fx.ok(&["hold"]);
+    assert_eq!(queue_json(&fx)["needs_you"], json!([]));
+    let text = fx.ok(&["queue"]);
+    assert!(!text.contains("Needs you:"), "{text}");
 }

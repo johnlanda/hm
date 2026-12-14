@@ -458,6 +458,56 @@ fn a_second_hm_work_exits_at_once() {
 }
 
 #[test]
+fn hm_work_starts_while_another_process_takes_and_releases_a_shared_lock() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let lock = s.repo.join(".git/hm/work.lock");
+    std::fs::write(&lock, "").unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looping = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            // As `hm queue` does: a shared lock, let go at once, again and again.
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(file) = File::open(&lock)
+                    && file.try_lock_shared().is_ok()
+                {
+                    let _ = file.unlock();
+                }
+            }
+        })
+    };
+    let f = s.work(&id);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    looping.join().unwrap();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
+fn hm_work_retries_a_lock_that_is_held_for_a_moment() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let path = s.repo.join(".git/hm/work.lock");
+    let held = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    held.try_lock().unwrap();
+    // `hm work` begins while the lock is held, so its first try fails and a
+    // retry (within 80 ms of it) must find the lock free.
+    let work = s.spawn(&id, "retry");
+    std::thread::sleep(Duration::from_millis(50));
+    held.unlock().unwrap();
+    let f = work.finish();
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.lines("starts").len(), 1);
+}
+
+#[test]
 fn an_edited_plan_is_refused_before_any_thread_starts() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));

@@ -49,6 +49,28 @@ const PUBLISH_LIMIT: Duration = Duration::from_secs(120);
 /// How long one `hm clean` run by the supervisor may take.
 const CLEAN_LIMIT: Duration = Duration::from_secs(120);
 
+/// How many times a lock is tried before it counts as held, and how long to
+/// wait between tries: `hm queue` takes a shared lock for an instant to see
+/// whether a supervisor holds the lock, which must not look like one.
+const LOCK_TRIES: u32 = 5;
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// Try the exclusive lock on `file`; false when another process holds it on
+/// every one of `LOCK_TRIES` tries.
+fn try_lock_settled(file: &File) -> std::io::Result<bool> {
+    for n in 0..LOCK_TRIES {
+        if n > 0 {
+            std::thread::sleep(LOCK_RETRY);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// The exclusive lock on `hm/work.lock`, held until the process ends. The
 /// operating system drops it however the process ends.
 struct WorkLock {
@@ -67,12 +89,8 @@ impl WorkLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("cannot lock {}", path.display()));
-            }
+        if !try_lock_settled(&file).with_context(|| format!("cannot lock {}", path.display()))? {
+            return Ok(None);
         }
         // For the next one to say who holds it; the lock carries the meaning.
         file.set_len(0)?;
@@ -149,12 +167,10 @@ impl WorkLock {
                     .write(true)
                     .open(&path)
                     .with_context(|| format!("cannot open {}", path.display()))?;
-                match file.try_lock() {
-                    Ok(()) => {}
-                    Err(TryLockError::WouldBlock) => bail!("another hm work is already waiting"),
-                    Err(TryLockError::Error(e)) => {
-                        return Err(e).with_context(|| format!("cannot lock {}", path.display()));
-                    }
+                if !try_lock_settled(&file)
+                    .with_context(|| format!("cannot lock {}", path.display()))?
+                {
+                    bail!("another hm work is already waiting");
                 }
                 eprintln!("hm work: waiting for pid {pid} to exit");
                 waiting = Some(file);
@@ -235,8 +251,6 @@ struct Supervisor {
     stays: BTreeMap<(String, String), String>,
     /// Whether this pass recorded an attempt.
     started: bool,
-    /// The threads whose clean was tried in this process, whatever came of it.
-    tried: BTreeSet<String>,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -313,7 +327,6 @@ pub fn run(
         held: false,
         stays: BTreeMap::new(),
         started: false,
-        tried: BTreeSet::new(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.read_plans()?;
@@ -338,6 +351,7 @@ pub fn run(
         for plan_id in sup.view.loads.clone() {
             sup.clean_threads(&plan_id, &before)?;
         }
+        sup.note_skipped()?;
         sup.dispatch()?;
         sup.store_reasons()?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
@@ -930,13 +944,18 @@ impl Supervisor {
                 );
             for (thread, run_dir, start, merged) in threads {
                 let done = self.clean_one(run_dir, thread, start, merged);
-                self.tried.insert(thread.clone());
                 let why = match done {
                     Ok(true) => {
                         eprintln!("hm work: {thread} is cleaned");
+                        work::set_clean_note(&mut self.conn, thread, None)?;
                         continue;
                     }
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        if crate::queue::thread_cleaned(run_dir, thread) == Some(true) {
+                            work::set_clean_note(&mut self.conn, thread, None)?;
+                        }
+                        continue;
+                    }
                     Err(e) => format!("{e:#}")
                         .lines()
                         .rev()
@@ -946,7 +965,39 @@ impl Supervisor {
                 if before.get(thread) != Some(&why) {
                     eprintln!("hm work: {thread} is not cleaned: {why}");
                 }
+                work::set_clean_note(&mut self.conn, thread, Some(&why))?;
                 self.uncleaned.insert(thread.clone(), why);
+            }
+        }
+        Ok(())
+    }
+
+    /// A task cancelled with a pull request is not cleaned: each of its
+    /// attempts that is not recorded as cleaned says so. This looks at the
+    /// rows of the database in scope (the plan served, or every plan), whether
+    /// or not the plan still lists the task or loads.
+    fn note_skipped(&mut self) -> Result<()> {
+        let plans: Vec<String> = match &self.one {
+            Some(one) => vec![one.clone()],
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT DISTINCT plan_id FROM tasks ORDER BY plan_id")?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            }
+        };
+        for plan_id in plans {
+            for t in work::cancelled_with_pr(&self.conn, &plan_id)? {
+                let note = format!(
+                    "skipped: pull request {} is recorded for this task; a person runs hm clean",
+                    t.pr_url
+                );
+                for (thread, run_dir) in &t.attempts {
+                    let note = (crate::queue::thread_cleaned(run_dir, thread) != Some(true))
+                        .then_some(note.as_str());
+                    work::set_clean_note(&mut self.conn, thread, note)?;
+                }
             }
         }
         Ok(())
@@ -1343,68 +1394,28 @@ impl Supervisor {
     }
 
     /// Whether `--watch` keeps this process up with no attempt open. For a
-    /// single plan, `pr_may_merge`. For the repository, only what this
-    /// process will do itself: a task `cancelling` or `pr_open`, or `pushing`
-    /// under `publish.auto`, of any plan; and, for the served plans that are
-    /// not halted, an `approved` task with no reason under `publish.auto`, a
-    /// task `next_ready` names that has no stored reason while starts are not
-    /// held, a drop owed, or a clean not yet tried in this process. A pass
-    /// that started something stays up.
+    /// single plan, `pr_may_merge`. For the repository, a pass that started
+    /// something stays up, and so does what `needs::work_remains` finds for
+    /// the served plans that are not halted.
     fn stays_up(&self) -> Result<bool> {
         if self.one.is_some() {
             return self.pr_may_merge();
         }
-        let observed = work::observable(&self.conn)?;
-        let auto = |t: &work::Observed| needs::auto_publish(&t.config_text);
-        let any_state: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('cancelling', 'pr_open'))",
-            [],
-            |r| r.get(0),
-        )?;
-        if self.started || any_state || observed.iter().any(|t| t.state == "pushing" && auto(t)) {
+        if self.started {
             return Ok(true);
         }
-        let held = work::is_held(&self.conn)?;
-        for plan_id in self.view.served.iter().filter(|p| !self.is_halted(p)) {
-            // Publishing and cleaning visit the tasks the plan lists, so only
-            // those keep the process up.
-            let Ok(plan) = plan::load_stored(plan_id, &self.repo) else {
-                continue;
-            };
-            let listed = |k: &str| plan.tasks.iter().any(|t| t.key == k);
-            let publishes = observed.iter().any(|t| {
-                &t.plan_id == plan_id
-                    && listed(&t.key)
-                    && t.state == "approved"
-                    && t.reason.is_none()
-                    && auto(t)
-            });
-            if publishes || !self.built_on_cancelled(plan_id)?.is_empty() {
-                return Ok(true);
-            }
-            for c in work::cleanable(&self.conn, plan_id)?
-                .iter()
-                .filter(|c| listed(&c.key))
-            {
-                let earlier = c.earlier.iter().map(|e| &e.thread);
-                if std::iter::once(&c.thread)
-                    .chain(earlier)
-                    .any(|t| !self.tried.contains(t))
-                {
-                    return Ok(true);
-                }
-            }
-            if held || self.view.finished.contains(plan_id) {
-                continue;
-            }
-            let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
-            let rows = work::task_rows(&self.conn, plan_id, &plan)?;
-            let ready = work::next_ready(&plan, &rows, &[], stack).key;
-            if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        // A plan that does not load has nothing to publish, clean or start.
+        let served: Vec<(String, plan::Plan)> = self
+            .view
+            .served
+            .iter()
+            .filter(|p| !self.is_halted(p))
+            .filter_map(|p| Some((p.clone(), plan::load_stored(p, &self.repo).ok()?)))
+            .collect();
+        let owed = needs::owed_cleans(&self.conn, &served, &crate::queue::clean_owed)?;
+        // Only looked at when a task's readiness is asked for.
+        let stack = config::load(&self.repo).map(|c| c.is_some_and(|c| c.work.stack));
+        needs::work_remains(&self.conn, &served, &stack, &owed)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or
@@ -1417,49 +1428,11 @@ impl Supervisor {
                 [plan_id],
                 |r| r.get(0),
             )?;
-            if any || !self.built_on_cancelled(plan_id)?.is_empty() {
+            if any || !needs::built_on_cancelled(&self.conn, plan_id)?.is_empty() {
                 return Ok(true);
             }
         }
         Ok(false)
-    }
-
-    /// The tasks of plan `plan_id` that are `needs_person`, `approved` or `pr_open`
-    /// and have a `cancelled` task below, read from the tasks table: the key,
-    /// the nearest cancelled task below, and the key and pull request URL (if
-    /// any) of each cancelled one below.
-    #[allow(clippy::type_complexity)]
-    fn built_on_cancelled(
-        &self,
-        plan_id: &str,
-    ) -> Result<Vec<(String, String, Vec<(String, Option<String>)>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, state, pr_url FROM tasks WHERE plan_id = ?1 ORDER BY key")?;
-        let rows = stmt
-            .query_map([plan_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (key, state, _) in &rows {
-            if !matches!(state.as_str(), "needs_person" | "approved" | "pr_open") {
-                continue;
-            }
-            let dead: Vec<_> = work::below(&self.conn, plan_id, key)?
-                .into_iter()
-                .filter_map(|b| rows.iter().find(|r| r.0 == b && r.1 == "cancelled"))
-                .collect();
-            if let Some(first) = dead.first() {
-                let below = dead.iter().map(|d| (d.0.clone(), d.2.clone())).collect();
-                out.push((key.clone(), first.0.clone(), below));
-            }
-        }
-        Ok(out)
     }
 
     /// Rule S3: cancel what is built on a cancelled task, once every
@@ -1468,7 +1441,7 @@ impl Supervisor {
     /// nothing on this pass; a task `work::cancel` refuses waits for a later one.
     fn drop_stacked(&mut self, plan_id: &str) -> Result<()> {
         let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
-        let owed = self.built_on_cancelled(plan_id)?;
+        let owed = needs::built_on_cancelled(&self.conn, plan_id)?;
         // Every cancelled task below, before any drop.
         let mut dead: Vec<&(String, Option<String>)> = owed.iter().flat_map(|o| &o.2).collect();
         dead.sort();
@@ -1652,9 +1625,7 @@ impl Supervisor {
         // A plan halted in the last pass (its destination could not be
         // fetched, say) is in the report even when its approval still verifies.
         let waiting = self.one.is_none()
-            && (!self.uncleaned.is_empty()
-                || !self.halts.is_empty()
-                || !needs::lines(&self.conn, &self.repo)?.is_empty());
+            && (!self.halts.is_empty() || !needs::lines(&self.conn, &self.repo)?.is_empty());
         Ok(if waiting {
             ExitCode::from(1)
         } else {

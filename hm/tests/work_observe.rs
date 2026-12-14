@@ -3104,6 +3104,18 @@ fn the_repository_supervisor_stays_up_for_an_open_request_until_it_is_merged_and
 }
 
 #[test]
+fn an_invalid_live_configuration_does_not_stop_the_watch_of_an_open_request() {
+    let (s, head) = Setup::open_alone();
+    std::fs::write(s.repo.join(".hm/config.yaml"), "not: [valid").unwrap();
+    let mut w = s.spawn_repo("w", &["--watch"], "1");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
+    let _ = head;
+    let _ = w.kill();
+    let _ = w.wait();
+}
+
+#[test]
 fn without_publish_auto_an_approved_task_ends_the_watch_with_status_one_at_once() {
     let s = Setup::with_plan(&[("a", "")]);
     // A poll interval that the test would not outlast.
@@ -3224,4 +3236,64 @@ fn a_stacked_task_with_a_stored_reason_that_leaves_the_plan_ends_the_watch_with_
     assert_eq!(s.state("a"), "merged");
     let cleaned = format!("{} is cleaned", s.thread("a"));
     assert!(e.err.contains(&cleaned), "{}", e.err);
+}
+
+impl Setup {
+    /// The clean note stored for task `key`'s first attempt.
+    fn clean_note(&self, key: &str) -> Option<String> {
+        approval::open(&self.repo)
+            .unwrap()
+            .query_row(
+                "SELECT clean_note FROM attempts WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_failed_clean_of_a_merged_task_is_stored_and_cleared_by_a_later_clean() {
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
+    let head = s.approved_commit("a");
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    // `hm clean` refuses while it cannot list the open pull requests.
+    std::fs::write(s.p("listfail"), "").unwrap();
+    let e = s.repo_work("w", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    let note = s.clean_note("a").expect("a note is stored");
+    assert!(!note.is_empty() && !note.contains('\n'), "{note}");
+    let not_cleaned = format!("{} is not cleaned: {note}", s.thread("a"));
+    assert!(e.err.contains(&not_cleaned), "{}", e.err);
+    let line = format!("not cleaned  {}  {note}", s.thread("a"));
+    assert!(e.out.contains(&line), "{}", e.out);
+    std::fs::remove_file(s.p("listfail")).unwrap();
+    let e = s.repo_work("w2", &[]);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    assert_eq!(s.clean_note("a"), None);
+}
+
+#[test]
+fn a_cancelled_task_with_a_pull_request_gets_a_skipped_note_and_is_not_cleaned() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    s.cancel_a();
+    assert!(s.work().ok);
+    assert_eq!(s.state("a"), "cancelled");
+    let want =
+        format!("skipped: pull request {URL} is recorded for this task; a person runs hm clean");
+    assert_eq!(s.clean_note("a").as_deref(), Some(want.as_str()));
+    let branch = git(
+        &s.repo,
+        &["branch", "--list", &format!("hm/{}", s.thread("a"))],
+    );
+    assert!(!branch.is_empty(), "the branch is kept");
+    let e = s.repo_work("w", &[]);
+    assert_eq!(e.code, Some(1), "{}", e.err);
+    assert_eq!(s.clean_note("a").as_deref(), Some(want.as_str()));
 }

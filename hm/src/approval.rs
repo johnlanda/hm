@@ -215,7 +215,12 @@ pub(crate) fn insert(
 
 /// The newest recorded approval of plan `id`, if any.
 pub fn latest(repo: &Path, id: &str) -> Result<Option<Approval>> {
-    let row = open(repo)?
+    latest_in(&open(repo)?, id)
+}
+
+/// `latest`, read through `conn`, which is not changed.
+pub fn latest_in(conn: &Connection, id: &str) -> Result<Option<Approval>> {
+    let row = conn
         .query_row(
             "SELECT plan_hash, config_hash, destination, approved_at, id FROM approvals
              WHERE plan_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -251,7 +256,17 @@ pub fn latest(repo: &Path, id: &str) -> Result<Option<Approval>> {
 /// compare them with the newest approval of plan `id`. Returns that approval,
 /// or an error naming each of the three that differs.
 pub fn verify(repo: &Path, id: &str) -> Result<Approval> {
-    let Some(approval) = latest(repo, id)? else {
+    verify_approval(repo, id, latest(repo, id)?)
+}
+
+/// `verify` against the approval read through `conn`, which is not changed
+/// (and is not migrated, as `open` does).
+pub fn verify_in(conn: &Connection, repo: &Path, id: &str) -> Result<Approval> {
+    verify_approval(repo, id, latest_in(conn, id)?)
+}
+
+fn verify_approval(repo: &Path, id: &str, approval: Option<Approval>) -> Result<Approval> {
+    let Some(approval) = approval else {
         bail!("{id} was never approved; run `hm plan approve {id}`");
     };
     let stored = plan::read_stored(id, repo)?;

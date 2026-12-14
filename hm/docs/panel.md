@@ -56,7 +56,9 @@ P5. **A plan that stops verifying** (its file changed, or it no longer
     established (the plan no longer loads and nothing else recorded
     them), the attempt still counts and any start that cannot be shown
     to be disjoint from it waits. Today a failed verification halts the
-    supervisor.
+    supervisor. A plan is finished when every task row it has is merged or
+    cancelled; a finished plan is never halted, whatever its approval, and
+    nothing of it starts.
 
 P6. **Exit with `--watch`.** At the end of a complete pass it exits when
     that pass started nothing, and nothing is left that the supervisor

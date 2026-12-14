@@ -266,11 +266,15 @@ pub fn held(repo: &Path) -> Result<bool> {
     work::is_held(&open_read_only(&db)?)
 }
 
-/// Every plan that is stored or has rows in the work database, in plan order.
-/// Reads only.
-pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+/// The ids of every plan that is stored or has rows or an approval in the work
+/// database, in plan order, as `gather` lists them. Reads only.
+pub fn plan_ids(repo: &Path) -> Result<Vec<String>> {
     let common = git::common_dir(repo)?;
     let snap = snapshot(&common.join("hm").join("work.db"))?;
+    Ok(all_ids(&common, &snap))
+}
+
+fn all_ids(common: &Path, snap: &Snapshot) -> Vec<String> {
     let mut ids = snap.plan_ids.clone();
     if let Ok(dir) = fs::read_dir(common.join("hm").join("plans")) {
         ids.extend(
@@ -283,6 +287,15 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
         (n.unwrap_or(u64::MAX), id.clone())
     });
     ids.dedup();
+    ids
+}
+
+/// Every plan that is stored or has rows in the work database, in plan order.
+/// Reads only.
+pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Vec<QueuedPlan>> {
+    let common = git::common_dir(repo)?;
+    let snap = snapshot(&common.join("hm").join("work.db"))?;
+    let ids = all_ids(&common, &snap);
     let mut out = Vec::new();
     for id in ids {
         let loaded = plan::load_stored(&id, repo);

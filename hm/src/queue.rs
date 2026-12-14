@@ -68,6 +68,9 @@ pub struct QueuedTask {
     /// The attempts of a merged or cancelled task whose thread is not
     /// recorded as cleaned, newest first.
     pub cleanup: Vec<Uncleaned>,
+    /// `cancel`, `stop` and `continue`, in that order, as far as the
+    /// commands would accept them now.
+    pub actions: Vec<&'static str>,
 }
 
 /// An attempt of a merged or cancelled task whose thread is not recorded as
@@ -100,6 +103,8 @@ pub struct QueuedPlan {
     /// The row id of the plan's newest approval.
     pub approval_id: Option<i64>,
     pub tasks: Vec<QueuedTask>,
+    /// `approve`, when `hm plan approve` would be offered for the plan.
+    pub actions: Vec<&'static str>,
     /// The groups of pull requests ready to merge; none for a plan that does
     /// not load or is finished.
     pub ready: Vec<crate::ready::ReadyGroup>,
@@ -127,6 +132,12 @@ pub struct Need {
     /// For `ready`, the bottom key.
     pub key: Option<String>,
     pub thread: Option<String>,
+    /// The actions that apply to this entry, by the rules in `hm/README.md`.
+    pub actions: Vec<&'static str>,
+    /// For `publish` and `cleanup`: the run folder of the attempt.
+    pub run_dir: Option<String>,
+    /// For `cleanup`: whether `hm clean` needs `--abandon`.
+    pub abandon: Option<bool>,
 }
 
 /// The order of the kinds in the list.
@@ -654,6 +665,48 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
         };
         let rank = NEED_KINDS.iter().position(|k| *k == kind).unwrap_or(0);
         let (i, j) = position(&l.plan_id, l.key.as_deref());
+        let task = plans
+            .get(i)
+            .and_then(|p| p.tasks.get(j))
+            .filter(|t| Some(&t.key) == l.key.as_ref());
+        let mut text = text;
+        let mut run_dir = None;
+        let mut abandon = None;
+        let actions = match kind {
+            "needs_person" | "blocked" => task.map_or_else(Vec::new, |t| t.actions.clone()),
+            "publish" => {
+                // Where the newest attempt is, as the task's own entry says.
+                run_dir = task
+                    .and_then(|t| t.run_dir.clone())
+                    .or_else(|| l.run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()));
+                vec!["publish"]
+            }
+            "cleanup" => {
+                let thread = l.thread.as_deref().unwrap_or_default();
+                let located = task
+                    .and_then(|t| t.cleanup.iter().find(|c| c.thread == thread))
+                    .map(|c| PathBuf::from(&c.run_dir));
+                let dir = located.or_else(|| l.run_dir.clone()).unwrap_or_default();
+                let (why, has_pr) = clean_refusal(
+                    conn,
+                    &l.plan_id,
+                    l.key.as_deref().unwrap_or_default(),
+                    (thread, &dir),
+                    task,
+                    plans.get(i),
+                );
+                run_dir = Some(dir.to_string_lossy().into_owned());
+                abandon = Some(!has_pr);
+                match why {
+                    Some(why) => {
+                        text = format!("{text}; {why}");
+                        Vec::new()
+                    }
+                    None => vec!["clean"],
+                }
+            }
+            _ => Vec::new(),
+        };
         out.push((
             rank,
             i,
@@ -662,6 +715,9 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                 id,
                 kind,
                 text,
+                actions,
+                run_dir,
+                abandon,
                 key: if kind == "halted" { None } else { l.key },
                 thread: l.thread,
                 plan: l.plan_id,
@@ -688,12 +744,74 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                     plan: p.id.clone(),
                     key: Some(bottom),
                     thread: None,
+                    actions: Vec::new(),
+                    run_dir: None,
+                    abandon: None,
                 },
             ));
         }
     }
     out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
     Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
+}
+
+/// Whether the run database in `dir` records a pull request for `thread`;
+/// `None` when it cannot be read.
+fn recorded_pr(dir: &Path, thread: &str) -> Option<bool> {
+    let db = dir.join("run.db");
+    if !db.is_file() {
+        return None;
+    }
+    let conn = open_run_db(&db).ok()?;
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pull_requests WHERE thread_id = ?1)",
+        [thread],
+        |r| r.get::<_, bool>(0),
+    )
+    .ok()
+}
+
+/// Why `hm clean` is not offered for the attempt `(thread, run folder)` of the
+/// task `key` (`task` is its entry, `plan` the plan's), if it is not, and
+/// whether the attempt has a recorded pull request (without one, `hm clean`
+/// needs `--abandon`). It is offered when the task is `merged`, or the attempt
+/// has no pull request; not for a `cancelled` task that has one, nor while a
+/// task stacked on this one is `pr_open`. `hm clean` itself asks GitHub for the
+/// pull request's state, which the queue does not.
+fn clean_refusal(
+    conn: &Connection,
+    plan_id: &str,
+    key: &str,
+    (thread, dir): (&str, &Path),
+    task: Option<&QueuedTask>,
+    plan: Option<&QueuedPlan>,
+) -> (Option<String>, bool) {
+    // Where the run database cannot say, the newest attempt of a merged task
+    // has the pull request that was merged, and the task's row has its URL.
+    let newest_pr = task.is_some_and(|t| {
+        t.thread.as_deref() == Some(thread) && (t.pr_url.is_some() || t.state == "merged")
+    });
+    let has_pr = recorded_pr(dir, thread).unwrap_or(newest_pr);
+    let state = task.map(|t| t.state.as_str());
+    if state == Some("cancelled") && task.is_some_and(|t| t.pr_url.is_some()) {
+        return (
+            Some("the task is cancelled and has a pull request".to_string()),
+            has_pr,
+        );
+    }
+    let open_above = work::above(conn, plan_id, key)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|up| {
+            plan.is_some_and(|p| p.tasks.iter().any(|t| &t.key == up && t.state == "pr_open"))
+        });
+    if let Some(up) = open_above {
+        return (Some(format!("{up}, stacked on it, is pr_open")), has_pr);
+    }
+    if state != Some("merged") && has_pr {
+        return (Some("its pull request is not merged".to_string()), has_pr);
+    }
+    (None, has_pr)
 }
 
 /// Whether `needs::work_remains` finds work for the plans whose approval
@@ -735,6 +853,17 @@ fn plans(
     // created or migrated.
     let ids = all_ids(&common, &snap);
     let config = crate::config::load(repo).ok().flatten();
+    // The checks that list an action read the same connection as the rows; with
+    // no database there are no rows, which an empty one reads as.
+    let memory;
+    let checked: &Connection = match conn {
+        Some(c) => c,
+        None => {
+            memory = Connection::open_in_memory()?;
+            memory.execute_batch(work::SCHEMA)?;
+            &memory
+        }
+    };
     let mut out = Vec::new();
     for id in ids {
         let loaded = plan::load_stored(&id, repo);
@@ -875,7 +1004,25 @@ fn plans(
                 } else {
                     Vec::new()
                 };
+                // What the commands would accept now, by the checks they make.
+                let mut actions = Vec::new();
+                let in_plan = loaded.is_ok() && title.is_some();
+                if in_plan && work::check_cancel(checked, &id, &row.key, Some(&row.state)).is_ok() {
+                    actions.push("cancel");
+                }
+                if work::check_stop(checked, &id, &row.key).is_ok() {
+                    actions.push("stop");
+                }
+                if let (true, Some(max), Some(approval_id)) = (
+                    in_plan && approval == Approval::Approved,
+                    starts_allowed,
+                    snap.approval_ids.get(&id),
+                ) && work::check_continue(checked, &id, &row.key, *approval_id, max).is_ok()
+                {
+                    actions.push("continue");
+                }
                 QueuedTask {
+                    actions,
                     key: row.key,
                     title,
                     state: row.state,
@@ -913,7 +1060,11 @@ fn plans(
             }
             _ => Vec::new(),
         };
+        // A plan that is not approved can be, when `hm plan preview` works.
+        let approve =
+            !finished && approval != Approval::Approved && approval::preview(repo, &id).is_ok();
         out.push(QueuedPlan {
+            actions: if approve { vec!["approve"] } else { Vec::new() },
             ready,
             approval,
             load_error: loaded.err().map(|e| format!("{e:#}")),
@@ -950,16 +1101,28 @@ pub fn to_json(q: &Queue) -> Value {
         })),
         "supervisor_waiting": q.supervisor_waiting,
         "supervisor_needed": q.supervisor_needed,
-        "needs_you": q.needs_you.iter().map(|n| json!({
-            "id": n.id,
-            "kind": n.kind,
-            "text": n.text,
-            "plan": n.plan,
-            "key": n.key,
-            "thread": n.thread,
-        })).collect::<Vec<_>>(),
+        "actions": [if q.held { "release" } else { "hold" }],
+        "needs_you": q.needs_you.iter().map(|n| {
+            let mut v = json!({
+                "id": n.id,
+                "kind": n.kind,
+                "text": n.text,
+                "plan": n.plan,
+                "key": n.key,
+                "thread": n.thread,
+                "actions": n.actions,
+            });
+            if matches!(n.kind, "publish" | "cleanup") {
+                v["run_dir"] = json!(n.run_dir);
+            }
+            if n.kind == "cleanup" {
+                v["abandon"] = json!(n.abandon);
+            }
+            v
+        }).collect::<Vec<_>>(),
         "plans": q.plans.iter().map(|p| json!({
             "id": p.id,
+            "actions": p.actions,
             "approval": p.approval.name(),
             "halted": p.halted,
             "finished": p.finished,
@@ -980,6 +1143,7 @@ pub fn to_json(q: &Queue) -> Value {
                 "attempt": t.attempt,
                 "starts_used": t.starts_used,
                 "starts_allowed": t.starts_allowed,
+                "actions": t.actions,
                 "cleanup": t.cleanup.iter().map(|c| json!({
                     "thread": c.thread,
                     "run_dir": c.run_dir,
@@ -1024,6 +1188,7 @@ pub fn to_text(q: &Queue) -> String {
     let plans = &q.plans;
     for p in plans {
         let fact = match p.approval {
+            _ if p.finished => "finished",
             Approval::Approved => "approved",
             Approval::NotApproved => "not approved",
             Approval::Changed => "CHANGED since it was approved: it will not run",
@@ -1209,7 +1374,7 @@ mod tests {
         assert_eq!(to_text(&q), "No plans.\n");
         assert_eq!(
             to_json(&q),
-            json!({"version": 2, "held": false, "supervisor": null,
+            json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
                    "supervisor_waiting": false, "supervisor_needed": false,
                    "needs_you": [], "plans": []})
         );

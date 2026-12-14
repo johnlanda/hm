@@ -45,6 +45,9 @@ pub struct Line {
     pub key: Option<String>,
     /// The thread of a `Cleanup` line; none for any other kind.
     pub thread: Option<String>,
+    /// The run folder of a `Cleanup` line's attempt, or of a `Publish` line's
+    /// approved attempt, as recorded; none for any other kind.
+    pub run_dir: Option<std::path::PathBuf>,
     pub reason: String,
 }
 
@@ -266,6 +269,7 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
                 plan_id: id.clone(),
                 key: Some(n.key.clone()),
                 thread: Some(n.thread.clone()),
+                run_dir: Some(n.run_dir.clone()),
                 reason: format!("{}: {}", n.thread, n.note),
             });
         }
@@ -281,6 +285,7 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
             plan_id: id.clone(),
             key: key.map(str::to_string),
             thread: None,
+            run_dir: None,
             reason: reason.to_string(),
         };
         if let Standing::Halted(why) = standing {
@@ -299,15 +304,17 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
                     out.push(line(Kind::NeedsPerson, key, why));
                 }
                 "approved" | "pushing" => {
-                    let auto = observed
+                    let seen = observed
                         .iter()
-                        .find(|o| &o.plan_id == id && Some(o.key.as_str()) == key)
-                        .is_some_and(|o| auto_publish(&o.config_text));
+                        .find(|o| &o.plan_id == id && Some(o.key.as_str()) == key);
+                    let auto = seen.is_some_and(|o| auto_publish(&o.config_text));
+                    let publish = |why: &str| Line {
+                        run_dir: seen.map(|o| o.run_dir.clone()),
+                        ..line(Kind::Publish, key, why)
+                    };
                     match reason {
-                        Some(why) if state == "approved" => out.push(line(Kind::Publish, key, why)),
-                        _ if !auto => {
-                            out.push(line(Kind::Publish, key, "publish.auto is not true"));
-                        }
+                        Some(why) if state == "approved" => out.push(publish(why)),
+                        _ if !auto => out.push(publish("publish.auto is not true")),
                         _ => {}
                     }
                 }

@@ -379,21 +379,21 @@ pub fn check_expected(store: &Store, cfg: &Value, expected: &Expected) -> Result
     let repo = Path::new(cfg_str(cfg, "repo")?);
     let (commit, text) = prepare(store, cfg)?;
     let destination = recorded_destination_hash(cfg)?;
-    let destination = destination.unwrap_or_else(|| "null".to_string());
     let text = match &expected.text {
-        Some(_) => text_hash(repo, &text)?,
-        None => String::new(),
+        Some(_) => Some(text_hash(repo, &text)?),
+        None => None,
     };
     for (name, now, want) in [
-        ("commit", &commit, &expected.commit),
-        ("destination", &destination, &expected.destination),
-        ("text", &text, &expected.text),
+        ("commit", Some(commit), &expected.commit),
+        ("destination", destination, &expected.destination),
+        ("text", text, &expected.text),
     ] {
         if let Some(want) = want
-            && want != now
+            && now.as_ref() != Some(want)
         {
             bail!(
-                "the confirmation no longer matches: {name} is {now}, not {want}; nothing was changed"
+                "the confirmation no longer matches: {name} is {}, not {want}; nothing was changed",
+                now.as_deref().unwrap_or("null")
             );
         }
     }

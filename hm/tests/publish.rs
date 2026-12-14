@@ -1078,6 +1078,19 @@ fn pr_refuses_expect_destination_without_a_recorded_destination() {
     let v = pr_preview(&s);
     assert_eq!(v["destination"], serde_json::Value::Null);
     assert_eq!(v["destination_hash"], serde_json::Value::Null);
+    // What `jq -r` makes of the preview's null.
+    let o = s.pr(&["--expect-destination", "null"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains(
+            "the confirmation no longer matches: destination is null, not null; \
+             nothing was changed"
+        ),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(s.calls(), "");
     let want = "0".repeat(40);
     let o = s.pr(&["--expect-destination", &want]);
     assert_eq!(o.status.code(), Some(1));

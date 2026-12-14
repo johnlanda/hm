@@ -291,8 +291,8 @@ impl Supervisor {
     /// are forgotten.
     fn read_plans(&mut self) -> Result<()> {
         self.halts.clear();
-        let (with_rows, finished) = self.plans_with_rows()?;
         let Some(one) = self.one.clone() else {
+            let (with_rows, finished) = self.plans_with_rows()?;
             let mut view = PlanView {
                 ids: crate::queue::plan_ids(&self.repo)?,
                 with_rows,
@@ -541,6 +541,18 @@ impl Supervisor {
             {
                 return Ok(());
             }
+            // In repository mode the paths of every open attempt are read once
+            // per iteration, before anything else decides to return: an
+            // unreadable one stops every start, held or not.
+            let open = work::open_attempts(&self.conn)?;
+            let mut open_paths: Option<Vec<Vec<String>>> = None;
+            let mut blocked = false;
+            if self.one.is_none() {
+                match self.open_paths(&open)? {
+                    Some(p) => open_paths = Some(p),
+                    None => blocked = true,
+                }
+            }
             if plans.is_empty() {
                 return Ok(());
             }
@@ -579,15 +591,22 @@ impl Supervisor {
                 }
                 return Ok(());
             }
-            let open = work::open_attempts(&self.conn)?;
-            let mut open_paths: Option<Vec<Vec<String>>> = None;
+            if blocked {
+                return Ok(());
+            }
             for plan_id in plans {
                 // A single plan was verified above.
-                if self.is_halted(&plan_id)
-                    || (self.one.is_none() && self.verify_or_halt(&plan_id).is_none())
-                {
+                if self.is_halted(&plan_id) {
                     continue;
                 }
+                let approved = if self.one.is_none() {
+                    match self.verify_or_halt(&plan_id) {
+                        Some(a) => Some(a),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
                 let snap = match self.snapshot(&plan_id) {
                     Ok(s) => s,
                     Err(e) => {
@@ -599,13 +618,13 @@ impl Supervisor {
                         return Err(e);
                     }
                 };
-                // The paths of every open attempt must be readable for any
-                // start, so say so even when no slot is free.
-                if self.one.is_none() && open_paths.is_none() {
-                    match self.open_paths(&open)? {
-                        Some(p) => open_paths = Some(p),
-                        None => return Ok(()),
-                    }
+                // Rows are made from the plan as approved, or the plan halts.
+                if let Some(a) = &approved
+                    && (a.plan_hash != snap.plan_hash || a.config_hash != snap.config_hash)
+                {
+                    let why = format!("{plan_id} is not as approved: it changed while it was read");
+                    self.halt(&plan_id, why);
+                    continue;
                 }
                 if open.len() as i64 >= snap.config.work.max_parallel {
                     return Ok(());

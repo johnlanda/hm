@@ -1786,6 +1786,25 @@ fn with_no_work_database_nothing_is_created_and_the_exit_status_is_one() {
 }
 
 #[test]
+fn an_unreadable_open_attempt_is_said_with_no_other_plan_and_under_a_hold() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let start = git(&s.repo, &["rev-parse", "main"]);
+    s.record(&p1, "a", &start);
+    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    std::fs::write(s.p("hold"), "").unwrap();
+    let mut w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(1);
+    wait_for("no message", || {
+        std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains("nothing starts while"))
+    });
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let _ = w.child.wait();
+}
+
+#[test]
 fn an_unreadable_open_attempt_is_said_even_when_no_slot_is_free() {
     let s = Setup::new(&config(1, 3), 0, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));

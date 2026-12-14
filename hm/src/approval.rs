@@ -194,6 +194,7 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
         ],
     )?;
     approval.id = tx.last_insert_rowid();
+    work::raise_wake(&tx)?;
     tx.commit()?;
     Ok(Approved {
         approval,

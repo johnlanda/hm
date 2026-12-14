@@ -1866,3 +1866,129 @@ impl Setup {
             .unwrap_or_default()
     }
 }
+
+impl Setup {
+    fn supervisor_record(&self) -> Option<work::SupervisorRecord> {
+        work::read_supervisor(&self.db()).unwrap()
+    }
+
+    fn wake(&self) -> i64 {
+        work::wake_count(&self.db()).unwrap()
+    }
+
+    fn wait_for_err(&self, w: &Work, text: &str) {
+        wait_for(text, || {
+            std::fs::read_to_string(&w.err).is_ok_and(|e| e.contains(text))
+        });
+    }
+}
+
+#[test]
+fn a_second_supervisor_waits_for_one_that_is_leaving_and_starts_the_plan_approved_meanwhile() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &[]);
+    s.wait_for_starts(1);
+    let second = s.spawn_repo("second", &[]);
+    s.wait_for_err(
+        &second,
+        &format!("hm work: waiting for pid {} to exit", first.child.id()),
+    );
+    // Approved only once the first has decided to leave, so it cannot be the
+    // one to start it.
+    wait_for("not leaving", || {
+        s.supervisor_record().is_some_and(|r| r.leaving)
+    });
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let f = second.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert_eq!(first.finish().code, Some(1));
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.task(&p2, "b").0, "approved");
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p1}-a-1"), format!("{p2}-b-1")]
+    );
+    assert_eq!(s.wake(), 2);
+}
+
+#[test]
+fn a_second_supervisor_is_refused_at_once_by_a_watching_one() {
+    let s = Setup::new(&config(2, 3), 5, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &["--watch"]);
+    s.wait_for_starts(1);
+    let f = s.spawn_repo("second", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(f.err.contains("another hm work holds"), "{}", f.err);
+    assert!(!f.err.contains("waiting"), "{}", f.err);
+    kill(first);
+}
+
+#[test]
+fn a_second_supervisor_is_refused_by_one_serving_a_single_plan() {
+    let s = Setup::new(&config(2, 3), 5, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn(&p1, "first");
+    s.wait_for_starts(1);
+    let f = s.spawn_repo("second", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(
+        f.err.contains(&format!(
+            "hm work for {p1} holds the lock and serves that plan only"
+        )),
+        "{}",
+        f.err
+    );
+    kill(first);
+}
+
+#[test]
+fn a_third_supervisor_is_refused_while_one_waits() {
+    let s = Setup::new(&config(2, 3), 2, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let first = s.spawn_repo("first", &[]);
+    s.wait_for_starts(1);
+    let second = s.spawn_repo("second", &[]);
+    s.wait_for_err(&second, "waiting for pid");
+    let f = s.spawn_repo("third", &[]).finish();
+    assert_eq!(f.code, Some(1));
+    assert!(
+        f.err.contains("another hm work is already waiting"),
+        "{}",
+        f.err
+    );
+    first.finish();
+    second.finish();
+}
+
+#[test]
+fn a_repository_supervisor_that_has_exited_left_its_record_leaving() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let w = s.spawn_repo("all", &[]);
+    let pid = w.child.id();
+    w.finish();
+    let r = s.supervisor_record().unwrap();
+    assert_eq!(
+        (r.scope.as_str(), r.leaving, r.watch, r.pid),
+        ("repository", true, false, pid)
+    );
+}
+
+#[test]
+fn approving_raises_the_wake_counter_and_a_refused_approval_does_not() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    assert_eq!(s.wake(), 0);
+    let id = s.import(&plan_text(None, &[("a", "pa", &[])]));
+    assert_eq!(s.wake(), 0);
+    s.approve(&id);
+    assert_eq!(s.wake(), 1);
+    let o = s
+        .hm(&["plan", "approve", "p99", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(s.wake(), 1);
+}

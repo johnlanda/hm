@@ -38,6 +38,8 @@ use crate::{git, needs, private, proc};
 const DEFAULT_POLL_SECS: u64 = 30;
 /// How long to sleep between looks at the children.
 const TICK: Duration = Duration::from_millis(50);
+/// How often a waiting `hm work` tries the lock again.
+const WAIT_STEP: Duration = Duration::from_millis(50);
 /// Exits without an outcome that an attempt may have in one process before
 /// its task goes to a person.
 const MAX_FAILED_EXITS: u32 = 2;
@@ -54,10 +56,9 @@ struct WorkLock {
 }
 
 impl WorkLock {
-    /// `holder` says what this process serves: `plan <id>` or `repository`.
-    fn acquire(repo: &Path, holder: &str) -> Result<WorkLock> {
-        let dir = git::common_dir(repo)?.join("hm");
-        private::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    /// Take the lock, or say the holder is another `hm work`. `holder` says
+    /// what this process serves: `plan <id>` or `repository`.
+    fn try_acquire(dir: &Path, holder: &str) -> Result<Option<WorkLock>> {
         let path = dir.join("work.lock");
         let mut file = OpenOptions::new()
             .create(true)
@@ -68,19 +69,7 @@ impl WorkLock {
             .with_context(|| format!("cannot open {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let holder = fs::read_to_string(&path).unwrap_or_default();
-                let holder = holder.trim();
-                bail!(
-                    "another hm work holds {} ({})",
-                    path.display(),
-                    if holder.is_empty() {
-                        "no holder recorded"
-                    } else {
-                        holder
-                    }
-                );
-            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("cannot lock {}", path.display()));
             }
@@ -88,7 +77,83 @@ impl WorkLock {
         // For the next one to say who holds it; the lock carries the meaning.
         file.set_len(0)?;
         writeln!(file, "pid {} {holder}", std::process::id())?;
-        Ok(WorkLock { _file: file })
+        Ok(Some(WorkLock { _file: file }))
+    }
+
+    /// The error of a lock that is held, naming what the holder wrote.
+    fn held_error(dir: &Path) -> anyhow::Error {
+        let path = dir.join("work.lock");
+        let holder = fs::read_to_string(&path).unwrap_or_default();
+        let holder = holder.trim();
+        anyhow!(
+            "another hm work holds {} ({})",
+            path.display(),
+            if holder.is_empty() {
+                "no holder recorded"
+            } else {
+                holder
+            }
+        )
+    }
+
+    /// Take the lock for `hm work`. A single plan's supervisor that finds it
+    /// held fails at once. A repository one reads the supervisor record: it
+    /// fails when the holder serves one plan, or is a repository supervisor
+    /// with `--watch` that is not leaving; otherwise it waits its turn, alone,
+    /// holding `work.wait.lock` meanwhile.
+    fn acquire(repo: &Path, plan_id: Option<&str>) -> Result<WorkLock> {
+        let dir = git::common_dir(repo)?.join("hm");
+        private::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let holder = plan_id.map_or_else(|| "repository".to_string(), |id| format!("plan {id}"));
+        if let Some(lock) = Self::try_acquire(&dir, &holder)? {
+            return Ok(lock);
+        }
+        if plan_id.is_some() {
+            return Err(Self::held_error(&dir));
+        }
+        let conn = approval::open(repo)?;
+        let mut waiting: Option<File> = None;
+        loop {
+            let record = work::read_supervisor(&conn)?;
+            if let Some(r) = &record {
+                if r.scope != "repository" {
+                    bail!(
+                        "hm work for {} holds the lock and serves that plan only",
+                        r.scope
+                    );
+                }
+                if r.watch && !r.leaving {
+                    return Err(Self::held_error(&dir));
+                }
+            }
+            if waiting.is_none() {
+                let path = dir.join("work.wait.lock");
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .with_context(|| format!("cannot open {}", path.display()))?;
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => bail!("another hm work is already waiting"),
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e).with_context(|| format!("cannot lock {}", path.display()));
+                    }
+                }
+                let pid = match &record {
+                    Some(r) => r.pid.to_string(),
+                    None => "unknown".to_string(),
+                };
+                eprintln!("hm work: waiting for pid {pid} to exit");
+                waiting = Some(file);
+            }
+            std::thread::sleep(WAIT_STEP);
+            if let Some(lock) = Self::try_acquire(&dir, &holder)? {
+                // `waiting` is dropped on return, which releases its lock.
+                return Ok(lock);
+            }
+        }
     }
 }
 
@@ -184,20 +249,27 @@ pub fn run(
         eprintln!("hm work: nothing is approved in this repository");
         return Ok(ExitCode::from(1));
     }
-    let _lock = WorkLock::acquire(
-        &repo,
-        &plan_id.map_or_else(|| "repository".to_string(), |id| format!("plan {id}")),
-    )?;
+    let _lock = WorkLock::acquire(&repo, plan_id)?;
     // Before anything changes state: if the approval does not verify, nothing
     // is reconciled, adopted, started or recorded, and open attempts stay
     // open for the next `hm work`.
     // `approval::verify` opens the work database, creating it; a repository
     // that has none has no approval, so nothing is created to say so.
     let has_db = git::common_dir(&repo)?.join("hm").join("work.db").exists();
+    if let Some(id) = plan_id
+        && !has_db
+    {
+        bail!("{id} was never approved; run `hm plan approve {id}`");
+    }
+    // Right after the lock: the record others read to decide whether to wait.
+    let mut conn = approval::open(&repo)?;
+    work::write_supervisor(
+        &mut conn,
+        std::process::id(),
+        plan_id.unwrap_or("repository"),
+        watch,
+    )?;
     if let Some(id) = plan_id {
-        if !has_db {
-            bail!("{id} was never approved; run `hm plan approve {id}`");
-        }
         approval::verify(&repo, id)?;
     }
     let poll = poll_interval(std::env::var("HM_WORK_POLL_SECS").ok().as_deref())?;
@@ -213,7 +285,7 @@ pub fn run(
         bail!("--run-root must be valid UTF-8; `hm run` takes it as an argument");
     }
     let mut sup = Supervisor {
-        conn: approval::open(&repo)?,
+        conn,
         repo,
         one: plan_id.map(str::to_string),
         run_root,
@@ -237,6 +309,9 @@ pub fn run(
     sup.drop_stacked_all()?;
     sup.adopt_open(true)?;
     loop {
+        // Read before the pass looks at anything, so a change made after it is
+        // either seen by the pass or moves the counter.
+        let wake = work::wake_count(&sup.conn)?;
         // Also after reconciling and after each wake-up: a thread that
         // finished meanwhile may already have a merged request.
         observe(&mut sup.conn, &sup.repo)?;
@@ -256,7 +331,12 @@ pub fn run(
         sup.store_reasons()?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
         if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.stays_up()?)) {
-            break;
+            // A repository supervisor leaves only if nothing woke it since the
+            // pass began; the record says so in the same transaction.
+            if sup.one.is_some() || work::record_leaving(&mut sup.conn, wake)? {
+                break;
+            }
+            continue;
         }
         sup.wait()?;
     }

@@ -135,26 +135,41 @@ pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
         Ok(c) => return Ok(c),
         Err(e) => e,
     };
+    match open_immutable(path) {
+        Some(Ok(c)) => Ok(c),
+        Some(Err(e)) => Err(e),
+        None => Err(err).with_context(|| format!("open database {}", path.display())),
+    }
+}
+
+/// The database read as immutable, which creates nothing beside it; `None`
+/// when a `-wal` file exists (the main file does not hold everything then) or
+/// the path is not text.
+fn open_immutable(path: &Path) -> Option<Result<Connection>> {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
-    let uri = path
-        .to_str()
-        .filter(|_| !Path::new(&wal).exists())
-        .map(|p| {
-            let p = p
-                .replace('%', "%25")
-                .replace('?', "%3F")
-                .replace('#', "%23");
-            format!("file:{p}?immutable=1")
-        });
-    let Some(uri) = uri else {
-        return Err(err).with_context(|| format!("open database {}", path.display()));
-    };
-    Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    let p = path.to_str().filter(|_| !Path::new(&wal).exists())?;
+    let p = p
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    Some(
+        Connection::open_with_flags(
+            format!("file:{p}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .with_context(|| format!("open database {}", path.display())),
     )
-    .with_context(|| format!("open database {}", path.display()))
+}
+
+/// A run database opened without writing to it, and without the `-wal` and
+/// `-shm` files a read-only open of a closed WAL-mode database can create in
+/// its folder: read as immutable unless a `-wal` file shows it is in use.
+fn open_run_db(path: &Path) -> Result<Connection> {
+    match open_immutable(path) {
+        Some(Ok(c)) => Ok(c),
+        _ => open_read_only(path),
+    }
 }
 
 /// Whether the run database records the thread as cleaned; `None` when it
@@ -164,7 +179,7 @@ pub(crate) fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
     if !db.is_file() {
         return None;
     }
-    let conn = open_read_only(&db).ok()?;
+    let conn = open_run_db(&db).ok()?;
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM cleaned WHERE thread_id = ?1)",
         params![thread],
@@ -182,7 +197,7 @@ pub(crate) fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
     if !db.is_file() {
         return true;
     }
-    let Ok(conn) = open_read_only(&db) else {
+    let Ok(conn) = open_run_db(&db) else {
         return true;
     };
     let has = |table: &str| {
@@ -208,7 +223,7 @@ fn blocking_per_round(dir: &Path, thread: &str) -> Option<Vec<u32>> {
     if !db.is_file() {
         return None;
     }
-    let conn = open_read_only(&db).ok()?;
+    let conn = open_run_db(&db).ok()?;
     let mut stmt = conn
         .prepare(
             "SELECT body FROM messages WHERE thread_id = ?1
@@ -498,14 +513,17 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
 /// verifies, with the work database `db` opened read-only. A database from
 /// before the task tables existed has none; any other failure is an error.
 fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
-    let conn = open_read_only(db)?;
+    let mut conn = open_read_only(db)?;
     let has_tasks: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
         [],
         |r| r.get(0),
     )?;
     if !has_tasks {
-        return Ok(false);
+        // A database from before the task tables has no rows yet; an
+        // approved plan's tasks are `planned`, as `hm work` will make them.
+        conn = Connection::open_in_memory()?;
+        conn.execute_batch(work::SCHEMA)?;
     }
     let served: Vec<(String, plan::Plan)> = plans
         .iter()

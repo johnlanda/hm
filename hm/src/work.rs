@@ -886,16 +886,19 @@ pub fn set_reason_if_planned(
 /// `a.<column>` of the attempts table, or `NULL` when a database from before
 /// the column existed lacks it (a read-only caller cannot migrate it).
 fn attempt_column(conn: &Connection, column: &str) -> Result<String> {
-    let has: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name = ?1)",
-        [column],
-        |r| r.get(0),
-    )?;
-    Ok(if has {
+    Ok(if has_attempt_column(conn, column)? {
         format!("a.{column}")
     } else {
         "NULL".to_string()
     })
+}
+
+fn has_attempt_column(conn: &Connection, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name = ?1)",
+        [column],
+        |r| r.get(0),
+    )?)
 }
 
 /// Every task of every plan in `approved`, `pr_open`, `merged`, `needs_person`
@@ -903,10 +906,16 @@ fn attempt_column(conn: &Connection, column: &str) -> Result<String> {
 /// is left out.
 pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let parent = attempt_column(conn, "parent_key")?;
+    // A database from before `config_json` was renamed has the old name.
+    let config = if has_attempt_column(conn, "config_text")? {
+        "a.config_text"
+    } else {
+        "a.config_json"
+    };
     let mut stmt = conn.prepare(&format!(
         "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
                 a.thread_id, a.run_dir, a.approved_commit, a.publish_json,
-                a.config_text, a.start_commit, {parent}
+                {config}, a.start_commit, {parent}
          FROM tasks t JOIN attempts a
            ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
           AND a.approved_commit IS NOT NULL
@@ -1297,6 +1306,10 @@ pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str
 
 /// The `parent_key` of the newest attempt of each task of `plan_id` that has one.
 fn parents(conn: &Connection, plan_id: &str) -> Result<Vec<(String, String)>> {
+    // A database from before `parent_key` existed has no parents.
+    if !has_attempt_column(conn, "parent_key")? {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT a.key, a.parent_key FROM attempts a
          WHERE a.plan_id = ?1 AND a.parent_key IS NOT NULL

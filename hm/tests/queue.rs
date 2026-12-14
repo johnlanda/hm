@@ -1220,6 +1220,64 @@ fn a_pr_open_task_of_a_plan_that_does_not_load_needs_a_supervisor_on_an_older_da
 }
 
 #[test]
+fn an_older_database_with_a_task_that_needs_a_person_is_read_to_the_end() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "needs_person", Some("stalled"), None);
+    drop_late_attempt_columns(&fx);
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch("ALTER TABLE attempts RENAME COLUMN config_text TO config_json;")
+        .unwrap();
+    drop(conn);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "needs_person");
+    assert_eq!(v["supervisor_needed"], false);
+}
+
+#[test]
+fn a_valid_approval_in_a_database_without_task_tables_needs_a_supervisor() {
+    let fx = one_planned_task();
+    let conn = rusqlite::Connection::open(fx.repo.join(".git/hm/work.db")).unwrap();
+    conn.execute_batch("DROP TABLE tasks; DROP TABLE attempts;")
+        .unwrap();
+    drop(conn);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["approval"], "approved");
+    assert_eq!(v["plans"][0]["tasks"][0]["state"], "planned");
+    assert_eq!(v["supervisor_needed"], true);
+}
+
+#[test]
+fn queue_leaves_nothing_beside_a_closed_wal_run_database() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    fx.set("p1", "a", "cancelled", None, None);
+    let dir = fx.runs().join("p1-a-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rusqlite::Connection::open(dir.join("run.db")).unwrap();
+    run.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE cleaned (thread_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    drop(run);
+    let names = || {
+        let mut v: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = names();
+    assert_eq!(before.len(), 1, "{before:?}");
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["cleanup"][0]["thread"], "p1-a-1");
+    assert_eq!(names(), before);
+}
+
+#[test]
 fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
     let fx = one_planned_task();
     let first = |fx: &Fx| fx.ok(&["queue"]).lines().next().unwrap().to_string();

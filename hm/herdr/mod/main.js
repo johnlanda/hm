@@ -2,16 +2,16 @@
 // shows them, with the steps only a person may take.
 //
 // The panel holds no logic of its own: it draws `hm queue --json` and runs
-// `hm` commands. Approve, Open pull request and Cancel are click handlers
-// behind a dialog and nothing else. They must never become mod commands,
+// `hm` commands. Approve, Publish, Clean up, Cancel, Stop, Continue, Hold and
+// Release are click handlers behind a dialog and nothing else. They must never become mod commands,
 // palette entries or keys: those can be run from a shell with `herdr-app do`,
 // and these steps are for a person.
 //
 // The same file draws the dialogs: opened with props { dialog, ... }.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, TextView } from "gpui-base";
-import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay, readTextFile } from "herdr";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay } from "herdr";
 
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
@@ -41,6 +41,17 @@ function terminalPane(folder) {
   const tab = focused()?.tab;
   const here = panes().filter((p) => p.tab === tab && p.terminal);
   return (here.find((p) => p.cwd === folder) ?? here[0])?.pane;
+}
+
+// Splits a pane running the supervisor for the whole repository.
+function startSupervisor(folder, pane) {
+  run("pane.split", { direction: "down", pane, argv: [program, "work", "--repo", folder, "--watch"] });
+}
+
+const ACTION_LABEL = { cancel: "Cancel…", stop: "Stop…", continue: "Continue…", hold: "Hold…", release: "Release…" };
+
+function destLines(d) {
+  return `${d.repo} (remote ${d.remote}, ${d.push_url}), branch ${d.branch}`;
 }
 
 function stateColor(t, state) {
@@ -141,7 +152,13 @@ export default class Hm extends View {
   }
 
   dialogFor(kind, extra, size) {
-    openOverlay({ mod: "hm", kind: "dialog", modal: true, width: size[0], height: size[1], props: { dialog: kind, folder: this.folder, ...extra } });
+    openOverlay({ mod: "hm", kind: "dialog", modal: true, width: size[0], height: size[1], props: { dialog: kind, folder: this.folder, pane: terminalPane(this.folder), ...extra } });
+  }
+
+  // A dialog for cancel, stop or continue. Everything it will run with is
+  // taken from the snapshot now shown.
+  taskDialog(kind, plan, k) {
+    this.dialogFor(kind, { plan: plan.id, key: k.key, title: k.title ?? null, state: k.state, attempt: k.attempt ?? 0, approval: plan.approval_id == null ? "none" : String(plan.approval_id) }, [520, 320]);
   }
 
   button(t, id, label, onClick, strong) {
@@ -158,13 +175,9 @@ export default class Hm extends View {
     const buttons = [];
     if (k.state === "running" && k.run_dir)
       buttons.push(this.button(t, `log-${id}`, "Log", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`] })));
-    if (k.state === "approved" && k.run_dir)
-      buttons.push(this.button(t, `pr-${id}`, "Publish…", () => this.dialogFor("pr", { key: k.key, run_dir: k.run_dir }, [720, 0.8]), true));
-    if (k.state === "merged" && k.cleaned === false && !!k.run_dir)
-      buttons.push(this.button(t, `clean-${id}`, "Clean up…", () => this.dialogFor("clean", { key: k.key, thread: k.thread, run_dir: k.run_dir }, [520, 300]), true));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
-    if (k.state !== "merged" && k.state !== "cancelled" && k.state !== "running")
-      buttons.push(this.button(t, `cancel-${id}`, "Cancel…", () => this.dialogFor("cancel", { plan: plan.id, key: k.key }, [440, 220])));
+    for (const a of ["cancel", "stop", "continue"])
+      if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));
     const rounds = k.blocking_per_round?.length ? `blocking per round: ${k.blocking_per_round.join(" → ")}` : null;
     const detail = [k.reason, k.waits_on, rounds].filter(Boolean).join(" · ");
     return v_flex().id(`task-${id}`).px(10).py(6).gap(3).hover((s) => s.bg(t.hover))
@@ -179,7 +192,6 @@ export default class Hm extends View {
   }
 
   planBlock(t, plan) {
-    const open = plan.tasks.filter((k) => k.state !== "merged" && k.state !== "cancelled");
     const head = h_flex().px(10).h(28).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(11).text_color(plan.halted ? t.blocked : t.muted)
@@ -191,14 +203,8 @@ export default class Hm extends View {
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
-    if (plan.approval !== "approved")
-      head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id, tasks: plan.tasks.map((k) => ({ key: k.key, title: k.title })) }, [560, 420]), true));
-    else if (open.length > 0)
-      // `hm work` also looks at pull requests, so it is offered while any
-      // task is unfinished: "Check" when there is nothing left to start.
-      head.child(this.button(t, `work-${plan.id}`, open.some((k) => k.state === "planned") ? "Run" : "Check", () => {
-        run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "work", plan.id, "--repo", this.folder] });
-      }));
+    if ((plan.actions ?? []).includes("approve"))
+      head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
 
@@ -220,12 +226,24 @@ export default class Hm extends View {
     const list = this.data.needs_you ?? [];
     if (list.length === 0) return div().id("hm-needs").flex_none().px(10).pb(6).text_color(t.muted).child("Nothing needs you.");
     const head = div().px(10).h(24).flex().items_center().font_semibold().child("Needs you");
-    return v_flex().id("hm-needs").flex_none().max_h(220).overflow_y_scrollbar().child(head).children(list.map((n) => {
+    const rows = list.map((n) => {
       const group = n.kind === "ready" ? (this.data.ready ?? []).find((g) => g.plan === n.plan && g.members.includes(n.key)) : null;
+      const plan = this.data.plans.find((p) => p.id === n.plan);
+      const k = plan?.tasks.find((x) => x.key === n.key);
+      const buttons = k ? ["cancel", "stop", "continue"].filter((a) => (n.actions ?? []).includes(a)).map((a) => this.button(t, `${a}-need-${n.id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k))) : [];
+      if ((n.actions ?? []).includes("publish"))
+        buttons.push(this.button(t, `publish-need-${n.id}`, "Publish…", () => this.dialogFor("pr", { key: n.key, run_dir: n.run_dir ?? null }, [720, 520]), true));
+      if ((n.actions ?? []).includes("clean"))
+        buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir ?? null, abandon: n.abandon === true }, [520, 340]), true));
+      if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
         .child(div().text_color(t.foreground).child(n.text))
-        .when(!!group?.merge_first, (el) => el.child(h_flex().gap(6).child(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true))));
-    }));
+        .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).children(buttons)));
+    });
+    // The section is as tall as its rows as drawn, up to 220: the rows are a
+    // scrolling child with no fixed or flexible height, so the layout decides.
+    return v_flex().id("hm-needs").flex_none().max_h(220).child(head.flex_none())
+      .child(v_flex().id("hm-needs-rows").min_h(0).overflow_y_scrollbar().children(rows));
   }
 
   render(cx) {
@@ -246,6 +264,9 @@ export default class Hm extends View {
       .child(h_flex().h(32).px(10).items_center().gap(8)
         .child(div().font_semibold().child("hm"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(name))
+        .when(!!this.data && (this.data.actions ?? []).includes("hold"), (el) => el.child(this.button(t, "hold", ACTION_LABEL.hold, () => this.dialogFor("hold", {}, [480, 220]))))
+        .when(!!this.data && (this.data.actions ?? []).includes("release"), (el) => el.child(this.button(t, "release", ACTION_LABEL.release, () => this.dialogFor("release", {}, [480, 220]))))
+        .when(!!this.data && this.data.supervisor?.scope !== "repository" && !this.data.supervisor_waiting, (el) => el.child(this.button(t, "start-supervisor", "Start supervisor", () => startSupervisor(this.folder, terminalPane(this.folder)), true)))
         .child(this.button(t, "refresh", "Refresh", (_e, cx) => this.refresh(cx))))
       .when(!!this.data, (el) => el.child(this.supervisorRow(t)).child(this.needsYou(t)))
       .child(body
@@ -270,6 +291,7 @@ export default class Hm extends View {
   initDialog(cx) {
     const p = props();
     this.text = null; // what the person reads before deciding
+    this.preview = null; // the parsed preview whose digests confirm passes back
     this.result = null; // what the command said
     this.failed = false;
     this.running = false;
@@ -278,19 +300,51 @@ export default class Hm extends View {
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
-        if (p.dialog === "pr") {
-          const r = await hm(["pr", "--run-dir", p.run_dir, "--dry-run"], p.folder);
-          this.text = r.code === 0 ? r.stdout : null;
+        if ((p.dialog === "pr" || p.dialog === "clean") && !p.run_dir) {
+          this.result = "hm gave no run folder for this entry; nothing was run.";
+          this.failed = true;
+        } else if (p.dialog === "pr") {
+          const r = await hm(["pr", "--run-dir", p.run_dir, "--dry-run", "--json"], p.folder);
           if (r.code !== 0) this.fail(r);
+          else {
+            const d = JSON.parse(r.stdout);
+            this.preview = d;
+            const lines = [`Commit: ${d.commit}`];
+            lines.push(`Destination: ${d.destination ? destLines(d.destination) : "none recorded"}`);
+            if (d.base) lines.push(`Base: ${d.base}`);
+            if (d.scan) lines.push(`Scan: ${typeof d.scan === "string" ? d.scan : JSON.stringify(d.scan)}`);
+            lines.push("", `Title: ${d.title}`, "", d.body ?? "");
+            this.text = lines.join("\n");
+          }
         } else if (p.dialog === "approve") {
-          const config = (await readTextFile(`${p.folder}/.hm/config.yaml`)) ?? "";
-          const at = config.indexOf("\npublish:");
-          const publish = at < 0 ? "No `publish` section in .hm/config.yaml; hm will refuse." : config.slice(at + 1).trimEnd();
-          this.text = "Tasks:\n" + p.tasks.map((k) => `  ${k.key}  ${k.title ?? ""}`).join("\n") + "\n\nDestination, from .hm/config.yaml (hm prints the resolved address when it approves):\n" + publish;
+          const r = await hm(["plan", "preview", p.plan, "--repo", p.folder], p.folder);
+          if (r.code !== 0) this.fail(r);
+          else {
+            const d = JSON.parse(r.stdout);
+            this.preview = d;
+            const lines = ["Tasks:"];
+            for (const k of d.tasks) {
+              lines.push(`  ${k.key}  ${k.title ?? ""}`);
+              lines.push(`    needs: ${(k.needs ?? []).length ? k.needs.join(", ") : "none"}`);
+              for (const l of String(k.text ?? "").split("\n")) lines.push(`    ${l}`);
+            }
+            lines.push("", "Configuration:", ...String(d.config ?? "").split("\n").map((l) => `  ${l}`));
+            lines.push("", "Destination:", `  remote: ${d.destination.remote}`, `  push_url: ${d.destination.push_url}`, `  repo: ${d.destination.repo}`, `  branch: ${d.destination.branch}`);
+            this.text = lines.join("\n");
+          }
         } else if (p.dialog === "clean") {
-          this.text = `Clean up after ${p.key}?\n\nhm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\n  the same branch on the remote\n\nThe run folder and its records are kept.`;
+          this.text = `Clean up after ${p.key}?\n\nThread: ${p.thread}\nRun folder: ${p.run_dir}\n\n`
+            + (p.abandon
+              ? `This attempt has no pull request, so hm clean will run with --abandon. It removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\nNothing is removed on the remote.`
+              : `hm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\n  the same branch on the remote`)
+            + "\n\nThe run folder and its records are kept.";
+        } else if (p.dialog === "hold" || p.dialog === "release") {
+          this.text = `${p.dialog === "hold" ? "Hold" : "Release"} starts in the repository ${p.folder}?\n\n`
+            + (p.dialog === "hold" ? "No new task will start until you release." : "Tasks may start again.");
         } else {
-          this.text = `Cancel ${p.key} of ${p.plan}? Planned tasks that need it will then need you. This cannot be undone.`;
+          const verb = { cancel: "Cancel", stop: "Stop", continue: "Continue" }[p.dialog];
+          this.text = `${verb} this task?\n\nRepository: ${p.folder}\nPlan: ${p.plan}\nTask: ${p.key}${p.title ? `  ${p.title}` : ""}\nState: ${stateLabel(p.state)}\nAttempt: ${p.attempt}\nApproval: ${p.approval}`
+            + (p.dialog === "cancel" ? "\n\nPlanned tasks that need it will then need you. This cannot be undone." : "");
         }
       } catch (e) {
         this.result = String(e?.message ?? e);
@@ -309,10 +363,13 @@ export default class Hm extends View {
   confirm(cx) {
     if (this.running || this.failed || this.text === null) return;
     const p = props();
-    const args = p.dialog === "pr" ? ["pr", "--run-dir", p.run_dir]
-      : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder]
-      : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir]
-      : ["cancel", p.plan, p.key, "--repo", p.folder];
+    const v = this.preview;
+    if ((p.dialog === "pr" || p.dialog === "approve") && !v) return;
+    const args = p.dialog === "pr" ? ["pr", "--run-dir", p.run_dir, "--expect-repo", p.folder, "--expect-commit", v.commit, "--expect-text", v.text_hash, ...(v.destination_hash != null ? ["--expect-destination", v.destination_hash] : [])]
+      : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder, "--expect-repo", p.folder, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
+      : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir, "--expect-repo", p.folder, ...(p.abandon ? ["--abandon"] : [])]
+      : p.dialog === "hold" || p.dialog === "release" ? [p.dialog, "--repo", p.folder, "--expect-repo", p.folder]
+      : [p.dialog, p.plan, p.key, "--repo", p.folder, "--expect-repo", p.folder, "--expect-approval", p.approval, "--expect-attempt", String(p.attempt)];
     this.running = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -320,6 +377,7 @@ export default class Hm extends View {
         const r = await hm(args, p.folder);
         if (r.code === 0) {
           notify({ title: `hm ${args[0] === "plan" ? "plan approve" : args[0]}`, body: r.stdout.trim(), level: "success" });
+          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
           return closeOverlay(p.overlay);
         }
         this.fail(r);
@@ -332,16 +390,22 @@ export default class Hm extends View {
     });
   }
 
+  // After a continue or a release: start a supervisor if hm says one is needed.
+  async startIfNeeded(p) {
+    try {
+      const r = await hm(["queue", "--json", "--repo", p.folder], p.folder);
+      if (r.code === 0 && JSON.parse(r.stdout)?.supervisor_needed === true) startSupervisor(p.folder, p.pane);
+    } catch (_e) {}
+  }
+
   renderDialog(_cx) {
     const t = theme();
     const p = props() ?? {};
-    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, clean: `Clean up ${p.key}` }[p.dialog] ?? "hm";
-    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", clean: "Clean up" }[p.dialog] ?? "Confirm";
+    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}` }[p.dialog] ?? "hm";
+    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
-    const content = p.dialog === "pr" && !this.failed && this.text
-      ? TextView.markdown("hm-pr-text", "```\n" + this.text.split("\n## Task")[0].trimEnd() + "\n```\n\n## Task" + (this.text.split("\n## Task").slice(1).join("\n## Task")))
-      : v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(14).child(line)));
+    const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(14).child(line)));
     return v_flex().id("hm-dialog").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;

@@ -231,10 +231,10 @@ export default class Hm extends View {
       const plan = this.data.plans.find((p) => p.id === n.plan);
       const k = plan?.tasks.find((x) => x.key === n.key);
       const buttons = k ? ["cancel", "stop", "continue"].filter((a) => (n.actions ?? []).includes(a)).map((a) => this.button(t, `${a}-need-${n.id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k))) : [];
-      if ((n.actions ?? []).includes("publish") && n.run_dir)
-        buttons.push(this.button(t, `publish-need-${n.id}`, "Publish…", () => this.dialogFor("pr", { key: n.key, run_dir: n.run_dir }, [720, 520]), true));
-      if ((n.actions ?? []).includes("clean") && n.run_dir)
-        buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir, abandon: n.abandon === true }, [520, 340]), true));
+      if ((n.actions ?? []).includes("publish"))
+        buttons.push(this.button(t, `publish-need-${n.id}`, "Publish…", () => this.dialogFor("pr", { key: n.key, run_dir: n.run_dir ?? null }, [720, 520]), true));
+      if ((n.actions ?? []).includes("clean"))
+        buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir ?? null, abandon: n.abandon === true }, [520, 340]), true));
       if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
         .child(div().text_color(t.foreground).child(n.text))
@@ -300,14 +300,17 @@ export default class Hm extends View {
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
-        if (p.dialog === "pr") {
+        if ((p.dialog === "pr" || p.dialog === "clean") && !p.run_dir) {
+          this.result = "hm gave no run folder for this entry; nothing was run.";
+          this.failed = true;
+        } else if (p.dialog === "pr") {
           const r = await hm(["pr", "--run-dir", p.run_dir, "--dry-run", "--json"], p.folder);
           if (r.code !== 0) this.fail(r);
           else {
             const d = JSON.parse(r.stdout);
             this.preview = d;
             const lines = [`Commit: ${d.commit}`];
-            if (d.destination) lines.push(`Destination: ${destLines(d.destination)}`);
+            lines.push(`Destination: ${d.destination ? destLines(d.destination) : "none recorded"}`);
             if (d.base) lines.push(`Base: ${d.base}`);
             if (d.scan) lines.push(`Scan: ${typeof d.scan === "string" ? d.scan : JSON.stringify(d.scan)}`);
             lines.push("", `Title: ${d.title}`, "", d.body ?? "");
@@ -322,7 +325,7 @@ export default class Hm extends View {
             const lines = ["Tasks:"];
             for (const k of d.tasks) {
               lines.push(`  ${k.key}  ${k.title ?? ""}`);
-              if ((k.needs ?? []).length) lines.push(`    needs: ${k.needs.join(", ")}`);
+              lines.push(`    needs: ${(k.needs ?? []).length ? k.needs.join(", ") : "none"}`);
               for (const l of String(k.text ?? "").split("\n")) lines.push(`    ${l}`);
             }
             lines.push("", "Configuration:", ...String(d.config ?? "").split("\n").map((l) => `  ${l}`));

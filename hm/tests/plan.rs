@@ -174,3 +174,39 @@ fn max_tasks_comes_from_config() {
     let o = hm(&["plan", "check", "plan.yaml", "--repo", "/"], &dir.0);
     assert!(o.status.success(), "{o:?}");
 }
+
+#[test]
+fn a_new_plan_takes_the_lowest_free_number_and_leaves_no_dot_folder() {
+    let dir = TempDir::new("plan-store");
+    let repo = repo(&dir);
+    let text = format!("version: 1\ntasks:\n{}", task("a"));
+    std::fs::write(dir.0.join("plan.yaml"), &text).unwrap();
+    let args = ["plan", "import", "../plan.yaml"];
+    assert_eq!(out(&hm(&args, &repo)), "p1\n");
+    assert_eq!(out(&hm(&args, &repo)), "p2\n");
+    assert_eq!(out(&hm(&args, &repo)), "p3\n");
+    let plans = std::fs::canonicalize(repo.join(".git/hm/plans")).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&plans)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["p1", "p2", "p3"]);
+}
+
+#[test]
+fn queue_ignores_folders_that_are_not_plans() {
+    let dir = TempDir::new("plan-queue-names");
+    let repo = repo(&dir);
+    let text = format!("version: 1\ntasks:\n{}", task("a"));
+    std::fs::write(dir.0.join("plan.yaml"), &text).unwrap();
+    assert_eq!(out(&hm(&["plan", "import", "../plan.yaml"], &repo)), "p1\n");
+    let plans = std::fs::canonicalize(repo.join(".git/hm/plans")).unwrap();
+    std::fs::create_dir(plans.join(".x")).unwrap();
+    std::fs::create_dir(plans.join("notes")).unwrap();
+    let o = hm(&["queue", "--json"], &repo);
+    assert!(o.status.success(), "{o:?}");
+    let text = out(&o);
+    assert!(text.contains("p1"), "{text}");
+    assert!(!text.contains(".x") && !text.contains("notes"), "{text}");
+}

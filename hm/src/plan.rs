@@ -281,27 +281,58 @@ pub fn import(file: &Path, repo: &Path) -> Result<String> {
     {
         bail!("{}: goal file not found", g.display());
     }
+    let goal_bytes = match &goal {
+        Some(g) => Some(fs::read(g).map_err(|e| anyhow!("{}: {e}", g.display()))?),
+        None => None,
+    };
     let plans = plans_dir(repo)?;
     crate::private::create_dir_all(&plans)?;
     if let Some(hm_dir) = plans.parent() {
         fs::set_permissions(hm_dir, fs::Permissions::from_mode(0o700))?;
     }
+    store(&plans, &bytes, goal_bytes.as_deref())
+}
+
+/// Store a plan: write `plan.yaml` (and `goal.md`, when given) into a new
+/// folder inside `plans` whose name starts with a dot, then rename it to the
+/// lowest free `p<n>`. A name that is taken is skipped. Returns `p<n>`.
+pub fn store(plans: &Path, plan_yaml: &[u8], goal: Option<&[u8]>) -> Result<String> {
+    let mut tries = 0u32;
+    let hidden = loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = plans.join(format!(".new-{}-{nanos}-{tries}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => tries += 1,
+            Err(e) => bail!("{}: {e}", dir.display()),
+        }
+    };
+    let written = fs::write(hidden.join("plan.yaml"), plan_yaml).and_then(|()| match goal {
+        Some(g) => fs::write(hidden.join("goal.md"), g),
+        None => Ok(()),
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&hidden);
+        bail!("{}: {e}", hidden.display());
+    }
     for n in 1u64.. {
         let dir = plans.join(format!("p{n}"));
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                let copied = fs::write(dir.join("plan.yaml"), &bytes).and_then(|()| match &goal {
-                    Some(g) => fs::copy(g, dir.join("goal.md")).map(|_| ()),
-                    None => Ok(()),
-                });
-                if let Err(e) = copied {
-                    let _ = fs::remove_dir_all(&dir);
-                    bail!("{}: {e}", dir.display());
-                }
-                return Ok(format!("p{n}"));
+        if fs::symlink_metadata(&dir).is_ok() {
+            continue;
+        }
+        match fs::rename(&hidden, &dir) {
+            Ok(()) => return Ok(format!("p{n}")),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(e) => {
+                let _ = fs::remove_dir_all(&hidden);
+                bail!("{}: {e}", dir.display());
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => bail!("{}: {e}", dir.display()),
         }
     }
     unreachable!()

@@ -15,7 +15,7 @@ import { exec, home, checking, focused, panes, theme, run, props, notify, openOv
 
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
-const DONE = ["merged", "cancelled"];
+const NEWER_HM = "this panel needs a newer hm";
 
 // `hm` as the person's shell finds it, else where the build installs it.
 let program = "hm";
@@ -43,16 +43,6 @@ function terminalPane(folder) {
   return (here.find((p) => p.cwd === folder) ?? here[0])?.pane;
 }
 
-// A merged task whose thread `hm clean` has not tidied away yet.
-function needsClean(k) {
-  return k.state === "merged" && k.cleaned === false && !!k.run_dir;
-}
-
-// Nothing left to do on the plan: every task merged or cancelled, and cleaned.
-function isFinished(plan) {
-  return plan.tasks.length > 0 && plan.tasks.every((k) => DONE.includes(k.state) && !needsClean(k));
-}
-
 function stateColor(t, state) {
   return { running: t.working, approved: t.accent, pr_open: t.accent, merged: t.done, needs_person: t.blocked }[state] ?? t.dim;
 }
@@ -69,7 +59,7 @@ export default class Hm extends View {
     this.folder = null; // the repository shown: the top of its working tree
     this.data = null; // parsed `hm queue --json`
     this.error = null;
-    this.seen = {}; // "plan/key" -> state, for notifications
+    this.prev = null; // { needs, finished } of the last snapshot of this repository
     this.ticks = 0;
     this.busy = false;
     this.showFinished = false;
@@ -96,7 +86,7 @@ export default class Hm extends View {
         this.folder = top;
         this.data = null;
         this.error = null;
-        this.seen = {};
+        this.prev = null;
         this.refresh(cx);
       });
     } else if (this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
@@ -112,9 +102,14 @@ export default class Hm extends View {
         if (folder !== this.folder) return;
         if (r.code === 0) {
           const data = JSON.parse(r.stdout);
-          this.announce(data, folder);
-          this.data = data;
-          this.error = null;
+          if (data?.version !== 2) {
+            this.data = null;
+            this.error = NEWER_HM;
+          } else {
+            this.announce(data);
+            this.data = data;
+            this.error = null;
+          }
         } else {
           this.data = null;
           this.error = r.stderr.trim() || "hm queue failed";
@@ -129,20 +124,20 @@ export default class Hm extends View {
     });
   }
 
-  // A toast when a task starts to wait on the person. Nothing on first sight.
-  announce(data, folder) {
-    const first = Object.keys(this.seen).length === 0;
-    const next = {};
-    for (const p of data.plans) {
-      for (const k of p.tasks) {
-        const id = `${p.id}/${k.key}`;
-        next[id] = k.state;
-        if (first || this.seen[id] === k.state) continue;
-        if (k.state === "approved") notify({ title: `hm: ${k.key} is approved`, body: "Read the pull request text and publish it.", level: "success" });
-        if (k.state === "needs_person") notify({ title: `hm: ${k.key} needs you`, body: k.waits_on ?? "", level: "warning" });
-      }
+  // A toast for each entry that starts to need the person and each plan that
+  // becomes finished. Nothing for the first snapshot of a repository.
+  announce(data) {
+    const needs = data.needs_you ?? [];
+    const finished = data.plans.filter((p) => p.finished).map((p) => p.id);
+    const prev = this.prev;
+    this.prev = { needs: new Set(needs.map((n) => n.id)), finished: new Set(finished) };
+    if (!prev) return;
+    for (const n of needs) {
+      if (prev.needs.has(n.id)) continue;
+      if (n.kind === "ready") notify({ title: "hm: ready to merge", body: n.text, level: "success" });
+      else notify({ title: "hm: needs you", body: n.text, level: "warning" });
     }
-    this.seen = next;
+    for (const id of finished) if (!prev.finished.has(id)) notify({ title: `hm: ${id} is finished`, body: "", level: "success" });
   }
 
   dialogFor(kind, extra, size) {
@@ -165,13 +160,13 @@ export default class Hm extends View {
       buttons.push(this.button(t, `log-${id}`, "Log", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`] })));
     if (k.state === "approved" && k.run_dir)
       buttons.push(this.button(t, `pr-${id}`, "Publish…", () => this.dialogFor("pr", { key: k.key, run_dir: k.run_dir }, [720, 0.8]), true));
-    if (needsClean(k))
+    if (k.state === "merged" && k.cleaned === false && !!k.run_dir)
       buttons.push(this.button(t, `clean-${id}`, "Clean up…", () => this.dialogFor("clean", { key: k.key, thread: k.thread, run_dir: k.run_dir }, [520, 300]), true));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
-    if (!DONE.includes(k.state) && k.state !== "running")
+    if (k.state !== "merged" && k.state !== "cancelled" && k.state !== "running")
       buttons.push(this.button(t, `cancel-${id}`, "Cancel…", () => this.dialogFor("cancel", { plan: plan.id, key: k.key }, [440, 220])));
     const rounds = k.blocking_per_round?.length ? `blocking per round: ${k.blocking_per_round.join(" → ")}` : null;
-    const detail = [k.waits_on, rounds].filter(Boolean).join(" · ");
+    const detail = [k.reason, k.waits_on, rounds].filter(Boolean).join(" · ");
     return v_flex().id(`task-${id}`).px(10).py(6).gap(3).hover((s) => s.bg(t.hover))
       .child(h_flex().items_center().gap(7)
         .child(div().w(7).h(7).rounded(4).flex_none().bg(stateColor(t, k.state)))
@@ -179,19 +174,21 @@ export default class Hm extends View {
         .child(div().flex_none().text_size(11).text_color(stateColor(t, k.state)).child(stateLabel(k.state))))
       .when(!!k.title, (el) => el.child(div().pl(14).truncate().text_size(11).text_color(t.muted).child(k.title ?? "")))
       .when(!!detail, (el) => el.child(div().pl(14).text_size(11).text_color(t.dim).child(detail)))
+      .children((k.cleanup ?? []).map((c) => div().pl(14).text_size(11).text_color(t.dim).child(`not cleaned: ${c.thread}${c.note ? ` ${c.note}` : ""}`)))
       .when(buttons.length > 0, (el) => el.child(h_flex().pl(14).pt(2).gap(6).children(buttons)));
   }
 
   planBlock(t, plan) {
-    const open = plan.tasks.filter((k) => !DONE.includes(k.state));
+    const open = plan.tasks.filter((k) => k.state !== "merged" && k.state !== "cancelled");
     const head = h_flex().px(10).h(28).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
-      .child(div().flex_1().text_size(11).text_color(plan.approval === "approved" ? t.muted : t.blocked)
-        .child({ approved: "approved", not_approved: "not approved", changed: "changed since approval" }[plan.approval] ?? plan.approval));
-    if (isFinished(plan)) {
+      .child(div().flex_1().text_size(11).text_color(plan.halted ? t.blocked : t.muted)
+        .child(plan.halted ?? "approved"));
+    if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
       return h_flex().id(`plan-${plan.id}`).px(10).h(26).items_center().gap(8).text_size(11).text_color(t.dim)
         .child(div().child(plan.id))
+        .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
     if (plan.approval !== "approved")
@@ -205,13 +202,41 @@ export default class Hm extends View {
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
 
+  supervisorRow(t) {
+    const d = this.data;
+    const parts = [];
+    if (d.supervisor?.scope === "repository") parts.push([t.muted, "supervisor running"]);
+    else if (d.supervisor?.scope === "plan") parts.push([t.muted, `supervisor: plan ${d.supervisor.plan} only`]);
+    else if (!d.supervisor && !d.supervisor_needed) parts.push([t.muted, "no supervisor"]);
+    if (d.supervisor_needed) parts.push([t.blocked, "supervisor needed: run hm work --watch"]);
+    if (d.supervisor_waiting) parts.push([t.muted, "a supervisor is waiting"]);
+    if (d.held) parts.push([t.blocked, "starts held"]);
+    if (parts.length === 0) return null;
+    return h_flex().id("hm-supervisor").px(10).pb(6).gap(10).flex_wrap().text_size(11)
+      .children(parts.map(([c, text]) => div().text_color(c).child(text)));
+  }
+
+  needsYou(t) {
+    const list = this.data.needs_you ?? [];
+    if (list.length === 0) return div().id("hm-needs").flex_none().px(10).pb(6).text_color(t.muted).child("Nothing needs you.");
+    const head = div().px(10).h(24).flex().items_center().font_semibold().child("Needs you");
+    return v_flex().id("hm-needs").flex_none().max_h(220).overflow_y_scrollbar().child(head).children(list.map((n) => {
+      const group = n.kind === "ready" ? (this.data.ready ?? []).find((g) => g.plan === n.plan && g.members.includes(n.key)) : null;
+      return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
+        .child(div().text_color(t.foreground).child(n.text))
+        .when(!!group?.merge_first, (el) => el.child(h_flex().gap(6).child(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true))));
+    }));
+  }
+
   render(cx) {
     if (this.dialog) return this.renderDialog(cx);
     const t = theme();
+    if (this.error === NEWER_HM)
+      return v_flex().id("hm-root").size_full().bg(t.chrome).text_size(12).child(div().px(10).py(8).text_color(t.blocked).child(NEWER_HM));
     const name = this.folder ? this.folder.split("/").filter(Boolean).pop() : "";
     const plans = this.data?.plans ?? [];
-    const active = plans.filter((p) => !isFinished(p));
-    const finished = plans.filter(isFinished);
+    const active = plans.filter((p) => !p.finished);
+    const finished = plans.filter((p) => p.finished);
     const body = !this.folder ? "Focus a terminal in a repository."
       : this.error ? this.error
       : !this.data ? "Reading…"
@@ -222,6 +247,7 @@ export default class Hm extends View {
         .child(div().font_semibold().child("hm"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(name))
         .child(this.button(t, "refresh", "Refresh", (_e, cx) => this.refresh(cx))))
+      .when(!!this.data, (el) => el.child(this.supervisorRow(t)).child(this.needsYou(t)))
       .child(body
         ? div().px(10).py(8).text_color(this.error ? t.blocked : t.muted).child(body)
         : v_flex().id("hm-plans").flex_1().min_h(0).overflow_y_scrollbar().children(active.map((p) => this.planBlock(t, p)))

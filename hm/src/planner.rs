@@ -3,11 +3,18 @@
 //! questions. An answer is accepted as it is or rejected; nothing is repaired.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::plan::{self, Task};
+use crate::{agents, proc};
 
 const MAX_QUESTIONS: usize = 5;
 
@@ -199,6 +206,201 @@ fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome
     match plan::parse(&bytes, "plan.yaml", max_tasks) {
         Ok(_) => Outcome::Plan(bytes),
         Err(e) => reject(e.to_string()),
+    }
+}
+
+/// One backlog entry the goal names, as the planner is shown it.
+pub struct BacklogItem {
+    pub number: u32,
+    pub title: String,
+    pub detail: String,
+}
+
+/// The planner's prompt (rule G7): the goal, the backlog entries it names,
+/// `writing-tasks.md` and the limits of a plan.
+pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_tasks: i64) -> String {
+    let mut out = String::from(
+        "You are the planner in an automated pipeline. Read the repository in the current \
+         folder with Read, Grep and Glob (nothing else is allowed) and turn the goal below \
+         into tasks that a builder can do one by one and a reviewer can check. If the goal \
+         does not say enough to write such tasks, ask one to five short questions instead. \
+         Answer with one JSON object that has either \"tasks\" or \"questions\", never both.\n\n",
+    );
+    out.push_str("## The goal\n\n");
+    out.push_str(goal);
+    out.push_str("\n\n## Backlog entries the goal names\n\n");
+    if backlog.is_empty() {
+        out.push_str("None. Tasks must have no `backlog` field.\n");
+    } else {
+        for b in backlog {
+            out.push_str(&format!(
+                "### Entry {}: {}\n\n{}\n\n",
+                b.number, b.title, b.detail
+            ));
+        }
+        out.push_str(
+            "A task may name these entries in `backlog`, and no others. An entry may be named \
+             by at most one task.\n",
+        );
+    }
+    out.push_str("\n## How to write tasks\n\n");
+    out.push_str(writing_tasks);
+    out.push_str(&format!(
+        "\n\n## Limits\n\n- At most {max_tasks} tasks.\n- A title is one line of at most 72 \
+         bytes.\n- A task, rendered, is at most 6144 bytes.\n- A task has `key`, `title`, \
+         `why`, `change`, `limits`, `done_when` and `paths`, and optionally `needs` and \
+         `backlog`.\n"
+    ));
+    out
+}
+
+/// The schema of the planner's answer.
+pub fn answer_schema() -> Value {
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key", "title", "why", "change", "limits", "done_when", "paths"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "title": { "type": "string" },
+                        "why": { "type": "string" },
+                        "change": strings,
+                        "limits": strings,
+                        "done_when": strings,
+                        "paths": strings,
+                        "needs": strings,
+                        "backlog": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }
+            },
+            "questions": strings
+        }
+    })
+}
+
+/// How many times an answer may be rejected: the third ends the run.
+const MAX_REJECTIONS: usize = 3;
+
+/// What a planner run needs.
+pub struct Run<'a> {
+    /// The program to start; `claude` outside tests.
+    pub program: &'a OsStr,
+    /// The planning folder; `source/` and the settings file are inside it.
+    pub dir: &'a Path,
+    pub model: Option<&'a str>,
+    pub prompt: &'a str,
+    /// The backlog numbers the goal names.
+    pub backlog: &'a [u32],
+    /// The commit planned at.
+    pub commit: &'a str,
+    pub max_tasks: i64,
+    /// One limit for every call, counted from the first.
+    pub limit: Duration,
+}
+
+/// Ask the planner and decide on its answer (rules G6, G9 and G12). A
+/// rejection is put back to it in the same session with the reasons; the
+/// result is a plan, questions or the third rejection. A planner that fails,
+/// or that is still running when the limit passes, is an error.
+pub fn run(run: &Run) -> Result<Outcome> {
+    let source = run.dir.join("source");
+    let exe = std::env::current_exe().context("cannot find this executable")?;
+    let settings = run.dir.join("claude-settings.json");
+    fs::write(
+        &settings,
+        serde_json::to_string_pretty(&agents::planner_settings(&exe, &source))?,
+    )?;
+    let schema = answer_schema().to_string();
+    let deadline = Instant::now() + run.limit;
+    let mut session: Option<String> = None;
+    let mut text = run.prompt.to_string();
+    let mut rejections = 0;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("the planner did not finish within {}s", run.limit.as_secs());
+        }
+        let mut cmd = Command::new(run.program);
+        cmd.arg("-p").arg(&text);
+        if let Some(model) = run.model {
+            cmd.args(["--model", model]);
+        }
+        cmd.args(["--output-format", "json"])
+            .args(["--tools", "Read,Grep,Glob"])
+            .arg("--strict-mcp-config")
+            .arg("--settings")
+            .arg(&settings)
+            .args(["--setting-sources", "project"])
+            .args(["--json-schema", &schema])
+            .current_dir(&source);
+        if let Some(id) = &session {
+            cmd.args(["--resume", id]);
+        }
+        let done = proc::run_watched(cmd, left)?;
+        if done.stopped {
+            return Err(crate::engine::Stopped.into());
+        }
+        if done.timed_out {
+            bail!("the planner did not finish within {}s", run.limit.as_secs());
+        }
+        if !done.success() {
+            bail!(
+                "claude exited with {:?}: {}",
+                done.code,
+                proc::tail(done.stderr.trim(), 500)
+            );
+        }
+        let out: Value =
+            serde_json::from_str(&done.stdout).context("claude did not return JSON")?;
+        if out
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            bail!(
+                "claude reported an error: {}",
+                out.get("result").unwrap_or(&Value::Null)
+            );
+        }
+        match out.get("session_id").and_then(Value::as_str) {
+            Some(id) => session = Some(id.to_string()),
+            None if session.is_none() => bail!("claude gave no session id"),
+            None => {}
+        }
+        let answer_text = match out.get("structured_output") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => out
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+        match answer(&answer_text, run.backlog, run.commit, run.max_tasks) {
+            Outcome::Rejected(reasons) => {
+                rejections += 1;
+                if rejections == MAX_REJECTIONS {
+                    return Ok(Outcome::Rejected(reasons));
+                }
+                text = format!(
+                    "Your answer was rejected, for these reasons:\n\n{}\n\nAnswer again, as one \
+                     JSON object in the same form.",
+                    reasons
+                        .iter()
+                        .map(|r| format!("- {r}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            done => return Ok(done),
+        }
     }
 }
 

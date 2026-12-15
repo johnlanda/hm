@@ -240,6 +240,23 @@ fn real_main() -> Result<ExitCode> {
         let repo = raw.get("repo").map(PathBuf::from);
         return backlog(&sub, &opts, repo.unwrap_or_else(|| PathBuf::from(".")));
     }
+    if command == "hook" {
+        let usage = "usage: hm hook planner --source <dir>";
+        let (Some(sub), Some(flag), Some(dir), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            bail!(usage);
+        };
+        if sub != "planner" || flag != "--source" {
+            bail!(usage);
+        }
+        let mut input = Vec::new();
+        // An input that cannot be read is an input that cannot be understood.
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
+        let decision = hm::agents::planner_hook_decision(&input, Path::new(&dir));
+        println!("{decision}");
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == "herdr" {
         let usage = "usage: hm herdr install [--force] [--mods-dir <dir>]";
         if args.next().is_none_or(|s| s != "install") {

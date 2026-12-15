@@ -3297,8 +3297,9 @@ fn a_cancelled_task_with_a_pull_request_gets_a_skipped_note_and_is_not_cleaned()
     s.cancel_a();
     assert!(s.work().ok);
     assert_eq!(s.state("a"), "cancelled");
-    let want =
-        format!("skipped: pull request {URL} is recorded for this task; a person runs hm clean");
+    let want = format!(
+        "skipped: pull request {URL} is recorded for this cancelled task; close it on GitHub, then clean up"
+    );
     assert_eq!(s.clean_note("a").as_deref(), Some(want.as_str()));
     let branch = git(
         &s.repo,

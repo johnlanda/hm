@@ -777,8 +777,8 @@ fn recorded_pr(dir: &Path, thread: &str) -> Option<bool> {
 /// task `key` (`task` is its entry, `plan` the plan's), if it is not, and
 /// whether the attempt has a recorded pull request (without one, `hm clean`
 /// needs `--abandon`). It is offered when the task is `merged`, or the attempt
-/// has no pull request; not for a `cancelled` task that has one, nor while a
-/// task stacked on this one is `pr_open`. `hm clean` itself asks GitHub for the
+/// has no pull request, or the task is `cancelled` (`hm clean` refuses while
+/// its pull request is open); not while a task stacked on this one is `pr_open`. `hm clean` itself asks GitHub for the
 /// pull request's state, which the queue does not.
 fn clean_refusal(
     conn: &Connection,
@@ -795,12 +795,6 @@ fn clean_refusal(
     });
     let has_pr = recorded_pr(dir, thread).unwrap_or(newest_pr);
     let state = task.map(|t| t.state.as_str());
-    if state == Some("cancelled") && task.is_some_and(|t| t.pr_url.is_some()) {
-        return (
-            Some("the task is cancelled and has a pull request".to_string()),
-            has_pr,
-        );
-    }
     let open_above = work::above(conn, plan_id, key)
         .unwrap_or_default()
         .into_iter()
@@ -810,7 +804,7 @@ fn clean_refusal(
     if let Some(up) = open_above {
         return (Some(format!("{up}, stacked on it, is pr_open")), has_pr);
     }
-    if state != Some("merged") && has_pr {
+    if !matches!(state, Some("merged" | "cancelled")) && has_pr {
         return (Some("its pull request is not merged".to_string()), has_pr);
     }
     (None, has_pr)

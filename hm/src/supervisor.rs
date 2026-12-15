@@ -990,7 +990,7 @@ impl Supervisor {
         for plan_id in plans {
             for t in work::cancelled_with_pr(&self.conn, &plan_id)? {
                 let note = format!(
-                    "skipped: pull request {} is recorded for this task; a person runs hm clean",
+                    "skipped: pull request {} is recorded for this cancelled task; close it on GitHub, then clean up",
                     t.pr_url
                 );
                 for (thread, run_dir) in &t.attempts {

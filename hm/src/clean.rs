@@ -91,6 +91,33 @@ fn remove_local(
     Ok(())
 }
 
+/// Whether the work database of the repository records `thread` as an attempt
+/// of a task whose state is `cancelled`. No database, or one without the task
+/// tables, records nothing.
+fn thread_is_cancelled(repo: &Path, thread: &str) -> Result<bool> {
+    let db = git::common_dir(repo)?.join("hm").join("work.db");
+    if !db.is_file() {
+        return Ok(false);
+    }
+    let conn = crate::queue::open_read_only(&db)?;
+    let has_tables: bool = conn.query_row(
+        "SELECT COUNT(*) = 2 FROM sqlite_master
+         WHERE type = 'table' AND name IN ('tasks', 'attempts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_tables {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t
+                       ON t.plan_id = a.plan_id AND t.key = a.key
+                       WHERE a.thread_id = ?1 AND t.state = 'cancelled')",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
 /// Remove what a merged thread left behind, or with `abandon`, what a thread
 /// with no pull request left locally. Prints one line per step.
 pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -> Result<()> {
@@ -138,7 +165,17 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
     let json: Value = serde_json::from_str(&viewed.stdout).context("gh pr view printed no JSON")?;
     let state = json["state"].as_str().unwrap_or("unknown");
     if state != "MERGED" {
-        bail!("the pull request {} is {state}, not MERGED", pr.url);
+        // A person closed the pull request of a cancelled task: the checks
+        // below are the same as for a merged one.
+        let cancelled = matches!(state, "OPEN" | "CLOSED") && thread_is_cancelled(repo, id)?;
+        match (state, cancelled) {
+            ("CLOSED", true) => {}
+            ("OPEN", true) => bail!(
+                "the pull request {} is OPEN; close it on GitHub, then run hm clean again; nothing was changed",
+                pr.url
+            ),
+            _ => bail!("the pull request {} is {state}, not MERGED", pr.url),
+        }
     }
     match json["headRefOid"].as_str() {
         Some(head) if head == pr.commit => {}

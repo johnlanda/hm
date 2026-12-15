@@ -2,7 +2,7 @@
 // shows them, with the steps only a person may take.
 //
 // The panel holds no logic of its own: it draws `hm queue --json` and runs
-// `hm` commands. Approve, Open pull request, Cancel, Stop, Continue, Hold and
+// `hm` commands. Approve, Publish, Clean up, Cancel, Stop, Continue, Hold and
 // Release are click handlers behind a dialog and nothing else. They must never become mod commands,
 // palette entries or keys: those can be run from a shell with `herdr-app do`,
 // and these steps are for a person.
@@ -10,8 +10,8 @@
 // The same file draws the dialogs: opened with props { dialog, ... }.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, TextView } from "gpui-base";
-import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay, readTextFile } from "herdr";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay } from "herdr";
 
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
@@ -49,6 +49,10 @@ function startSupervisor(folder, pane) {
 }
 
 const ACTION_LABEL = { cancel: "Cancel…", stop: "Stop…", continue: "Continue…", hold: "Hold…", release: "Release…" };
+
+function destLines(d) {
+  return `${d.repo} (remote ${d.remote}, ${d.push_url}), branch ${d.branch}`;
+}
 
 function stateColor(t, state) {
   return { running: t.working, approved: t.accent, pr_open: t.accent, merged: t.done, needs_person: t.blocked }[state] ?? t.dim;
@@ -171,10 +175,6 @@ export default class Hm extends View {
     const buttons = [];
     if (k.state === "running" && k.run_dir)
       buttons.push(this.button(t, `log-${id}`, "Log", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`] })));
-    if (k.state === "approved" && k.run_dir)
-      buttons.push(this.button(t, `pr-${id}`, "Publish…", () => this.dialogFor("pr", { key: k.key, run_dir: k.run_dir }, [720, 0.8]), true));
-    if (k.state === "merged" && k.cleaned === false && !!k.run_dir)
-      buttons.push(this.button(t, `clean-${id}`, "Clean up…", () => this.dialogFor("clean", { key: k.key, thread: k.thread, run_dir: k.run_dir }, [520, 300]), true));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
     for (const a of ["cancel", "stop", "continue"])
       if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));
@@ -203,8 +203,8 @@ export default class Hm extends View {
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
-    if (plan.approval !== "approved")
-      head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id, tasks: plan.tasks.map((k) => ({ key: k.key, title: k.title })) }, [560, 420]), true));
+    if ((plan.actions ?? []).includes("approve"))
+      head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
 
@@ -231,6 +231,10 @@ export default class Hm extends View {
       const plan = this.data.plans.find((p) => p.id === n.plan);
       const k = plan?.tasks.find((x) => x.key === n.key);
       const buttons = k ? ["cancel", "stop", "continue"].filter((a) => (n.actions ?? []).includes(a)).map((a) => this.button(t, `${a}-need-${n.id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k))) : [];
+      if ((n.actions ?? []).includes("publish") && n.run_dir)
+        buttons.push(this.button(t, `publish-need-${n.id}`, "Publish…", () => this.dialogFor("pr", { key: n.key, run_dir: n.run_dir }, [720, 520]), true));
+      if ((n.actions ?? []).includes("clean") && n.run_dir)
+        buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir, abandon: n.abandon === true }, [520, 340]), true));
       if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
         .child(div().text_color(t.foreground).child(n.text))
@@ -287,6 +291,7 @@ export default class Hm extends View {
   initDialog(cx) {
     const p = props();
     this.text = null; // what the person reads before deciding
+    this.preview = null; // the parsed preview whose digests confirm passes back
     this.result = null; // what the command said
     this.failed = false;
     this.running = false;
@@ -296,16 +301,40 @@ export default class Hm extends View {
     cx.spawn(async (cx) => {
       try {
         if (p.dialog === "pr") {
-          const r = await hm(["pr", "--run-dir", p.run_dir, "--dry-run"], p.folder);
-          this.text = r.code === 0 ? r.stdout : null;
+          const r = await hm(["pr", "--run-dir", p.run_dir, "--dry-run", "--json"], p.folder);
           if (r.code !== 0) this.fail(r);
+          else {
+            const d = JSON.parse(r.stdout);
+            this.preview = d;
+            const lines = [`Commit: ${d.commit}`];
+            if (d.destination) lines.push(`Destination: ${destLines(d.destination)}`);
+            if (d.base) lines.push(`Base: ${d.base}`);
+            if (d.scan) lines.push(`Scan: ${typeof d.scan === "string" ? d.scan : JSON.stringify(d.scan)}`);
+            lines.push("", `Title: ${d.title}`, "", d.body ?? "");
+            this.text = lines.join("\n");
+          }
         } else if (p.dialog === "approve") {
-          const config = (await readTextFile(`${p.folder}/.hm/config.yaml`)) ?? "";
-          const at = config.indexOf("\npublish:");
-          const publish = at < 0 ? "No `publish` section in .hm/config.yaml; hm will refuse." : config.slice(at + 1).trimEnd();
-          this.text = "Tasks:\n" + p.tasks.map((k) => `  ${k.key}  ${k.title ?? ""}`).join("\n") + "\n\nDestination, from .hm/config.yaml (hm prints the resolved address when it approves):\n" + publish;
+          const r = await hm(["plan", "preview", p.plan, "--repo", p.folder], p.folder);
+          if (r.code !== 0) this.fail(r);
+          else {
+            const d = JSON.parse(r.stdout);
+            this.preview = d;
+            const lines = ["Tasks:"];
+            for (const k of d.tasks) {
+              lines.push(`  ${k.key}  ${k.title ?? ""}`);
+              if ((k.needs ?? []).length) lines.push(`    needs: ${k.needs.join(", ")}`);
+              for (const l of String(k.text ?? "").split("\n")) lines.push(`    ${l}`);
+            }
+            lines.push("", "Configuration:", ...String(d.config ?? "").split("\n").map((l) => `  ${l}`));
+            lines.push("", "Destination:", `  remote: ${d.destination.remote}`, `  push_url: ${d.destination.push_url}`, `  repo: ${d.destination.repo}`, `  branch: ${d.destination.branch}`);
+            this.text = lines.join("\n");
+          }
         } else if (p.dialog === "clean") {
-          this.text = `Clean up after ${p.key}?\n\nhm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\n  the same branch on the remote\n\nThe run folder and its records are kept.`;
+          this.text = `Clean up after ${p.key}?\n\nThread: ${p.thread}\nRun folder: ${p.run_dir}\n\n`
+            + (p.abandon
+              ? `This attempt has no pull request, so hm clean will run with --abandon. It removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\nNothing is removed on the remote.`
+              : `hm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\n  the same branch on the remote`)
+            + "\n\nThe run folder and its records are kept.";
         } else if (p.dialog === "hold" || p.dialog === "release") {
           this.text = `${p.dialog === "hold" ? "Hold" : "Release"} starts in the repository ${p.folder}?\n\n`
             + (p.dialog === "hold" ? "No new task will start until you release." : "Tasks may start again.");
@@ -331,9 +360,11 @@ export default class Hm extends View {
   confirm(cx) {
     if (this.running || this.failed || this.text === null) return;
     const p = props();
-    const args = p.dialog === "pr" ? ["pr", "--run-dir", p.run_dir]
-      : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder]
-      : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir]
+    const v = this.preview;
+    if ((p.dialog === "pr" || p.dialog === "approve") && !v) return;
+    const args = p.dialog === "pr" ? ["pr", "--run-dir", p.run_dir, "--expect-repo", p.folder, "--expect-commit", v.commit, "--expect-text", v.text_hash, ...(v.destination_hash != null ? ["--expect-destination", v.destination_hash] : [])]
+      : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder, "--expect-repo", p.folder, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
+      : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir, "--expect-repo", p.folder, ...(p.abandon ? ["--abandon"] : [])]
       : p.dialog === "hold" || p.dialog === "release" ? [p.dialog, "--repo", p.folder, "--expect-repo", p.folder]
       : [p.dialog, p.plan, p.key, "--repo", p.folder, "--expect-repo", p.folder, "--expect-approval", p.approval, "--expect-attempt", String(p.attempt)];
     this.running = true;
@@ -343,7 +374,7 @@ export default class Hm extends View {
         const r = await hm(args, p.folder);
         if (r.code === 0) {
           notify({ title: `hm ${args[0] === "plan" ? "plan approve" : args[0]}`, body: r.stdout.trim(), level: "success" });
-          if (p.dialog === "continue" || p.dialog === "release") await this.startIfNeeded(p);
+          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
           return closeOverlay(p.overlay);
         }
         this.fail(r);
@@ -371,9 +402,7 @@ export default class Hm extends View {
     const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
-    const content = p.dialog === "pr" && !this.failed && this.text
-      ? TextView.markdown("hm-pr-text", "```\n" + this.text.split("\n## Task")[0].trimEnd() + "\n```\n\n## Task" + (this.text.split("\n## Task").slice(1).join("\n## Task")))
-      : v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(14).child(line)));
+    const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(14).child(line)));
     return v_flex().id("hm-dialog").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;

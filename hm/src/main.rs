@@ -33,6 +33,19 @@ USAGE
       ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
       replace a different panel unless --force is given.
 
+  hm plan --goal <file> [--repo <path>]
+  hm plan --goal-text <text> [--repo <path>]
+      Give one goal (at most 8192 bytes of UTF-8 Markdown, with at most one
+      `Backlog: 21, 24` line naming open backlog entries) to the planner. It
+      fetches the `publish` branch, reads that one commit and stores the plan
+      it writes as the next hm/plans/p<n> with the goal as goal.md. Exactly
+      one of the two options is given. Prints the id as soon as the plan is
+      stored, then one line per task as `hm plan check` does, then, if any,
+      one line of the goal's backlog numbers that no task names; exits 0.
+      Questions are printed one per line and exit 2; a refusal, a failure,
+      a timeout or three rejected answers print a reason and exit 1, and
+      store nothing. Nothing is approved and nothing starts.
+
   hm plan check  <file> [--repo <path>]
   hm plan import <file> [--repo <path>]
       Validate a plan file (check prints one line per task); import also
@@ -208,7 +221,7 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<ExitCode> {
     // Not `std::env::args()`, which panics on a byte that is not UTF-8.
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let Some(command) = args.next() else {
         print!("{USAGE}");
         return Ok(ExitCode::from(1));
@@ -279,6 +292,57 @@ fn real_main() -> Result<ExitCode> {
             None => home()?.join(".config/herdr-app/mods"),
         };
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
+    }
+    if command == "plan"
+        && args
+            .peek()
+            .is_some_and(|a| a.to_string_lossy().starts_with("--"))
+    {
+        const GOAL_USAGE: &str = "usage: hm plan --goal <file> [--repo <path>] or \
+             hm plan --goal-text <text> [--repo <path>]";
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo", "goal"])?;
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "goal" | "goal-text" | "repo"))
+        {
+            bail!("--{name} is not an option of `hm plan`; {GOAL_USAGE}");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let bytes = match (raw.get("goal"), raw.get("goal-text")) {
+            (Some(file), None) => fs::read(file).map_err(|e| anyhow!("{file:?}: {e}"))?,
+            (None, Some(text)) => text.as_encoded_bytes().to_vec(),
+            _ => bail!(GOAL_USAGE),
+        };
+        let planned = hm::planner::plan_goal(&bytes, &repo, None, |id| {
+            use std::io::Write;
+            println!("{id}");
+            let _ = std::io::stdout().flush();
+        })?;
+        return Ok(match planned {
+            hm::planner::Planned::Stored {
+                summary, unnamed, ..
+            } => {
+                print!("{summary}");
+                if !unnamed.is_empty() {
+                    let list: Vec<String> = unnamed.iter().map(u32::to_string).collect();
+                    println!("backlog entries no task names: {}", list.join(", "));
+                }
+                ExitCode::SUCCESS
+            }
+            hm::planner::Planned::Questions(questions) => {
+                for q in questions {
+                    println!("{q}");
+                }
+                ExitCode::from(2)
+            }
+            hm::planner::Planned::Rejected(reasons) => {
+                for r in reasons {
+                    eprintln!("hm: {r}");
+                }
+                ExitCode::from(1)
+            }
+        });
     }
     if command == "plan" {
         const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview <id> or \

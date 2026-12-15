@@ -242,3 +242,291 @@ fn the_prompt_holds_what_g7_lists() {
         assert!(p.contains(needle), "{needle}");
     }
 }
+
+/// `hm plan --goal` through the binary, with a scripted `claude` and a local
+/// bare repository as the destination.
+mod command {
+    use super::{reply, task};
+    use crate::common::TempDir;
+    use hm::backlog::{Backlog, Closing, Filer, NewEntry, Severity};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct Env {
+        root: TempDir,
+        repo: PathBuf,
+        tip: String,
+    }
+
+    impl Env {
+        /// A repository whose `origin` is a bare repository holding `main`,
+        /// with `hm/docs/writing-tasks.md`, and a scripted `claude` that
+        /// prints `answer<n>` for call `n`.
+        fn new(label: &str, publish: bool, answers: &[String]) -> Env {
+            let root = TempDir::new(label);
+            let repo = root.0.join("repo");
+            let bare = root.0.join("remote.git");
+            std::fs::create_dir_all(repo.join("hm/docs")).unwrap();
+            git(&root.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+            git(&repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("hm/docs/writing-tasks.md"), "Write well.\n").unwrap();
+            std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "-m", "first"]);
+            git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            git(&repo, &["push", "-q", "origin", "main"]);
+            // The checkout moves on, so the fetched commit is the bare one.
+            let tip = git(&repo, &["rev-parse", "HEAD"]);
+            std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "-m", "second"]);
+            let bin = root.0.join("bin");
+            let state = root.0.join("state");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&state).unwrap();
+            for (i, a) in answers.iter().enumerate() {
+                std::fs::write(state.join(format!("answer{}", i + 1)), a).unwrap();
+            }
+            let claude = bin.join("claude");
+            std::fs::write(
+                &claude,
+                format!(
+                    "#!/bin/sh\nd='{}'\nn=$(cat \"$d/n\" 2>/dev/null || echo 0)\nn=$((n+1))\n\
+                     echo $n > \"$d/n\"\ncat \"$d/answer$n\"\n",
+                    state.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env = Env { root, repo, tip };
+            let mut init = vec!["init", "--gate", "true"];
+            if publish {
+                init.extend(["--publish-repo", "org/repo"]);
+            }
+            let o = env.hm(&init, &[]);
+            assert!(o.status.success(), "{o:?}");
+            env
+        }
+
+        fn hm(&self, args: &[&str], extra: &[&str]) -> Output {
+            let path = format!(
+                "{}:{}",
+                self.root.0.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+            cmd.args(args)
+                .args(extra)
+                .arg("--repo")
+                .arg(&self.repo)
+                .env("PATH", path)
+                .env("HOME", self.root.0.join("home"));
+            cmd.output().unwrap()
+        }
+
+        fn plan(&self, extra: &[&str]) -> Output {
+            self.hm(&["plan"], extra)
+        }
+
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(self.root.0.join("state/n"))
+                .map(|s| s.trim().parse().unwrap())
+                .unwrap_or(0)
+        }
+
+        fn plans(&self) -> PathBuf {
+            self.repo.join(".git/hm/plans")
+        }
+
+        fn stored(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(self.plans())
+                .map(|d| {
+                    d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        }
+
+        /// What is left under `planning/` of the run root, other than the
+        /// lock that serialises making folders.
+        fn left_in_planning(&self) -> Vec<String> {
+            let mut left = Vec::new();
+            let runs = self.root.0.join("home/.hm-runs");
+            for run in std::fs::read_dir(&runs).into_iter().flatten() {
+                let planning = run.unwrap().path().join("planning");
+                for e in std::fs::read_dir(planning).into_iter().flatten() {
+                    let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                    if name != "setup.lock" {
+                        left.push(name);
+                    }
+                }
+            }
+            left
+        }
+
+        fn file_backlog(&self, closed: bool) -> u32 {
+            let mut b = Backlog::open(&self.repo).unwrap();
+            let id = b
+                .file(&NewEntry {
+                    title: "An entry".into(),
+                    detail: "Its detail.".into(),
+                    severity: Severity::Minor,
+                    filed_by: Filer::Reviewer,
+                    source_run: None,
+                    source_key: None,
+                    commit: None,
+                    created: 1,
+                })
+                .unwrap();
+            if closed {
+                b.close(id, Closing::Done, None, 2).unwrap();
+            }
+            id as u32
+        }
+    }
+
+    fn out(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn err(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    }
+
+    fn tasks(ts: &[String]) -> String {
+        reply("s1", &format!(r#"{{"tasks":[{}]}}"#, ts.join(",")))
+    }
+
+    #[test]
+    fn a_plan_is_stored_as_the_next_id() {
+        let env = Env::new("cmd-plan", true, &[tasks(&[task("a", "1")])]);
+        assert_eq!(env.file_backlog(false), 1);
+        assert_eq!(env.file_backlog(false), 2);
+        // An earlier plan: the new one is the next number.
+        std::fs::create_dir_all(env.plans().join("p1")).unwrap();
+        let goal = "Do the thing.\nBacklog: 1, 2\n";
+        let o = env.plan(&["--goal-text", goal]);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            out(&o),
+            "p2\na  T a\nbacklog entries no task names: 2\n",
+            "{}",
+            err(&o)
+        );
+        assert_eq!(
+            std::fs::read(env.plans().join("p2/goal.md")).unwrap(),
+            goal.as_bytes()
+        );
+        let yaml = std::fs::read_to_string(env.plans().join("p2/plan.yaml")).unwrap();
+        assert!(yaml.contains(&format!("planned_at: {}", env.tip)), "{yaml}");
+        assert_eq!(env.stored(), ["p1", "p2"]);
+        assert!(env.left_in_planning().is_empty());
+    }
+
+    #[test]
+    fn a_goal_file_is_read_as_given() {
+        let env = Env::new("cmd-file", true, &[tasks(&[task("a", "")])]);
+        let file = env.root.0.join("goal.md");
+        std::fs::write(&file, "Plain goal\r\nno newline at the end").unwrap();
+        let o = env.plan(&["--goal", file.to_str().unwrap()]);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(out(&o), "p1\na  T a\n");
+        assert_eq!(
+            std::fs::read(env.plans().join("p1/goal.md")).unwrap(),
+            b"Plain goal\r\nno newline at the end"
+        );
+        assert!(env.left_in_planning().is_empty());
+    }
+
+    #[test]
+    fn questions_exit_2_and_store_nothing() {
+        let q = reply("s1", r#"{"questions":["Which file?","Why now?"]}"#);
+        let env = Env::new("cmd-questions", true, &[q]);
+        let o = env.plan(&["--goal-text", "Vague."]);
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        assert_eq!(out(&o), "Which file?\nWhy now?\n");
+        assert!(env.stored().is_empty());
+        assert!(env.left_in_planning().is_empty());
+    }
+
+    #[test]
+    fn three_rejections_exit_1_and_store_nothing() {
+        let bad = reply("s1", r#"{"questions":[]}"#);
+        let env = Env::new("cmd-rejected", true, &[bad.clone(), bad.clone(), bad]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(out(&o).is_empty());
+        assert!(
+            err(&o).contains("questions must not be empty"),
+            "{}",
+            err(&o)
+        );
+        assert_eq!(env.calls(), 3);
+        assert!(env.stored().is_empty());
+        assert!(env.left_in_planning().is_empty());
+    }
+
+    #[test]
+    fn a_failing_planner_exits_1_and_leaves_no_folder() {
+        let env = Env::new("cmd-fail", true, &[]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(env.stored().is_empty());
+        assert!(env.left_in_planning().is_empty());
+    }
+
+    #[test]
+    fn a_closed_entry_is_refused_before_claude_runs() {
+        let env = Env::new("cmd-closed", true, &[tasks(&[task("a", "")])]);
+        assert_eq!(env.file_backlog(true), 1);
+        let o = env.plan(&["--goal-text", "Goal.\nBacklog: 1"]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("closed"), "{}", err(&o));
+        assert_eq!(env.calls(), 0);
+        assert!(env.stored().is_empty());
+    }
+
+    #[test]
+    fn a_configuration_without_publish_is_refused() {
+        let env = Env::new("cmd-nopublish", false, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("publish"), "{}", err(&o));
+        assert_eq!(env.calls(), 0);
+        assert!(env.stored().is_empty());
+    }
+
+    #[test]
+    fn exactly_one_goal_option() {
+        let env = Env::new("cmd-both", true, &[tasks(&[task("a", "")])]);
+        let file = env.root.0.join("goal.md");
+        std::fs::write(&file, "Goal.").unwrap();
+        let o = env.plan(&["--goal", file.to_str().unwrap(), "--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("usage"), "{}", err(&o));
+        let o = env.plan(&[]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("usage"), "{}", err(&o));
+        assert_eq!(env.calls(), 0);
+        assert!(env.stored().is_empty());
+    }
+}

@@ -2310,7 +2310,7 @@ fn check_run_folder(
 
 /// The run root when `--run-root` is not given: `~/.hm-runs/<repository
 /// hash>`, so two repositories never share a run folder.
-fn default_run_root(repo: &Path) -> Result<PathBuf> {
+pub fn default_run_root(repo: &Path) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
     let common = git::common_dir(repo)?;
     let hash = git::hash_bytes(repo, common.as_os_str().as_encoded_bytes())?;

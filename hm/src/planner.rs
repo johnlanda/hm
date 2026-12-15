@@ -9,10 +9,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::backlog::Backlog;
 use crate::plan::{self, Task};
 use crate::{agents, proc};
 
@@ -415,6 +416,103 @@ pub fn run(run: &Run) -> Result<Outcome> {
                 );
             }
             done => return Ok(done),
+        }
+    }
+}
+
+/// What `plan_goal` decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Planned {
+    /// A plan was stored under this id. `unnamed` holds the goal's backlog
+    /// numbers that no task names.
+    Stored {
+        id: String,
+        summary: String,
+        unnamed: Vec<u32>,
+    },
+    Questions(Vec<String>),
+    Rejected(Vec<String>),
+}
+
+/// `hm plan --goal` (rules G3, G4, G10 and G11): check the goal, fetch the
+/// destination's branch, run the planner on that one commit and store its
+/// plan. `on_stored` is called with the id as soon as the plan is stored. The
+/// planning folder is gone when this returns, however it returns.
+pub fn plan_goal(
+    goal_bytes: &[u8],
+    repo: &Path,
+    path: Option<&OsStr>,
+    on_stored: impl FnOnce(&str),
+) -> Result<Planned> {
+    let goal = crate::goal::read(goal_bytes).map_err(|e| anyhow!(e))?;
+    let numbers = goal.backlog.clone().unwrap_or_default();
+    let mut items = Vec::new();
+    if !numbers.is_empty() {
+        let backlog = Backlog::open(repo)?;
+        crate::goal::check_entries(&numbers, &backlog).map_err(|e| anyhow!(e))?;
+        for &n in &numbers {
+            let e = backlog
+                .get(i64::from(n))?
+                .with_context(|| format!("backlog entry {n} does not exist"))?;
+            items.push(BacklogItem {
+                number: n,
+                title: e.title,
+                detail: e.detail,
+            });
+        }
+    }
+    let config = crate::config::load(repo)?.ok_or_else(|| {
+        anyhow!(
+            "{}: no configuration",
+            crate::config::path_in(repo).display()
+        )
+    })?;
+    let publish = config
+        .publish
+        .as_ref()
+        .ok_or_else(|| anyhow!("the configuration has no `publish`; `hm plan --goal` needs it"))?;
+    let destination = crate::approval::resolve(repo, publish)?;
+    let commit = crate::git::fetch_destination(repo, &destination.push_url, &destination.branch)?;
+    let writing = {
+        let files = crate::git::tracked_files(repo, &commit)?;
+        let (_, oid) = files
+            .iter()
+            .find(|(p, _)| p.as_slice() == b"hm/docs/writing-tasks.md")
+            .ok_or_else(|| anyhow!("commit {commit} has no hm/docs/writing-tasks.md"))?;
+        String::from_utf8(crate::git::blob_bytes(repo, oid)?)
+            .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8"))?
+    };
+    let run_root = crate::supervisor::default_run_root(repo)?;
+    let folder = crate::planning::make(&run_root, repo, &commit)?;
+    let prompt = prompt(&goal.text, &items, &writing, config.work.max_tasks);
+    let result = run(&Run {
+        path,
+        dir: folder.dir(),
+        model: config.plan.model.as_deref(),
+        prompt: &prompt,
+        backlog: &numbers,
+        commit: &commit,
+        max_tasks: config.work.max_tasks,
+        limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
+    });
+    folder.remove()?;
+    match result? {
+        Outcome::Questions(q) => Ok(Planned::Questions(q)),
+        Outcome::Rejected(r) => Ok(Planned::Rejected(r)),
+        Outcome::Plan(bytes) => {
+            let parsed = plan::parse(&bytes, "plan.yaml", config.work.max_tasks)?;
+            let id = plan::store_in(repo, &bytes, Some(goal.text.as_bytes()))?;
+            on_stored(&id);
+            let unnamed = numbers
+                .iter()
+                .copied()
+                .filter(|n| !parsed.tasks.iter().any(|t| t.backlog.contains(n)))
+                .collect();
+            Ok(Planned::Stored {
+                id,
+                summary: plan::summary(&parsed),
+                unnamed,
+            })
         }
     }
 }

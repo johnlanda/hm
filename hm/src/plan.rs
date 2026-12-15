@@ -285,12 +285,18 @@ pub fn import(file: &Path, repo: &Path) -> Result<String> {
         Some(g) => Some(fs::read(g).map_err(|e| anyhow!("{}: {e}", g.display()))?),
         None => None,
     };
+    store_in(repo, &bytes, goal_bytes.as_deref())
+}
+
+/// Store a plan as the next `p<n>` of the repository containing `repo`,
+/// making `hm/plans` when it is missing; returns `p<n>`.
+pub fn store_in(repo: &Path, plan_yaml: &[u8], goal: Option<&[u8]>) -> Result<String> {
     let plans = plans_dir(repo)?;
     crate::private::create_dir_all(&plans)?;
     if let Some(hm_dir) = plans.parent() {
         fs::set_permissions(hm_dir, fs::Permissions::from_mode(0o700))?;
     }
-    store(&plans, &bytes, goal_bytes.as_deref())
+    store(&plans, plan_yaml, goal)
 }
 
 /// Store a plan: write `plan.yaml` (and `goal.md`, when given) into a new

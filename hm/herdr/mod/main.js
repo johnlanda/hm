@@ -16,6 +16,8 @@ import { exec, home, checking, focused, panes, theme, run, props, notify, openOv
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
 const DONE_KEY = "hm.command-done"; // the dialog publishes here after a command succeeds
+const STARTED_KEY = "hm.supervisor-started"; // startSupervisor publishes here the time until which every poll reads the queue
+const STARTED_WINDOW_MS = 10000;
 const NEWER_HM = "this panel needs a newer hm";
 
 // `hm` as the person's shell finds it, else where the build installs it.
@@ -46,6 +48,7 @@ function terminalPane(folder) {
 
 // Splits a pane running the supervisor for the whole repository.
 function startSupervisor(folder, pane) {
+  setShared(STARTED_KEY, String(Date.now() + STARTED_WINDOW_MS));
   run("pane.split", { direction: "down", pane, argv: [program, "work", "--repo", folder, "--watch"] });
 }
 
@@ -108,7 +111,9 @@ export default class Hm extends View {
       // started before the command, so a new one follows when it ends.
       const told = done !== this.seenDone && !this.busy;
       if (told) this.seenDone = done;
-      if (told || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
+      // Until the time startSupervisor recorded, every poll reads the queue.
+      const soon = Date.now() < Number(shared(STARTED_KEY));
+      if (told || soon || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
     }
   }
 

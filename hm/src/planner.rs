@@ -263,7 +263,8 @@ pub fn answer_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "oneOf": [{ "required": ["tasks"] }, { "required": ["questions"] }],
+        "minProperties": 1,
+        "maxProperties": 1,
         "properties": {
             "tasks": {
                 "type": "array",

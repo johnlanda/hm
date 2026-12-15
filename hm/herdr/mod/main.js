@@ -96,7 +96,7 @@ export default class Hm extends View {
       this.seenStarted = started;
       this.startedPolls = STARTED_POLLS;
     }
-    // The window counts reads that start (in refresh), so a poll that only
+    // The window counts reads a poll starts (in refresh), so a poll that only
     // resolves a directory, or finds a read running, leaves it pending.
     const soon = this.startedPolls > 0;
     const cwd = focusedFolder();
@@ -121,14 +121,16 @@ export default class Hm extends View {
       // started before the command, so a new one follows when it ends.
       const told = done !== this.seenDone && !this.busy;
       if (told) this.seenDone = done;
-      if (told || soon || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
+      if (told || soon || this.ticks % REFRESH_EVERY === 0) this.refresh(cx, soon);
     }
   }
 
-  refresh(cx) {
+  // `fromPoll`: a poll started this read, so it counts toward the window
+  // after a supervisor start. The Refresh button's reads do not.
+  refresh(cx, fromPoll = false) {
     if (this.busy || !this.folder) return cx.notify();
     this.busy = true;
-    if (this.startedPolls > 0) this.startedPolls -= 1;
+    if (fromPoll && this.startedPolls > 0) this.startedPolls -= 1;
     const folder = this.folder;
     cx.spawn(async (cx) => {
       try {

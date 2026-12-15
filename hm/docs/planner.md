@@ -1,0 +1,350 @@
+# The planner, the plan review and the session hook: specification
+
+Status: draft for review, fourth revision. Nothing here is built yet.
+
+## Summary
+
+Today a plan is written by the session agent by hand, checked only for
+form, and read by nobody but the person before approval. The session agent
+is free to run any command, so "only a person approves" is a rule it
+follows, not one that is enforced.
+
+This document adds three things:
+
+- `hm plan --goal <file>` turns a goal into a stored plan. A headless
+  planner that may read one commit of the repository writes the tasks.
+- A reviewer reads each plan before approval. Its findings are shown with
+  the plan and never block approval.
+- A hook holds the session to a fixed list of commands, which becomes
+  possible once the session no longer has to read code and write plans.
+
+`hm` stays the only thing that decides. The planner and the plan reviewer
+are called by `hm` at fixed points, answer in a schema, and produce
+something a person approves.
+
+**What this replaces.** `orchestrator-design.md` gives the planner no
+tools and lists the session's commands as `hm log` and `hm work <id>`
+among others; `automation-plan.md` asks for a plan review without tools.
+Both give the session one goal file it may write. Parts 2, 3 and 5 here
+replace those passages: the planner and the plan reviewer read the
+repository, the table in G20 is the session's whole list, and the session
+writes no file at all (G3).
+
+## Part 1. The goal
+
+G1. A goal is UTF-8 Markdown of at most 8192 bytes: what the person wants,
+    in their words, and what was agreed with the session. `hm` treats all
+    of it as prose except the line of G2.
+
+G2. A goal may have one line of the form `Backlog: 21, 24`: the word, a
+    colon, a space, then whole numbers from 1 to 4294967295 in decimal,
+    separated by a comma and a space. It names backlog entries. `hm`
+    refuses the goal, before the planner runs, when two lines start with
+    `Backlog:`, when a line starts with `Backlog:` and is not of that
+    form, when two numbers are equal, or when an entry does not exist or
+    is closed.
+
+G3. A goal is given in one of two ways: `--goal <file>`, for a person, or
+    `--goal-text <text>`, where the goal is one argument of the command.
+    The session uses the second, so it never writes a file and there is no
+    goals folder. Exactly one of the two is given.
+
+## Part 2. `hm plan --goal <file> | --goal-text <text> [--repo <path>]`
+
+G4. **One snapshot.** `--repo` names the worktree whose repository and
+    effective configuration are used (default: the current folder), as
+    for `hm plan import`. `hm` reads the goal's bytes once and that
+    configuration once. It resolves
+    the publish destination as `hm work` does and fetches the destination
+    branch from the push URL, as `hm work` does before a start. That one
+    commit is used for everything below: what the planner reads,
+    `writing-tasks.md`, and `planned_at`. A configuration without
+    `publish`, a fetch that fails, or a commit without
+    `hm/docs/writing-tasks.md` ends the run with exit 1 before the planner
+    is called. No file of the person's checkout is given to the planner.
+
+G5. **Where the planner reads.** `hm` makes a new folder under
+    `planning/` in the run root and, inside it, a folder `source/` that
+    holds the tracked regular files of that commit with exactly the bytes
+    of their blobs. No `export-ignore` or `export-subst` attribute is
+    applied, a tracked link is not written, and there is no Git metadata.
+    The lock file and the agent's support files are beside `source/`, not
+    in it. `hm` removes the whole folder when it ends, normally or on an
+    error it handles.
+
+    Each such folder has a lock file its process holds. One lock,
+    `planning/setup.lock`, is held while a folder is made and its own lock
+    taken, and while abandoned folders are removed: a later
+    `hm plan --goal` or `hm plan review` takes it and removes every folder
+    in `planning/` whose lock is not held. Thread run folders are
+    elsewhere and are never touched by this.
+
+G6. **What the planner may do.** It is Claude, headless, started in
+    `source/` and allowed only Claude Code's `Read`, `Grep` and `Glob`
+    tools. `hm` writes its settings and a hook with this profile and not
+    the builder's: every other tool is refused, and so is a `Read`, `Grep`
+    or `Glob` whose path, with links resolved, is outside `source/`. Since
+    `source/` holds no link, a search inside it returns only tracked
+    content of the one commit. "No network" means the agent's tools; the
+    model is still called.
+
+G7. **What it is given**, as fixed text put together by `hm`: the goal;
+    the number, title and detail of each backlog entry the goal names;
+    `hm/docs/writing-tasks.md` at the commit; and the plan format with its
+    limits (`work.max_tasks`, 72 bytes for a title, 6144 bytes for a
+    rendered task).
+
+G8. **What it answers.** One JSON object with exactly one of:
+
+    - `"tasks"`: a list of one or more tasks, each with the fields of a
+      plan task (`key`, `title`, `why`, `change`, `limits`, `done_when`,
+      `paths`, and optionally `needs` and `backlog`); or
+    - `"questions"`: a list of one to five strings, each with some text
+      that is not white space and no line break, when the goal does not
+      say enough to write tasks a reviewer could check.
+
+G9. **Validation.** `hm` writes the plan file itself from `tasks`: it sets
+    `version`, `planned_at` and `goal: goal.md`, and applies every check
+    `hm plan check` makes. Two more checks apply to a planner's answer:
+
+    - a task names only backlog entries the goal names;
+    - a backlog entry is named by at most one task (a merged task closes
+      the entries it names, which would stop a second task from starting).
+
+    An answer that is not JSON, has both keys or neither, or fails a check
+    is a rejection: it is sent back with the reasons. After the third
+    rejection the run ends. The planner process failing or timing out is
+    not a rejection and ends the run at once. `paths` is not checked
+    against the commit: it stays advisory.
+
+G10. **Storing.** `hm` writes `plan.yaml` and `goal.md` (the bytes read in
+     G4) into a folder inside `hm/plans/` whose name starts with a dot,
+     then renames it to the next free `p<n>`. A rename that finds the name
+     taken tries the next number. `hm queue` and every reader of plans
+     ignore names that are not `p<n>`. `hm plan import` stores this way
+     too. The plan is stored when the rename succeeds; `hm` prints the id
+     at that moment, before the review of Part 3 starts.
+
+G11. **Outcomes.**
+
+     | Outcome | Stored | Printed | Exit |
+     |---|---|---|---|
+     | A valid plan | the plan and `goal.md` | the id, the summary, the backlog entries of the goal that no task names, then the review's outcome | 0 |
+     | Questions | nothing | the questions, one per line | 2 |
+     | Three rejections | nothing | the reasons of the last one | 1 |
+     | The planner failed or ran out of time, or G4 failed | nothing | why | 1 |
+
+     Nothing is approved and nothing starts. A plan from the planner is an
+     imported plan like any other. Two runs at once are allowed; each
+     stores its own plan.
+
+G12. **Time.** `plan.minutes` (default 15) is one limit for the planner,
+     shared by its retries and counted from the first call. Fetching and
+     writing the folder are not counted.
+
+## Part 3. The plan review
+
+G13. `hm plan review <plan id> [--repo <path>]` runs a reviewer on a
+     stored plan: Codex, headless, with `--sandbox read-only` as the task
+     reviewer has, and `--skip-git-repo-check` because it is started in
+     the `source/` of a folder made as in G5, which is not a repository. `hm plan --goal`
+     runs it after storing a plan; a person or the session may run it for
+     any stored plan.
+
+G14. **What is reviewed.** The commit is the plan's `planned_at`. Only
+     when the plan has no `planned_at` is the destination tip fetched,
+     once, as in G4, and used instead. The reviewer is given the stored
+     `plan.yaml`, the goal, and `hm/docs/writing-tasks.md` at that commit.
+
+     Whether a plan has a goal is what its `plan.yaml` declares. Without
+     `goal: goal.md`, a `goal.md` left in the folder is ignored
+     everywhere: in the review, in the key and in the preview. With it,
+     the file is read once and the same bytes are given to the reviewer
+     and used for the key.
+
+     The review's key is a hash of the plan's bytes and of the goal: its
+     bytes, or one fixed marker when the plan declares no goal, or another
+     when it declares one and the file is missing. The commit is not part
+     of the key.
+
+G15. **What it answers.** `{"findings": [...]}`, each finding with `task`
+     (a key of the plan, or null for the plan as a whole), `severity`
+     (`blocking` or `minor`) and `text`. An empty list is a completed
+     review that found nothing. A `task` that is not a key of the plan
+     makes the answer invalid. It is asked for what a person approving
+     cannot easily see: a task that asks for something the code makes
+     impossible, two tasks that change the same thing, a `done_when` that
+     cannot be checked, a limit the task does not state.
+
+G16. **Storing.** One record per key, in the plan's folder, in a file
+     named by the key, written to a temporary name and renamed, so a later
+     review of the same plan and goal replaces an earlier one. It holds
+     the commit (or null when none was resolved), the time, and either the
+     findings or `did not run` with a reason: a time-out, Codex missing,
+     an invalid answer, a `planned_at` that names no commit of the
+     repository, a fetch that failed, or a declared goal that is missing.
+     `plan.review_minutes` (default 10) limits one review.
+
+G17. **Advisory.** A review never changes what `hm plan approve` accepts.
+     `hm plan review` exits 0 when a review completed, with or without
+     findings, and 1 when it did not run. `hm plan --goal` exits 0 once
+     the plan is stored, whatever the review did, and if the record itself
+     cannot be written it says so after the id.
+
+G18. **Preview.** `hm plan preview <id>` adds three members to its JSON.
+     None of them is part of a hash the person confirms; the existing
+     checks of repository, plan, configuration and destination stay as
+     they are.
+
+     - `goal`: the declared goal's text, or null when the plan declares
+       none, the file is missing or it is not UTF-8.
+     - `backlog`: when exactly one line of the goal starts with
+       `Backlog:` and that line passes every check of G2 on form, range
+       and repeated numbers, one object per number on it; in every other
+       case one per distinct number the tasks name. Titles and `open` are
+       read after the numbers are chosen, so a closed entry stays in the
+       list. Each has `id`, `title` (null when the entry cannot be
+       read), `open` (true, false or null) and `tasks` (the keys of the
+       tasks that name it, possibly none; a hand-written plan may name one
+       entry in two tasks).
+     - `review`: `{"state": "none"}` when no record has the current key;
+       `{"state": "did not run", "reason": ...}` for such a record, or
+       when the record with that key cannot be read;
+       `{"state": "done", "commit": ..., "findings": [...]}` otherwise.
+
+     Nothing about these three members makes the preview fail. A plan or
+     goal that was edited has another key, so it has no review.
+
+## Part 4. The panel
+
+G19. The Approve dialog shows, above the tasks and marked as context: the
+     goal; the backlog entries with their titles, and which have no task;
+     and the review (findings, blocking first; or none; or that it did not
+     run and why). Nothing in the dialog is disabled by them. The panel
+     does not start the planner and shows no goal that has no plan.
+
+## Part 5. The session and its hook
+
+G20. `hm hook pre-tool --repo <dir>` is run by Claude Code before every
+     tool call of the session, with the call as JSON on its input. It
+     answers in the form Claude Code defines for this hook: a decision of
+     `allow` or `deny` with one line of reason. Anything it cannot read
+     as a known tool with the expected fields is denied.
+
+     It allows Claude Code's `Read`, `Grep` and `Glob` tools, and a `Bash`
+     call whose command passes both of these checks, in this order:
+
+     1. Split into words as a shell would, with quotes honoured, it is one
+        simple command: no operator, substitution, expansion or
+        redirection anywhere outside single quotes.
+     2. Its words are one of the forms below, or are equal, word for word,
+        to an entry of `session.allow`.
+
+     In the table `hm` stands for the absolute path of the executable
+     recorded at installation; a bare `hm` is denied, since the shell
+     might find another program. `<repo>` must resolve into `<dir>`'s
+     repository and `<run>` into its run root. No other argument is
+     accepted.
+
+     | Form |
+     |---|
+     | `hm plan --goal-text <text> --repo <repo>` |
+     | `hm plan check <file> --repo <repo>` |
+     | `hm plan import <file> --repo <repo>` |
+     | `hm plan render <plan id> <key> --repo <repo>` |
+     | `hm plan preview <plan id> --repo <repo>` |
+     | `hm plan review <plan id> --repo <repo>` |
+     | `hm queue --repo <repo>`, optionally `--json` |
+     | `hm work --repo <repo>`, optionally `--watch` |
+     | `hm status --run-dir <run>` |
+     | `hm notice --run-dir <run>` |
+     | `hm pr --run-dir <run> --dry-run`, optionally `--json` |
+     | `hm backlog list --repo <repo>` |
+     | `hm backlog show --repo <repo> --id <n>` |
+     | `hm backlog add --repo <repo> --severity <word> --title <text> --detail <text>` |
+
+     Everything else is denied, including every tool that writes a file.
+     A command whose first word is that executable, or whose first word's
+     last path component is `hm`, and that is not in the table is denied
+     even if `session.allow` lists it, so no configuration can allow
+     `hm plan approve`, `hm cancel`, `hm stop`, `hm continue`, `hm hold`,
+     `hm release`, `hm clean` or `hm pr` without `--dry-run`.
+
+G21. **Configuration.** `.hm/config.yaml` gains two optional blocks:
+
+     - `plan`: `model` (text; absent means the builder's default),
+       `reviewer_model` (text; absent means `thread.reviewer_model`),
+       `minutes` and `review_minutes` (whole numbers from 1 to 120).
+     - `session`: `allow`, a list of commands, each a list of words.
+
+     Neither block is part of the configuration text that an approval
+     hashes, so adding or changing them invalidates no approval, and a
+     configuration without them renders byte for byte as today.
+
+G22. **Installation.** `hm session install [--repo <dir>]`, which a person
+     runs:
+
+     - records the absolute path of the `hm` executable that is running,
+       and prints it;
+     - adds two entries to `.claude/settings.local.json` in the folder
+       `<dir>` names: the hook of G20 for every tool, and a session-start
+       hook that runs `hm queue --repo <dir>`. Both name that executable
+       and `<dir>` by absolute path, given as the entry's `command` and
+       `args`, so no shell splits a path with a space. The first entry has
+       `"onFailure": "block"` and a `timeout` of 30 seconds, so a hook
+       that cannot start, fails, times out or prints something invalid
+       refuses the call. That field needs Claude Code 2.1.295 or later;
+       `hm session install` refuses to install when `claude --version`
+       reports an older one.
+
+     It changes only its own two entries, keeps everything else in the
+     file, writes through a temporary file and a rename, and may be run
+     again without adding a second copy. A settings file that is not
+     valid JSON is left alone and the command fails. `hm session remove`
+     takes out exactly those two entries, by the same rules.
+
+G23. **What this guarantees and what it does not.** A session that loads
+     those settings (one started in that folder, or forked from one that
+     was) cannot run a person-only `hm` command as a tool call, alone or
+     inside a compound command. A session started in another folder or
+     another worktree is not covered. Builders are not affected: they run
+     in their own worktrees with the settings `hm` writes for them.
+
+     Three limits remain, and they are stated, not closed:
+
+     - `session.allow` is the person's own trust. A command listed there
+       can do whatever its program does; a command that rebuilds the
+       executable the hook names changes the hook.
+     - The gate runs a builder's code as the person.
+     - The person can remove the hook. It guards against a mistake by the
+       agent, not against the person.
+
+## Not in this document
+
+- Amendments: asking the planner for smaller tasks when a task stalls at
+  the round cap. That follows once the planner has written real plans.
+- Telling a person which unfinished plans touch the same files. The
+  supervisor's overlap rule already keeps two such tasks from running at
+  once.
+- Sending the review's findings back to the planner for a revision.
+- Making the review a condition of approval.
+- Starting the planner from the panel.
+- Limiting what the plan reviewer can read beyond Codex's read-only
+  sandbox, which is what the task reviewer has today.
+
+## Build order
+
+1. `hm plan --goal`: the goal, the planner, validation, questions, the
+   backlog line and storing (G1 to G12, and `plan.model` and
+   `plan.minutes` of G21). The session passes the goal with
+   `--goal-text` from the start.
+2. The plan review and the three new members of the preview (G13 to G18).
+3. The panel's Approve dialog (G19). This changes
+   `hm/herdr/mod/main.js`, so a person tries it in Herdr before it is
+   merged.
+4. The hook and its installation (G20, `session` of G21, G22, G23). A
+   person checks once, in a real session, that a call is refused while
+   the recorded executable is missing; the gate cannot run Claude Code.
+
+Slices 1, 2 and 4 are plans for `hm work`. Until slice 4 is merged the
+session goes on working as it does today.

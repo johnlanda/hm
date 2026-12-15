@@ -623,6 +623,240 @@ impl Reviewer for CodexReviewer {
     }
 }
 
+// ----------------------------------------------------------- planner hook
+
+fn hook_answer(decision: &str, reason: &str) -> Value {
+    json!({ "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": decision,
+        "permissionDecisionReason": reason,
+    }})
+}
+
+/// Claude Code's decision for one tool call of the planner (rule G6 of
+/// `docs/planner.md`). `input` is the call as the hook is given it. `Read`
+/// (its `file_path`), `Grep` and `Glob` (their `path`, which when absent
+/// means `source`) are allowed when the path, with links resolved, is
+/// `source` or inside it. Everything else is denied.
+pub fn planner_hook_decision(input: &[u8], source: &Path) -> Value {
+    match planner_hook_check(input, source) {
+        Ok(()) => hook_answer("allow", "A read inside the planner's folder."),
+        Err(why) => hook_answer("deny", &format!("Blocked by the pipeline: {why}.")),
+    }
+}
+
+fn planner_hook_check(input: &[u8], source: &Path) -> std::result::Result<(), String> {
+    let call: Value =
+        serde_json::from_slice(input).map_err(|_| "the tool call is not JSON".to_string())?;
+    let tool = call
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .ok_or("the tool call has no tool name")?;
+    let field = match tool {
+        "Read" => "file_path",
+        "Grep" | "Glob" => "path",
+        other => return Err(format!("the planner may not use {other}")),
+    };
+    let input = call
+        .get("tool_input")
+        .filter(|i| i.is_object())
+        .ok_or("the tool call has no input object")?;
+    let root = fs::canonicalize(source).map_err(|_| "the planner's folder is unreadable")?;
+    let path = match input.get(field) {
+        None if tool != "Read" => root.clone(),
+        Some(Value::String(p)) if !p.is_empty() => {
+            let p = Path::new(p);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            fs::canonicalize(&full).map_err(|_| format!("cannot resolve the path of {tool}"))?
+        }
+        _ => return Err(format!("{tool} has no usable {field}")),
+    };
+    if path.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(format!("{tool} may only read inside the planner's folder"))
+    }
+}
+
+/// The settings of a planner: only the hook, run for every tool, which
+/// blocks a call when it cannot decide.
+pub fn planner_settings(exe: &Path, source: &Path) -> Value {
+    json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": exe.to_string_lossy(),
+                    "args": ["hook", "planner", "--source", source.to_string_lossy()],
+                    "timeout": 30,
+                    "onFailure": "block"
+                }]
+            }]
+        }
+    })
+}
+
+#[cfg(test)]
+mod planner_hook_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn setup(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("hm-phook-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/a.txt"), "a").unwrap();
+        fs::write(root.join("secret.txt"), "s").unwrap();
+        (root, source)
+    }
+
+    fn decide(source: &Path, call: Value) -> (String, String) {
+        let v = planner_hook_decision(call.to_string().as_bytes(), source);
+        let o = &v["hookSpecificOutput"];
+        assert_eq!(o["hookEventName"], "PreToolUse");
+        (
+            o["permissionDecision"].as_str().unwrap().to_string(),
+            o["permissionDecisionReason"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn call(tool: &str, input: Value) -> Value {
+        json!({ "tool_name": tool, "tool_input": input })
+    }
+
+    #[test]
+    fn allows_each_tool_inside() {
+        let (root, source) = setup("in");
+        let file = source.join("sub/a.txt");
+        let d = |c| decide(&source, c).0;
+        assert_eq!(d(call("Read", json!({"file_path": file}))), "allow");
+        assert_eq!(d(call("Read", json!({"file_path": "sub/a.txt"}))), "allow");
+        let grep = call("Grep", json!({"path": source.join("sub"), "pattern": "a"}));
+        assert_eq!(d(grep), "allow");
+        assert_eq!(
+            d(call("Glob", json!({"path": &source, "pattern": "*"}))),
+            "allow"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn grep_and_glob_without_path_mean_the_folder() {
+        let (root, source) = setup("nopath");
+        assert_eq!(
+            decide(&source, call("Grep", json!({"pattern": "a"}))).0,
+            "allow"
+        );
+        assert_eq!(
+            decide(&source, call("Glob", json!({"pattern": "*"}))).0,
+            "allow"
+        );
+        // Only an absent path means the folder: not null, not a bad input.
+        assert_eq!(
+            decide(&source, call("Grep", json!({"path": null}))).0,
+            "deny"
+        );
+        assert_eq!(decide(&source, call("Grep", json!(null))).0, "deny");
+        assert_eq!(decide(&source, call("Glob", json!("x"))).0, "deny");
+        // A Read has no such default.
+        assert_eq!(decide(&source, call("Read", json!({}))).0, "deny");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn denies_a_path_outside() {
+        let (root, source) = setup("out");
+        let d = |c| decide(&source, c).0;
+        let secret = root.join("secret.txt");
+        assert_eq!(d(call("Read", json!({"file_path": secret}))), "deny");
+        assert_eq!(
+            d(call("Read", json!({"file_path": "../secret.txt"}))),
+            "deny"
+        );
+        assert_eq!(
+            d(call("Grep", json!({"path": &root, "pattern": "s"}))),
+            "deny"
+        );
+        assert_eq!(
+            d(call("Glob", json!({"path": "/", "pattern": "*"}))),
+            "deny"
+        );
+        // A path that does not exist cannot be resolved.
+        assert_eq!(
+            d(call("Read", json!({"file_path": source.join("none")}))),
+            "deny"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn denies_a_link_that_points_outside() {
+        let (root, source) = setup("link");
+        symlink(root.join("secret.txt"), source.join("l.txt")).unwrap();
+        symlink(&root, source.join("up")).unwrap();
+        let d = |c| decide(&source, c).0;
+        assert_eq!(
+            d(call("Read", json!({"file_path": source.join("l.txt")}))),
+            "deny"
+        );
+        let grep = call("Grep", json!({"path": source.join("up"), "pattern": "s"}));
+        assert_eq!(d(grep), "deny");
+        // A link that stays inside is fine.
+        symlink(source.join("sub/a.txt"), source.join("ok.txt")).unwrap();
+        assert_eq!(
+            d(call("Read", json!({"file_path": source.join("ok.txt")}))),
+            "allow"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn denies_other_tools_and_bad_input() {
+        let (root, source) = setup("bad");
+        let d = |c| decide(&source, c);
+        let (decision, reason) = d(call("Bash", json!({"command": "ls"})));
+        assert_eq!(decision, "deny");
+        assert!(!reason.contains('\n'));
+        assert_eq!(
+            d(call("Write", json!({"file_path": source.join("x")}))).0,
+            "deny"
+        );
+        assert_eq!(d(json!({"tool_input": {}})).0, "deny");
+        assert_eq!(d(call("Read", json!({"file_path": 3}))).0, "deny");
+        for raw in [&b"not json"[..], b"", b"\xff\xfe", b"[]"] {
+            let v = planner_hook_decision(raw, &source);
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        // A folder that cannot be resolved denies everything.
+        let v = planner_hook_decision(
+            call("Grep", json!({"pattern": "a"})).to_string().as_bytes(),
+            &root.join("missing"),
+        );
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn settings_hold_only_the_hook() {
+        let s = planner_settings(Path::new("/bin/hm"), Path::new("/a b/source"));
+        let h = &s["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(s.as_object().unwrap().len(), 1);
+        assert_eq!(h["command"], "/bin/hm");
+        assert_eq!(
+            h["args"],
+            json!(["hook", "planner", "--source", "/a b/source"])
+        );
+        assert_eq!(h["timeout"], 30);
+        assert_eq!(h["onFailure"], "block");
+    }
+}
+
 #[cfg(test)]
 #[path = "agents_tests.rs"]
 mod tests;

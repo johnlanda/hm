@@ -1,0 +1,658 @@
+//! The planner's answer (rules G8 and G9 of `docs/planner.md`): one JSON
+//! object that holds either tasks, from which `hm` writes the plan file, or
+//! questions. An answer is accepted as it is or rejected; nothing is repaired.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::backlog::Backlog;
+use crate::plan::{self, Task};
+use crate::{agents, proc};
+
+const MAX_QUESTIONS: usize = 5;
+
+/// What `answer` decides.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The bytes of a `plan.yaml` that `plan::parse` accepts.
+    Plan(Vec<u8>),
+    /// The questions, as given.
+    Questions(Vec<String>),
+    /// The reasons for a rejection, each one line.
+    Rejected(Vec<String>),
+}
+
+#[derive(Serialize)]
+struct PlanFile<'a> {
+    version: u32,
+    planned_at: &'a str,
+    goal: &'a str,
+    tasks: &'a [Task],
+}
+
+/// A JSON value read so that a repeated member name in any object is an
+/// error, where `serde_json::Value` would keep the last one.
+struct Strict(Value);
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Strict, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(Strict(x)) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Value::Array(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut m = serde_json::Map::new();
+                while let Some((k, Strict(v))) = a.next_entry::<String, Strict>()? {
+                    if m.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!("duplicate key {k:?}")));
+                    }
+                    m.insert(k, v);
+                }
+                Ok(Value::Object(m))
+            }
+        }
+        d.deserialize_any(V).map(Strict)
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn reject(reason: impl AsRef<str>) -> Outcome {
+    Outcome::Rejected(vec![one_line(reason.as_ref())])
+}
+
+/// Decide on the planner's answer `text`. `backlog` holds the backlog
+/// numbers the goal names, `commit` the commit planned at, and `max_tasks`
+/// is `work.max_tasks`.
+pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+    let value: Value = match serde_json::from_str::<Strict>(text) {
+        Ok(v) => v.0,
+        Err(e) => return reject(format!("the answer is not JSON: {e}")),
+    };
+    let Value::Object(mut obj) = value else {
+        return reject("the answer must be one JSON object");
+    };
+    let unknown: Vec<String> = obj
+        .keys()
+        .filter(|k| *k != "tasks" && *k != "questions")
+        .map(|k| {
+            one_line(&format!(
+                "the answer has the key {k:?}, which the schema does not have"
+            ))
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Outcome::Rejected(unknown);
+    }
+    match (obj.remove("tasks"), obj.remove("questions")) {
+        (Some(_), Some(_)) => reject("the answer has both tasks and questions"),
+        (None, None) => reject("the answer has neither tasks nor questions"),
+        (None, Some(q)) => questions(q),
+        (Some(t), None) => tasks(t, backlog, commit, max_tasks),
+    }
+}
+
+fn questions(value: Value) -> Outcome {
+    let qs: Vec<String> = match serde_json::from_value(value) {
+        Ok(q) => q,
+        Err(e) => return reject(format!("questions must be a list of strings: {e}")),
+    };
+    if qs.is_empty() {
+        return reject("questions must not be empty");
+    }
+    if qs.len() > MAX_QUESTIONS {
+        return reject(format!(
+            "{} questions, at most {MAX_QUESTIONS} allowed",
+            qs.len()
+        ));
+    }
+    for (i, q) in qs.iter().enumerate() {
+        if q.trim().is_empty() {
+            return reject(format!("question {} is only white space", i + 1));
+        }
+        if q.contains([
+            '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+        ]) {
+            return reject(format!("question {} holds a line break", i + 1));
+        }
+    }
+    Outcome::Questions(qs)
+}
+
+fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+    let Value::Array(items) = &value else {
+        return reject("tasks must be a list");
+    };
+    if let Some(i) = items.iter().position(|t| !t.is_object()) {
+        return reject(format!("task {} must be a JSON object", i + 1));
+    }
+    let tasks: Vec<Task> = match serde_json::from_value(value) {
+        Ok(t) => t,
+        Err(e) => return reject(format!("tasks: {e}")),
+    };
+    if tasks.is_empty() {
+        return reject("tasks must not be empty");
+    }
+    let mut reasons = Vec::new();
+    let mut named: HashMap<u32, &str> = HashMap::new();
+    for t in &tasks {
+        for n in &t.backlog {
+            if !backlog.contains(n) {
+                reasons.push(one_line(&format!(
+                    "task {}: backlog {n} is not named by the goal",
+                    t.key
+                )));
+            } else if let Some(first) = named.insert(*n, &t.key)
+                && first != t.key
+            {
+                {
+                    reasons.push(one_line(&format!(
+                        "backlog {n} is named by tasks {first} and {}",
+                        t.key
+                    )));
+                }
+            }
+        }
+    }
+    if !reasons.is_empty() {
+        return Outcome::Rejected(reasons);
+    }
+    let file = PlanFile {
+        version: 1,
+        planned_at: commit,
+        goal: "goal.md",
+        tasks: &tasks,
+    };
+    let bytes = match serde_yaml_ng::to_string(&file) {
+        Ok(s) => s.into_bytes(),
+        Err(e) => return reject(format!("the plan cannot be written: {e}")),
+    };
+    match plan::parse(&bytes, "plan.yaml", max_tasks) {
+        Ok(_) => Outcome::Plan(bytes),
+        Err(e) => reject(e.to_string()),
+    }
+}
+
+/// One backlog entry the goal names, as the planner is shown it.
+pub struct BacklogItem {
+    pub number: u32,
+    pub title: String,
+    pub detail: String,
+}
+
+/// The planner's prompt (rule G7): the goal, the backlog entries it names,
+/// `writing-tasks.md` and the limits of a plan.
+pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_tasks: i64) -> String {
+    let mut out = String::from(
+        "You are the planner in an automated pipeline. Read the repository in the current \
+         folder with Read, Grep and Glob (nothing else is allowed) and turn the goal below \
+         into tasks that a builder can do one by one and a reviewer can check. If the goal \
+         does not say enough to write such tasks, ask one to five short questions instead. \
+         Answer with one JSON object that has either \"tasks\" or \"questions\", never both.\n\n",
+    );
+    out.push_str("## The goal\n\n");
+    out.push_str(goal);
+    out.push_str("\n\n## Backlog entries the goal names\n\n");
+    if backlog.is_empty() {
+        out.push_str("None. Tasks must have no `backlog` field.\n");
+    } else {
+        for b in backlog {
+            out.push_str(&format!(
+                "### Entry {}: {}\n\n{}\n\n",
+                b.number, b.title, b.detail
+            ));
+        }
+        out.push_str(
+            "A task may name these entries in `backlog`, and no others. An entry may be named \
+             by at most one task.\n",
+        );
+    }
+    out.push_str("\n## How to write tasks\n\n");
+    out.push_str(writing_tasks);
+    out.push_str(&format!(
+        "\n\n## Limits\n\n- At most {max_tasks} tasks.\n- A title is one line of at most 72 \
+         bytes.\n- A task, rendered, is at most 6144 bytes.\n- A task has `key`, `title`, \
+         `why`, `change`, `limits`, `done_when` and `paths`, and optionally `needs` and \
+         `backlog`.\n"
+    ));
+    out
+}
+
+/// The schema of the planner's answer.
+pub fn answer_schema() -> Value {
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
+    let mut questions = strings.clone();
+    questions["minItems"] = json!(1);
+    questions["maxItems"] = json!(MAX_QUESTIONS);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "maxProperties": 1,
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key", "title", "why", "change", "limits", "done_when", "paths"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "title": { "type": "string" },
+                        "why": { "type": "string" },
+                        "change": strings,
+                        "limits": strings,
+                        "done_when": strings,
+                        "paths": strings,
+                        "needs": strings,
+                        "backlog": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }
+            },
+            "questions": questions
+        }
+    })
+}
+
+/// How many times an answer may be rejected: the third ends the run.
+const MAX_REJECTIONS: usize = 3;
+
+/// What a planner run needs.
+pub struct Run<'a> {
+    /// The `PATH` `claude` is looked up on; `None` keeps this process's.
+    pub path: Option<&'a OsStr>,
+    /// The planning folder; `source/` and the settings file are inside it.
+    pub dir: &'a Path,
+    pub model: Option<&'a str>,
+    pub prompt: &'a str,
+    /// The backlog numbers the goal names.
+    pub backlog: &'a [u32],
+    /// The commit planned at.
+    pub commit: &'a str,
+    pub max_tasks: i64,
+    /// One limit for every call, counted from the first.
+    pub limit: Duration,
+}
+
+/// Ask the planner and decide on its answer (rules G6, G9 and G12). A
+/// rejection is put back to it in the same session with the reasons; the
+/// result is a plan, questions or the third rejection. A planner that fails,
+/// or that is still running when the limit passes, is an error.
+pub fn run(run: &Run) -> Result<Outcome> {
+    // Absolute, so Claude, started in `source/`, and the hook find the same
+    // files as this process.
+    let dir = fs::canonicalize(run.dir)
+        .with_context(|| format!("cannot resolve {}", run.dir.display()))?;
+    let source = dir.join("source");
+    let exe = std::env::current_exe().context("cannot find this executable")?;
+    let settings = dir.join("claude-settings.json");
+    fs::write(
+        &settings,
+        serde_json::to_string_pretty(&agents::planner_settings(&exe, &source))?,
+    )?;
+    let schema = answer_schema().to_string();
+    let deadline = Instant::now() + run.limit;
+    let mut session: Option<String> = None;
+    let mut text = run.prompt.to_string();
+    let mut rejections = 0;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("the planner did not finish within {}s", run.limit.as_secs());
+        }
+        let mut cmd = Command::new("claude");
+        if let Some(path) = run.path {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("-p").arg(&text);
+        if let Some(model) = run.model {
+            cmd.args(["--model", model]);
+        }
+        cmd.args(["--output-format", "json"])
+            .args(["--tools", "Read,Grep,Glob"])
+            .arg("--strict-mcp-config")
+            .arg("--settings")
+            .arg(&settings)
+            // No settings source: a tracked `.claude/settings.json` in the
+            // repository must not add hooks. Only the file above is read.
+            .args(["--setting-sources", ""])
+            .args(["--json-schema", &schema])
+            .current_dir(&source);
+        if let Some(id) = &session {
+            cmd.args(["--resume", id]);
+        }
+        let done = proc::run_watched(cmd, left)?;
+        if done.stopped {
+            return Err(crate::engine::Stopped.into());
+        }
+        if done.timed_out {
+            bail!("the planner did not finish within {}s", run.limit.as_secs());
+        }
+        if !done.success() {
+            bail!(
+                "claude exited with {:?}: {}",
+                done.code,
+                proc::tail(done.stderr.trim(), 500)
+            );
+        }
+        let out: Value =
+            serde_json::from_str(&done.stdout).context("claude did not return JSON")?;
+        if out
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            bail!(
+                "claude reported an error: {}",
+                out.get("result").unwrap_or(&Value::Null)
+            );
+        }
+        match out.get("session_id").and_then(Value::as_str) {
+            Some(id) => session = Some(id.to_string()),
+            None if session.is_none() => bail!("claude gave no session id"),
+            None => {}
+        }
+        let answer_text = match out.get("structured_output") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => out
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+        match answer(&answer_text, run.backlog, run.commit, run.max_tasks) {
+            Outcome::Rejected(reasons) => {
+                rejections += 1;
+                if rejections == MAX_REJECTIONS {
+                    return Ok(Outcome::Rejected(reasons));
+                }
+                text = format!(
+                    "Your answer was rejected, for these reasons:\n\n{}\n\nAnswer again, as one \
+                     JSON object in the same form.",
+                    reasons
+                        .iter()
+                        .map(|r| format!("- {r}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            done => return Ok(done),
+        }
+    }
+}
+
+/// What `plan_goal` decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Planned {
+    /// A plan was stored under this id. `unnamed` holds the goal's backlog
+    /// numbers that no task names.
+    Stored {
+        id: String,
+        summary: String,
+        unnamed: Vec<u32>,
+    },
+    Questions(Vec<String>),
+    Rejected(Vec<String>),
+}
+
+/// `hm plan --goal` (rules G3, G4, G10 and G11): check the goal, fetch the
+/// destination's branch, run the planner on that one commit and store its
+/// plan. `on_stored` is called with the id as soon as the plan is stored. The
+/// planning folder is gone when this returns, however it returns.
+pub fn plan_goal(
+    goal_bytes: &[u8],
+    repo: &Path,
+    path: Option<&OsStr>,
+    on_stored: impl FnOnce(&str),
+) -> Result<Planned> {
+    let goal = crate::goal::read(goal_bytes).map_err(|e| anyhow!(e))?;
+    let numbers = goal.backlog.clone().unwrap_or_default();
+    let mut items = Vec::new();
+    if !numbers.is_empty() {
+        let backlog = Backlog::open(repo)?;
+        crate::goal::check_entries(&numbers, &backlog).map_err(|e| anyhow!(e))?;
+        for &n in &numbers {
+            let e = backlog
+                .get(i64::from(n))?
+                .with_context(|| format!("backlog entry {n} does not exist"))?;
+            items.push(BacklogItem {
+                number: n,
+                title: e.title,
+                detail: e.detail,
+            });
+        }
+    }
+    let config = crate::config::load(repo)?.ok_or_else(|| {
+        anyhow!(
+            "{}: no configuration",
+            crate::config::path_in(repo).display()
+        )
+    })?;
+    let publish = config
+        .publish
+        .as_ref()
+        .ok_or_else(|| anyhow!("the configuration has no `publish`; `hm plan --goal` needs it"))?;
+    let destination = crate::approval::resolve(repo, publish)?;
+    let commit = crate::git::fetch_destination(repo, &destination.push_url, &destination.branch)?;
+    let writing = {
+        let files = crate::git::tracked_files(repo, &commit)?;
+        let (_, oid) = files
+            .iter()
+            .find(|(p, _)| p.as_slice() == b"hm/docs/writing-tasks.md")
+            .ok_or_else(|| anyhow!("commit {commit} has no hm/docs/writing-tasks.md"))?;
+        String::from_utf8(crate::git::blob_bytes(repo, oid)?)
+            .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8"))?
+    };
+    let run_root = crate::supervisor::default_run_root(repo)?;
+    let folder = crate::planning::make(&run_root, repo, &commit)?;
+    let prompt = prompt(&goal.text, &items, &writing, config.work.max_tasks);
+    let result = run(&Run {
+        path,
+        dir: folder.dir(),
+        model: config.plan.model.as_deref(),
+        prompt: &prompt,
+        backlog: &numbers,
+        commit: &commit,
+        max_tasks: config.work.max_tasks,
+        limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
+    });
+    folder.remove()?;
+    match result? {
+        Outcome::Questions(q) => Ok(Planned::Questions(q)),
+        Outcome::Rejected(r) => Ok(Planned::Rejected(r)),
+        Outcome::Plan(bytes) => {
+            let parsed = plan::parse(&bytes, "plan.yaml", config.work.max_tasks)?;
+            let id = plan::store_in(repo, &bytes, Some(goal.text.as_bytes()))?;
+            on_stored(&id);
+            let unnamed = numbers
+                .iter()
+                .copied()
+                .filter(|n| !parsed.tasks.iter().any(|t| t.backlog.contains(n)))
+                .collect();
+            Ok(Planned::Stored {
+                id,
+                summary: plan::summary(&parsed),
+                unnamed,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn task(key: &str, backlog: &str) -> String {
+        format!(
+            r#"{{"key":"{key}","title":"T {key}","why":"w","change":["c"],"limits":["l"],"done_when":["d"],"paths":["a/b.rs"],"backlog":[{backlog}]}}"#
+        )
+    }
+
+    fn tasks_json(ts: &[String]) -> String {
+        format!(r#"{{"tasks":[{}]}}"#, ts.join(","))
+    }
+
+    fn rejected(text: &str) -> Vec<String> {
+        match answer(text, &[1, 2, 3], COMMIT, 8) {
+            Outcome::Rejected(r) => {
+                assert!(!r.is_empty());
+                assert!(r.iter().all(|l| !l.contains('\n')), "{r:?}");
+                r
+            }
+            o => panic!("expected a rejection, got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn valid_tasks_give_plan_bytes() {
+        let text = tasks_json(&[task("a", "1"), task("b", "2,3")]);
+        let Outcome::Plan(bytes) = answer(&text, &[1, 2, 3], COMMIT, 8) else {
+            panic!("expected a plan");
+        };
+        let p = plan::parse(&bytes, "plan.yaml", 8).unwrap();
+        assert_eq!(p.version, 1);
+        assert_eq!(p.goal.as_deref(), Some("goal.md"));
+        assert_eq!(p.planned_at.as_deref(), Some(COMMIT));
+        assert_eq!(p.tasks.len(), 2);
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.contains(COMMIT));
+        assert!(s.contains("goal: goal.md"));
+    }
+
+    #[test]
+    fn valid_questions_come_back() {
+        let out = answer(r#"{"questions":["What?"," Why? "]}"#, &[], COMMIT, 8);
+        assert_eq!(
+            out,
+            Outcome::Questions(vec!["What?".to_string(), " Why? ".to_string()])
+        );
+    }
+
+    #[test]
+    fn not_json() {
+        rejected("tasks: []");
+    }
+
+    #[test]
+    fn both_keys() {
+        let text = format!(r#"{{"tasks":[{}],"questions":["q"]}}"#, task("a", ""));
+        rejected(&text);
+    }
+
+    #[test]
+    fn neither_key() {
+        rejected("{}");
+    }
+
+    #[test]
+    fn empty_lists() {
+        rejected(r#"{"tasks":[]}"#);
+        rejected(r#"{"questions":[]}"#);
+    }
+
+    #[test]
+    fn too_many_questions() {
+        rejected(r#"{"questions":["a","b","c","d","e","f"]}"#);
+        assert!(matches!(
+            answer(r#"{"questions":["a","b","c","d","e"]}"#, &[], COMMIT, 8),
+            Outcome::Questions(_)
+        ));
+    }
+
+    #[test]
+    fn blank_question() {
+        rejected(r#"{"questions":["ok","  \t "]}"#);
+        rejected(r#"{"questions":[""]}"#);
+    }
+
+    #[test]
+    fn question_with_line_break() {
+        rejected(r#"{"questions":["a\nb"]}"#);
+        rejected(r#"{"questions":["a\rb"]}"#);
+        rejected(r#"{"questions":["a b"]}"#);
+        rejected(r#"{"questions":["a b"]}"#);
+        rejected(r#"{"questions":["a\u0085b"]}"#);
+    }
+
+    #[test]
+    fn task_must_be_an_object() {
+        rejected(r#"{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]]}"#);
+    }
+
+    #[test]
+    fn repeated_member() {
+        rejected(r#"{"questions":[],"questions":["Which file?"]}"#);
+        let t = task("a", "").replace(r#""why":"w""#, r#""why":"w","why":"x""#);
+        rejected(&tasks_json(&[t]));
+    }
+
+    #[test]
+    fn unknown_key() {
+        let text = format!(r#"{{"tasks":[{}],"note":"x"}}"#, task("a", ""));
+        rejected(&text);
+        let t = task("a", "").replace(r#""why""#, r#""extra":"x","why""#);
+        rejected(&tasks_json(&[t]));
+    }
+
+    #[test]
+    fn backlog_number_not_in_goal() {
+        rejected(&tasks_json(&[task("a", "9")]));
+    }
+
+    #[test]
+    fn backlog_number_named_twice() {
+        rejected(&tasks_json(&[task("a", "1"), task("b", "1")]));
+    }
+
+    #[test]
+    fn plan_parse_rejects() {
+        // Bad key, then too many tasks.
+        rejected(&tasks_json(&[task("A", "")]));
+        let text = tasks_json(&[task("a", ""), task("b", "")]);
+        match answer(&text, &[], COMMIT, 1) {
+            Outcome::Rejected(r) => assert_eq!(r.len(), 1),
+            o => panic!("{o:?}"),
+        }
+    }
+}

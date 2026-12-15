@@ -20,6 +20,7 @@ The result is an approved commit on the thread's branch. `hm run` pushes and mer
 | Command | What it does |
 | --- | --- |
 | `hm init --gate <cmd> [--allow <a,b>] [--repo <dir>] [--publish-repo <owner/name>] [--remote <name>] [--branch <name>]` | Write `.hm/config.yaml` with those values and the defaults written out, and print its path. Refuses, changing nothing, when the file exists. Does not prompt, run Git or commit. See "Configuration". |
+| `hm plan --goal <file> [--repo <dir>]`, `hm plan --goal-text <text> [--repo <dir>]` | Exactly one of the two, else a usage error. Reads the goal once and checks it (at most 8192 bytes, UTF-8, at most one well-formed `Backlog:` line whose entries exist and are open), then loads the configuration of `--repo`, which must have `publish`, resolves the destination and fetches its branch as `hm work` does before a start, reads `hm/docs/writing-tasks.md` from that commit, makes a planning folder under `planning/` in the default run root and runs Claude on it as the planner (`plan.model`, `plan.minutes`). A plan is stored as the next `hm/plans/p<n>` with the goal's bytes as `goal.md` and `planned_at` the fetched commit: the id is printed on its own line as soon as it is stored, then the lines of `hm plan check`, then, if any, `backlog entries no task names: 3, 4`; exit 0. Questions are printed one per line, exit 2, nothing stored. Anything else (a refused goal, a configuration without `publish`, a failed fetch, a missing `writing-tasks.md`, a planner that fails or runs out of time, three rejected answers) prints a reason on standard error, exit 1, nothing stored. The planning folder is removed on every path. No plan review runs, no repository lock is taken, nothing is approved and nothing starts. |
 | `hm plan check <file> [--repo <dir>]` | Validate a plan file and print one line per task (`<key>  <title>`, and `needs: a, b` appended to the same line when it has any). Writes nothing; exits non-zero with the first violation found. See "Plans". |
 | `hm plan import <file> [--repo <dir>]` | Validate a plan, store it as `hm/plans/p<n>` in the repository's common Git directory and print `p<n>`. See "Plans". |
 | `hm plan preview <id> [--repo <dir>]` | Write nothing; print one JSON object: `version` 1, `plan`, `plan_hash`, `config_hash`, `destination_hash` (the hash of the destination as the approvals table stores it), `destination` (`remote`, `push_url`, `repo`, `branch`), `config` (the rendered configuration `config_hash` is the hash of) and `tasks` (`key`, `title`, `needs`, and `text`, what `hm plan render` prints). The plan file is read once. Fails as `hm plan approve` would (the plan does not load, the configuration is missing or has no `publish`, the destination does not resolve, or a task that has an attempt changed), printing nothing. It does not say whether the plan is approved; `hm queue` does. |
@@ -53,6 +54,11 @@ work:                   # max_parallel and max_starts are used by hm work
   max_starts: 2
   max_tasks: 8
   stack: false          # true starts a task on the open pull request of the one task it needs that is not merged (see Running a plan)
+plan:                   # optional; for the planner and the plan review; not part of what an approval hashes
+  model: m              # optional, not empty
+  reviewer_model: r     # optional, not empty
+  minutes: 15           # whole number, 1 to 120
+  review_minutes: 10    # whole number, 1 to 120
 publish:                # optional; hm run records its resolved destination, hm plan approve approves it
   repo: owner/name      # required when publish is present
   remote: origin
@@ -62,6 +68,8 @@ publish:                # optional; hm run records its resolved destination, hm 
 ```
 
 The file is looked up at the root of the working tree that holds `--repo` (or, for `hm init`, the current directory): the nearest directory at or above it that has a `.git` entry, found by reading the file system, not by running Git; with none, the directory itself. `hm init` run in a subdirectory therefore writes, or finds, the root's file. A `.hm/config.yaml` that is a link to nothing is an error, not an absent file.
+
+The `plan` block sets the model and the time limits of the planner and of the plan review. Its keys are checked like the others (an unknown key, a blank value, or `minutes` or `review_minutes` outside 1 to 120 is an error), but the rendered configuration, and so the configuration hash of an approval, never includes it. Nothing reads these values yet.
 
 Everything except `version` and `gate` is optional, with the values shown as defaults; a key that is present must have a value (a blank or `null` is an error, not the default) and must have the YAML type shown (`gate: true` is a boolean, not a command, and is refused; quote it). `publish.repo` must be `owner/name`, and `remote` and `branch` must be valid Git names. An unknown key, a value of the wrong type, a zero or negative number, a missing gate, a version other than 1 or an `allow` item that `--allow` would refuse is an error naming the file and the key; nothing is guessed.
 

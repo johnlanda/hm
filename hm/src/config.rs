@@ -32,6 +32,28 @@ pub struct Config {
     pub thread: ThreadLimits,
     pub work: WorkLimits,
     pub publish: Option<Publish>,
+    /// Model and time limits of the planner and the plan review. Never
+    /// rendered, so it is not part of what an approval hashes.
+    pub plan: PlanConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanConfig {
+    pub model: Option<String>,
+    pub reviewer_model: Option<String>,
+    pub minutes: i64,
+    pub review_minutes: i64,
+}
+
+impl Default for PlanConfig {
+    fn default() -> Self {
+        PlanConfig {
+            model: None,
+            reviewer_model: None,
+            minutes: 15,
+            review_minutes: 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -257,6 +279,7 @@ impl Config {
             thread: ThreadLimits::default(),
             work: WorkLimits::default(),
             publish: None,
+            plan: PlanConfig::default(),
         }
     }
 
@@ -305,6 +328,22 @@ impl Config {
         {
             bail!("thread.reviewer_model: must not be empty");
         }
+        for (key, n) in [
+            ("plan.minutes", self.plan.minutes),
+            ("plan.review_minutes", self.plan.review_minutes),
+        ] {
+            if !(1..=120).contains(&n) {
+                bail!("{key}: must be a whole number from 1 to 120, not {n}");
+            }
+        }
+        for (key, m) in [
+            ("plan.model", &self.plan.model),
+            ("plan.reviewer_model", &self.plan.reviewer_model),
+        ] {
+            if m.as_ref().is_some_and(|m| m.trim().is_empty()) {
+                bail!("{key}: must not be empty");
+            }
+        }
         if let Some(p) = &self.publish {
             let owner_name = p
                 .repo
@@ -336,7 +375,9 @@ impl Config {
             source,
             "",
             &doc,
-            &["version", "gate", "allow", "thread", "work", "publish"],
+            &[
+                "version", "gate", "allow", "thread", "work", "publish", "plan",
+            ],
         )?;
         match top.int("version")? {
             Some(1) => {}
@@ -407,18 +448,33 @@ impl Config {
                 })
             }
         };
+        let mut plan = PlanConfig::default();
+        if let Some(v) = top.get("plan")? {
+            let p = Table::new(
+                source,
+                "plan",
+                v,
+                &["model", "reviewer_model", "minutes", "review_minutes"],
+            )?;
+            plan.model = p.string("model")?;
+            plan.reviewer_model = p.string("reviewer_model")?;
+            plan.minutes = p.int("minutes")?.unwrap_or(plan.minutes);
+            plan.review_minutes = p.int("review_minutes")?.unwrap_or(plan.review_minutes);
+        }
         let config = Config {
             gate,
             allow,
             thread,
             work,
             publish,
+            plan,
         };
         config.validate().map_err(|e| anyhow!("{source}: {e}"))?;
         Ok(config)
     }
 
-    /// The file's text: the version, then every value written out.
+    /// The file's text: the version, then every value written out. The
+    /// `plan` block is not written, whatever it holds.
     pub fn render(&self) -> Result<String> {
         Ok(serde_yaml_ng::to_string(&Rendered {
             version: 1,
@@ -836,6 +892,40 @@ work:
         let text = c.render().unwrap();
         assert!(text.contains("reviewer_model: gpt-x"), "{text}");
         assert_eq!(parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn the_plan_block_defaults_and_is_not_rendered() {
+        let c = parse("version: 1\ngate: g\n").unwrap();
+        assert_eq!(c.plan, PlanConfig::default());
+        assert_eq!(c.plan.minutes, 15);
+        assert_eq!(c.plan.review_minutes, 10);
+        let with = parse(
+            "version: 1\ngate: g\nplan:\n  model: m\n  reviewer_model: r\n  minutes: 30\n  review_minutes: 5\n",
+        )
+        .unwrap();
+        assert_eq!(with.plan.model.as_deref(), Some("m"));
+        assert_eq!(with.plan.reviewer_model.as_deref(), Some("r"));
+        assert_eq!((with.plan.minutes, with.plan.review_minutes), (30, 5));
+        assert_eq!(with.render().unwrap(), c.render().unwrap());
+    }
+
+    #[test]
+    fn the_plan_block_refuses_bad_values_and_unknown_keys() {
+        for (bad, key) in [
+            ("minutes: 0", "plan.minutes"),
+            ("minutes: 121", "plan.minutes"),
+            ("review_minutes: 0", "plan.review_minutes"),
+            ("review_minutes: 121", "plan.review_minutes"),
+            ("minutes: 1.5", "plan.minutes"),
+            ("model: ''", "plan.model"),
+            ("bogus: 1", "plan.bogus"),
+        ] {
+            let e = err(&format!("version: 1\ngate: g\nplan:\n  {bad}\n"));
+            assert!(e.contains("cfg.yaml") && e.contains(key), "{bad}: {e}");
+        }
+        let c = parse("version: 1\ngate: g\nplan:\n  minutes: 120\n  review_minutes: 1\n").unwrap();
+        assert_eq!((c.plan.minutes, c.plan.review_minutes), (120, 1));
     }
 
     #[test]

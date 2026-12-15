@@ -334,6 +334,57 @@ pub fn create_worktree(repo: &Path, worktree: &Path, branch: &str, base: &str) -
     Ok(base_commit)
 }
 
+/// Run Git and return its standard output as raw bytes.
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    clear_repo_env(&mut cmd);
+    cmd.stdin(Stdio::null());
+    let out = cmd
+        .output()
+        .with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+/// The tracked regular files of a commit as (path bytes, blob hash). Links
+/// and submodules are left out. Reads the tree only, so no attribute applies.
+pub fn tracked_files(repo: &Path, commit: &str) -> Result<Vec<(Vec<u8>, String)>> {
+    let commit = resolve(repo, commit)?.with_context(|| format!("{commit} is not a commit"))?;
+    let raw = git_bytes(repo, &["ls-tree", "-r", "-z", "--full-tree", &commit])?;
+    let mut files = Vec::new();
+    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .context("malformed ls-tree entry")?;
+        let meta = std::str::from_utf8(&entry[..tab]).context("malformed ls-tree entry")?;
+        let mut parts = meta.split(' ');
+        let (mode, kind, oid) = (parts.next(), parts.next(), parts.next());
+        let (Some(mode), Some(kind), Some(oid)) = (mode, kind, oid) else {
+            bail!("malformed ls-tree entry");
+        };
+        if kind == "blob" && mode != "120000" {
+            files.push((entry[tab + 1..].to_vec(), oid.to_string()));
+        }
+    }
+    Ok(files)
+}
+
+/// The exact bytes of a blob, with no filter or attribute applied.
+pub fn blob_bytes(repo: &Path, oid: &str) -> Result<Vec<u8>> {
+    if oid.is_empty() || oid.starts_with('-') {
+        bail!("not a blob hash: {oid}");
+    }
+    git_bytes(repo, &["cat-file", "blob", oid])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

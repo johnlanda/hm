@@ -95,6 +95,8 @@ impl Setup {
             &root.0.join("gh"),
             "d=$(dirname \"$0\")\n{ printf '%s\\n' \"$@\"; echo ---; } >> \"$d/calls\"\n\
              if [ \"$1 $2\" = \"pr create\" ]; then echo https://example.test/pull/1\n\
+             prev=; for a in \"$@\"; do [ \"$prev\" = --title ] && printf '%s' \"$a\" > \"$d/title\"; \
+             [ \"$prev\" = --body-file ] && cat \"$a\" > \"$d/body\"; prev=$a; done\n\
              elif [ \"$1 $2\" = \"pr list\" ]; then echo '[]'\n\
              else [ -f \"$d/head\" ] || git rev-parse --verify -q refs/heads/hm/t1 > \"$d/head\"\n\
              echo \"{\\\"state\\\":\\\"MERGED\\\",\\\"headRefOid\\\":\\\"$(cat \"$d/head\")\\\"}\"; fi\n",
@@ -750,4 +752,387 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
     assert!(s.approve(&id).status.success());
     assert_eq!(approvals(&conn), 4);
+}
+
+fn preview_of(s: &Setup, id: &str) -> Output {
+    s.hm(&["plan", "preview", id, "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap()
+}
+
+fn approve_expecting(s: &Setup, id: &str, v: &serde_json::Value) -> Output {
+    s.hm(&[
+        "plan",
+        "approve",
+        id,
+        "--expect-plan",
+        v["plan_hash"].as_str().unwrap(),
+        "--expect-config",
+        v["config_hash"].as_str().unwrap(),
+        "--expect-destination",
+        v["destination_hash"].as_str().unwrap(),
+        "--repo",
+    ])
+    .arg(&s.repo)
+    .output()
+    .unwrap()
+}
+
+fn approval_rows(s: &Setup) -> i64 {
+    if !s.work_db().exists() {
+        return 0;
+    }
+    rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn preview_hashes_are_what_approve_records_and_tasks_are_rendered() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let o = preview_of(&s, &id);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["plan"], id.as_str());
+    assert!(!s.work_db().exists());
+    assert!(s.approve(&id).status.success());
+    let a = s.verify(&id).unwrap();
+    assert_eq!(v["plan_hash"], a.plan_hash.as_str());
+    assert_eq!(v["config_hash"], a.config_hash.as_str());
+    let stored: String = rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .query_row(
+            "SELECT destination FROM approvals WHERE plan_id = ?1 ORDER BY id DESC LIMIT 1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        v["destination_hash"],
+        hm::git::hash_bytes(&s.repo, stored.as_bytes())
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(
+        v["destination_hash"],
+        approval::destination_hash(&s.repo, &a.destination)
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(v["destination"]["repo"], "org/repo");
+    assert!(v["config"].as_str().unwrap().contains("publish"));
+    let tasks = v["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    for t in tasks {
+        let key = t["key"].as_str().unwrap();
+        let r = s
+            .hm(&["plan", "render", &id, key, "--repo"])
+            .arg(&s.repo)
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        assert_eq!(t["text"].as_str().unwrap(), out(&r));
+        assert!(t["needs"].is_array() && t["title"].is_string());
+    }
+}
+
+#[test]
+fn approve_with_previewed_values_succeeds_and_stale_ones_are_refused() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    let v: serde_json::Value = serde_json::from_str(&out(&preview_of(&s, &id))).unwrap();
+    let o = s
+        .hm(&["plan", "approve", &id, "--expect-config", "abc", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("config is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 0);
+    let o = approve_expecting(&s, &id, &v);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+
+    // The source is edited and imported again: a new plan id.
+    let source = s.p("plan.yaml");
+    let edited = std::fs::read_to_string(&source)
+        .unwrap()
+        .replace("Title of a", "Another title");
+    std::fs::write(&source, edited).unwrap();
+    let o = s
+        .hm(&["plan", "import", "plan.yaml", "--repo"])
+        .arg(&s.repo)
+        .current_dir(&s.root.0)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let new_id = out(&o).trim().to_string();
+    assert_ne!(new_id, id);
+    let o = approve_expecting(&s, &new_id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("plan is"), "{}", err(&o));
+    assert!(err(&o).contains("nothing was changed"));
+    assert_eq!(approval_rows(&s), 1);
+
+    let cfg = s.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("gate: 'true'", "gate: 'false'")
+            .replace("gate: true", "gate: false"),
+    )
+    .unwrap();
+    let o = approve_expecting(&s, &id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("config is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+    std::fs::write(&cfg, text).unwrap();
+
+    s.repoint();
+    let o = approve_expecting(&s, &id, &v);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("destination is"), "{}", err(&o));
+    assert_eq!(approval_rows(&s), 1);
+}
+
+#[test]
+fn preview_fails_without_json_for_a_bad_plan_or_no_publish() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    std::fs::write(s.stored_plan(&id), "version: 2\ntasks: []\n").unwrap();
+    let o = preview_of(&s, &id);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out(&o), "");
+
+    let s = Setup::new();
+    s.init(&[]);
+    let id = s.plan_import();
+    let o = preview_of(&s, &id);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out(&o), "");
+    assert!(err(&o).contains("publish"));
+}
+
+fn db_files(s: &Setup) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(s.work_db().parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn preview_of_an_existing_database_writes_nothing_even_from_an_old_schema() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = s.plan_import();
+    assert!(s.approve(&id).status.success());
+    // An attempts table from before `task_hash`.
+    rusqlite::Connection::open(s.work_db())
+        .unwrap()
+        .execute_batch("ALTER TABLE attempts DROP COLUMN task_hash")
+        .unwrap();
+    let files = db_files(&s);
+    let bytes = std::fs::read(s.work_db()).unwrap();
+    let o = preview_of(&s, &id);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(db_files(&s), files);
+    assert_eq!(std::fs::read(s.work_db()).unwrap(), bytes);
+}
+
+fn pr_preview(s: &Setup) -> serde_json::Value {
+    let o = s.pr(&["--dry-run", "--json"]);
+    assert!(o.status.success(), "{}", err(&o));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+fn phase_of_t1(s: &Setup) -> hm::model::Phase {
+    Store::open(s.run_dir().join("run.db"))
+        .unwrap()
+        .thread("t1")
+        .unwrap()
+        .phase
+}
+
+fn other_repo(s: &Setup) -> PathBuf {
+    let other = s.p("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    other
+}
+
+#[test]
+fn pr_publishes_what_the_json_preview_showed() {
+    let s = Setup::new();
+    s.approved_thread();
+    let v = pr_preview(&s);
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["thread"], "t1");
+    assert_eq!(v["commit"], git(&s.repo, &["rev-parse", "hm/t1"]).trim());
+    assert_eq!(v["destination"]["repo"], "org/repo");
+    assert_eq!(v["base"], serde_json::Value::Null);
+    assert_eq!(v["scan"], serde_json::Value::Null);
+    assert_eq!(v["url"], serde_json::Value::Null);
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(s.calls(), "");
+
+    let o = s.pr(&[
+        "--expect-repo",
+        s.repo.to_str().unwrap(),
+        "--expect-commit",
+        v["commit"].as_str().unwrap(),
+        "--expect-destination",
+        v["destination_hash"].as_str().unwrap(),
+        "--expect-text",
+        v["text_hash"].as_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(s.refs("remote.git"), "refs/heads/hm/t1");
+    assert_eq!(
+        std::fs::read_to_string(s.p("title")).unwrap(),
+        v["title"].as_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.p("body")).unwrap(),
+        v["body"].as_str().unwrap()
+    );
+
+    // A recorded pull request is reported, with its text.
+    let again = pr_preview(&s);
+    assert_eq!(again["url"], "https://example.test/pull/1");
+    assert_eq!(again["text_hash"], v["text_hash"]);
+    assert_eq!(again["title"], v["title"]);
+}
+
+#[test]
+fn pr_refuses_a_stale_confirmation_and_changes_nothing() {
+    let s = Setup::new();
+    s.approved_thread();
+    let marker = s.p("scan-ran");
+    let mut cfg = s.run_json();
+    cfg["scan"] = format!("touch {}", marker.display()).into();
+    std::fs::write(
+        s.run_dir().join("run.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let v = pr_preview(&s);
+    assert!(v["scan"].is_string());
+    let other = other_repo(&s);
+    let good = |k: &str| v[k].as_str().unwrap().to_string();
+    let wrong = "0".repeat(40);
+    let cases = [
+        (
+            "--expect-commit",
+            wrong.clone(),
+            format!("commit is {}, not {wrong}", good("commit")),
+        ),
+        (
+            "--expect-destination",
+            wrong.clone(),
+            format!("destination is {}, not {wrong}", good("destination_hash")),
+        ),
+        (
+            "--expect-text",
+            wrong.clone(),
+            format!("text is {}, not {wrong}", good("text_hash")),
+        ),
+        (
+            "--expect-repo",
+            other.to_str().unwrap().to_string(),
+            "repo is ".to_string(),
+        ),
+    ];
+    for (opt, value, want) in cases {
+        let o = s.pr(&[opt, &value]);
+        assert_eq!(o.status.code(), Some(1), "{opt}");
+        let e = err(&o);
+        assert!(
+            e.contains("the confirmation no longer matches: ") && e.contains(&want),
+            "{opt}: {e}"
+        );
+        assert!(e.contains("; nothing was changed"), "{opt}: {e}");
+        assert_eq!(s.refs("remote.git"), "", "{opt}");
+        assert!(!marker.exists(), "{opt}");
+        assert!(!s.run_dir().join("scan.log").exists(), "{opt}");
+        assert_eq!(s.calls(), "", "{opt}");
+        assert_eq!(phase_of_t1(&s), hm::model::Phase::Approved, "{opt}");
+    }
+}
+
+#[test]
+fn pr_refuses_expect_destination_without_a_recorded_destination() {
+    let s = Setup::new();
+    s.init(&[]);
+    let o = s.run();
+    assert!(o.status.success(), "{o:?}");
+    assert!(s.run_json()["publish"].is_null());
+    let v = pr_preview(&s);
+    assert_eq!(v["destination"], serde_json::Value::Null);
+    assert_eq!(v["destination_hash"], serde_json::Value::Null);
+    // What `jq -r` makes of the preview's null.
+    let o = s.pr(&["--expect-destination", "null"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains(
+            "the confirmation no longer matches: destination is null, not null; \
+             nothing was changed"
+        ),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(s.refs("remote.git"), "");
+    assert_eq!(s.calls(), "");
+    let want = "0".repeat(40);
+    let o = s.pr(&["--expect-destination", &want]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains(&format!(
+            "the confirmation no longer matches: destination is null, not {want}; \
+             nothing was changed"
+        )),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(s.refs("remote.git"), "");
+}
+
+#[test]
+fn json_without_dry_run_is_an_option_error() {
+    let s = Setup::new();
+    s.approved_thread();
+    let o = s.pr(&["--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("--json"), "{}", err(&o));
+    assert_eq!(s.refs("remote.git"), "");
+    let o = s.clean(&["--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("--json"), "{}", err(&o));
+}
+
+#[test]
+fn clean_with_another_repository_removes_nothing() {
+    let s = Setup::new();
+    s.approved_thread();
+    let o = s.pr(&[]);
+    assert!(o.status.success(), "{}", err(&o));
+    let other = other_repo(&s);
+    let o = s.clean(&["--expect-repo", other.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains("the confirmation no longer matches: repo is "),
+        "{}",
+        err(&o)
+    );
+    assert!(!s.cleaned());
+    assert!(s.branch_exists());
+    assert!(s.run_dir().exists());
 }

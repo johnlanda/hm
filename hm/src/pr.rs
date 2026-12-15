@@ -209,6 +209,16 @@ pub fn stack_base(
     if let Some(pr) = store.pull_request(cfg_str(cfg, "id")?)? {
         return Ok(StackBase::Recorded(pr.url));
     }
+    stack_base_below(conn, cfg, run_dir)
+}
+
+/// `stack_base` without looking for a recorded pull request: the branch below
+/// the run's, as it would be now.
+pub fn stack_base_below(
+    conn: &rusqlite::Connection,
+    cfg: &Value,
+    run_dir: &Path,
+) -> Result<StackBase> {
     let Some(at) = crate::work::attempt_of_run(conn, run_dir)? else {
         return Ok(StackBase::Unstacked);
     };
@@ -330,6 +340,69 @@ fn prepare(store: &Store, cfg: &Value) -> Result<(String, PrText)> {
         verdict: &verdict,
     });
     Ok((commit, text))
+}
+
+/// What a person confirmed before `hm pr`; `None` is not checked.
+#[derive(Debug, Default, Clone)]
+pub struct Expected {
+    pub commit: Option<String>,
+    pub destination: Option<String>,
+    pub text: Option<String>,
+}
+
+impl Expected {
+    pub fn is_empty(&self) -> bool {
+        self.commit.is_none() && self.destination.is_none() && self.text.is_none()
+    }
+}
+
+/// The hash of the title, one newline and the body.
+pub fn text_hash(repo: &Path, text: &PrText) -> Result<String> {
+    git::hash_bytes(repo, format!("{}\n{}", text.title, text.body).as_bytes())
+}
+
+/// The hash of the destination recorded in `run.json`, if any.
+pub fn recorded_destination_hash(cfg: &Value) -> Result<Option<String>> {
+    let repo = Path::new(cfg_str(cfg, "repo")?);
+    recorded_destination(cfg)?
+        .map(|d| approval::destination_hash(repo, &d))
+        .transpose()
+}
+
+/// Refuse, changing nothing, unless the commit, destination and text that
+/// `hm pr` would publish are the ones in `expected`. The commit and text are
+/// those `prepare` makes, which `open_pull_request` publishes.
+pub fn check_expected(store: &Store, cfg: &Value, expected: &Expected) -> Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let repo = Path::new(cfg_str(cfg, "repo")?);
+    let (commit, text) = prepare(store, cfg)?;
+    let destination = recorded_destination_hash(cfg)?;
+    let text = match &expected.text {
+        Some(_) => Some(text_hash(repo, &text)?),
+        None => None,
+    };
+    for (name, now, want) in [
+        ("commit", Some(commit), &expected.commit),
+        ("destination", destination, &expected.destination),
+        ("text", text, &expected.text),
+    ] {
+        if let Some(want) = want
+            && now.as_ref() != Some(want)
+        {
+            bail!(
+                "the confirmation no longer matches: {name} is {}, not {want}; nothing was changed",
+                now.as_deref().unwrap_or("null")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The approved commit and the text `hm pr` would publish for it.
+pub fn preview_text(store: &Store, cfg: &Value) -> Result<(String, PrText)> {
+    prepare(store, cfg)
 }
 
 /// The title and body that `open_pull_request` would use. Touches nothing.

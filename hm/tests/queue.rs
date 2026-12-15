@@ -325,6 +325,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         keys(&v),
         [
+            "actions",
             "held",
             "needs_you",
             "plans",
@@ -351,7 +352,9 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         assert_eq!(
             keys(p),
             [
+                "actions",
                 "approval",
+                "approval_id",
                 "approved_at",
                 "finished",
                 "halted",
@@ -363,6 +366,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
             assert_eq!(
                 keys(t),
                 [
+                    "actions",
                     "attempt",
                     "blocking_per_round",
                     "cleaned",
@@ -396,7 +400,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                "waits_on": "stalled", "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
                "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
-               "starts_allowed": 2, "cleanup": []})
+               "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"]})
     );
     assert_eq!(
         tasks[0],
@@ -405,7 +409,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
                "reason": null, "parent": null, "attempt": null, "starts_used": 0,
-               "starts_allowed": 2, "cleanup": []})
+               "starts_allowed": 2, "cleanup": [], "actions": []})
     );
     // Only an approved plan has a limit of starts to report.
     assert_eq!(plans[1]["tasks"][0]["starts_allowed"], Value::Null);
@@ -490,7 +494,8 @@ fn queue_with_no_work_database_says_so_and_creates_nothing() {
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
     assert_eq!(
         v,
-        json!({"version": 2, "held": false, "supervisor": null, "supervisor_waiting": false,
+        json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
+               "supervisor_waiting": false,
                "supervisor_needed": false, "needs_you": [], "plans": []})
     );
 }
@@ -863,6 +868,125 @@ fn queue_says_starts_are_held_only_while_they_are() {
     assert_eq!(fx.ok(&["queue"]), before);
 }
 
+// ------------------------------------------------------- confirmed values
+
+const NO_MATCH: &str = "the confirmation no longer matches";
+
+#[test]
+fn cancel_checks_the_confirmed_attempt() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &[])]);
+    let o = fx
+        .hm(&["cancel", &id, "a", "--expect-attempt", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&format!(
+            "{NO_MATCH}: attempt is 0, not 1; nothing was changed"
+        )),
+        "{o:?}"
+    );
+    // Nothing was written: no database was made, so no rows of a plan that
+    // was never run either.
+    assert!(!fx.repo.join(".git/hm/work.db").exists());
+    for cmd in ["stop", "continue"] {
+        let o = fx
+            .hm(&[cmd, &id, "a", "--expect-attempt", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!(
+                "{NO_MATCH}: attempt is 0, not 1; nothing was changed"
+            )),
+            "{cmd}: {o:?}"
+        );
+    }
+    assert!(!fx.repo.join(".git/hm/work.db").exists());
+    let rows: i64 = fx
+        .db()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(
+        fx.ok(&["cancel", &id, "a", "--expect-attempt", "0"]),
+        "Cancelled a of p1 (it was planned).\n"
+    );
+    assert_eq!(fx.state(&id, "a").0, "cancelled");
+    // A value that is not a number is an option error.
+    let o = fx
+        .hm(&["cancel", &id, "b", "--expect-attempt", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(NO_MATCH));
+    // A command that takes no task options refuses them.
+    let o = fx.hm(&["hold", "--expect-attempt", "0"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn hold_of_another_repository_is_refused_and_a_linked_worktree_is_accepted() {
+    let fx = Fx::new();
+    let other = TempDir::new("queue-other");
+    git(&other.0, &["init", "-q", "-b", "main"]);
+    let o = fx
+        .hm(&["hold", "--expect-repo", other.0.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let canon = |p: PathBuf| std::fs::canonicalize(p.join(".git")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&format!(
+            "{NO_MATCH}: repo is {}, not {}; nothing was changed",
+            canon(fx.repo.clone()).display(),
+            canon(other.0.clone()).display()
+        )),
+        "{o:?}"
+    );
+    assert_eq!(queue_json(&fx)["held"], false);
+    let linked = fx.root.0.join("linked");
+    git(
+        &fx.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "-b",
+            "side",
+        ],
+    );
+    assert_eq!(
+        fx.ok(&["hold", "--expect-repo", linked.to_str().unwrap()]),
+        "starts are held\n"
+    );
+    assert_eq!(queue_json(&fx)["held"], true);
+    assert_eq!(
+        fx.ok(&["release", "--expect-repo", linked.to_str().unwrap()]),
+        "starts are released\n"
+    );
+    assert_eq!(queue_json(&fx)["held"], false);
+}
+
+#[test]
+fn queue_json_gives_the_newest_approval_row_id() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    assert_eq!(queue_json(&fx)["plans"][0]["approval_id"], Value::Null);
+    fx.ok(&["plan", "approve", &id]);
+    let first = queue_json(&fx)["plans"][0]["approval_id"].as_i64().unwrap();
+    fx.ok(&["plan", "approve", &id]);
+    let second = queue_json(&fx)["plans"][0]["approval_id"].as_i64().unwrap();
+    assert!(second > first);
+    let newest: i64 = fx
+        .db()
+        .query_row("SELECT MAX(id) FROM approvals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(second, newest);
+}
+
 // ---------------------------------------------------------------- v2 facts
 
 fn queue_json(fx: &Fx) -> Value {
@@ -1061,7 +1185,7 @@ fn a_not_cleaned_line_follows_its_task() {
         "  p1-a-2 is not cleaned: branch is checked out",
         "  p1-b-1 is not cleaned: skipped: pull request is recorded",
         "supervisor needed: run hm work --watch",
-        "p1  approved",
+        "p1  finished",
         "  a  merged",
         "    not cleaned  p1-a-2  branch is checked out",
         "    not cleaned  p1-a-1",
@@ -1448,7 +1572,7 @@ fn needs_you_has_a_line_of_each_kind_in_order() {
         n[0],
         json!({"id": "needs_person:p1:c", "kind": "needs_person",
                "text": "c of p1 needs you: stalled", "plan": "p1", "key": "c",
-               "thread": null})
+               "thread": null, "actions": ["cancel", "continue"]})
     );
     assert_eq!(n[3]["key"], "b");
     assert_eq!(n[3]["thread"], Value::Null);
@@ -1490,6 +1614,254 @@ fn the_text_lists_what_waits_under_needs_you_and_nothing_when_nothing_does() {
     let text = fx.ok(&["queue"]);
     assert!(!text.contains("Needs you:"), "{text}");
     assert_eq!(queue_json(&fx)["needs_you"], json!([]));
+}
+
+fn plan_actions(v: &Value, plan: &str) -> Value {
+    let p = v["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == plan)
+        .unwrap();
+    p["actions"].clone()
+}
+
+fn task_actions(v: &Value, plan: &str, key: &str) -> Value {
+    let p = v["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == plan)
+        .unwrap();
+    let t = p["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .unwrap();
+    t["actions"].clone()
+}
+
+fn entry<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == id)
+        .unwrap_or_else(|| panic!("no entry {id} in {v}"))
+}
+
+#[test]
+fn the_top_level_offers_hold_and_then_release() {
+    let fx = one_planned_task();
+    assert_eq!(queue_json(&fx)["actions"], json!(["hold"]));
+    fx.ok(&["hold"]);
+    assert_eq!(queue_json(&fx)["actions"], json!(["release"]));
+    fx.ok(&["release"]);
+    assert_eq!(queue_json(&fx)["actions"], json!(["hold"]));
+}
+
+#[test]
+fn approve_is_offered_for_a_plan_that_is_not_approved_and_loads() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    let broken = imported(&fx, &[("a", &[])]);
+    std::fs::write(
+        fx.repo.join(format!(".git/hm/plans/{broken}/plan.yaml")),
+        "not: [a plan",
+    )
+    .unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(plan_actions(&v, &id), json!(["approve"]));
+    // A plan that does not load cannot be previewed, so it is not offered.
+    assert_eq!(plan_actions(&v, &broken), json!([]));
+    fx.ok(&["plan", "approve", &id]);
+    let v = queue_json(&fx);
+    assert_eq!(plan_actions(&v, &id), json!([]));
+    assert_eq!(plan_actions(&v, &broken), json!([]));
+}
+
+#[test]
+fn a_publish_entry_has_its_run_dir_and_the_publish_action() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Approved, Some("abc123")).unwrap();
+    let v = queue_json(&fx);
+    let n = entry(&v, "publish:p1:a");
+    assert_eq!(n["actions"], json!(["publish"]));
+    let run_dir = std::path::absolute(fx.runs())
+        .unwrap()
+        .join("p1-a-1")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(n["run_dir"], run_dir);
+    assert!(n.get("abandon").is_none());
+    // The other kinds have neither field.
+    let fx = every_kind();
+    let v = queue_json(&fx);
+    for id in [
+        "needs_person:p1:c",
+        "blocked:p1:f",
+        "ready:p1:b",
+        "halted:p2",
+    ] {
+        assert!(entry(&v, id).get("run_dir").is_none(), "{id}");
+        assert!(entry(&v, id).get("abandon").is_none(), "{id}");
+    }
+    assert_eq!(entry(&v, "blocked:p1:f")["actions"], json!(["cancel"]));
+    assert_eq!(entry(&v, "halted:p2")["actions"], json!([]));
+    assert_eq!(entry(&v, "ready:p1:b")["actions"], json!([]));
+}
+
+#[test]
+fn a_cleanup_entry_offers_clean_with_abandon_for_a_thread_with_no_pull_request() {
+    let fx = uncleaned();
+    // The earlier attempt of `a` was abandoned; give it a note too.
+    fx.db()
+        .execute(
+            "UPDATE attempts SET clean_note = 'left over' WHERE thread_id = 'p1-a-1'",
+            [],
+        )
+        .unwrap();
+    let v = queue_json(&fx);
+    let run_dir = |t: &str| {
+        std::path::absolute(fx.runs())
+            .unwrap()
+            .join(t)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let merged = entry(&v, "cleanup:p1-a-2");
+    assert_eq!(merged["actions"], json!(["clean"]));
+    assert_eq!(merged["abandon"], false);
+    assert_eq!(merged["run_dir"], run_dir("p1-a-2"));
+    let abandoned = entry(&v, "cleanup:p1-a-1");
+    assert_eq!(abandoned["actions"], json!(["clean"]));
+    assert_eq!(abandoned["abandon"], true);
+    assert_eq!(abandoned["run_dir"], run_dir("p1-a-1"));
+    // A cancelled task with no pull request is cleaned with `--abandon`.
+    let cancelled = entry(&v, "cleanup:p1-b-1");
+    assert_eq!(cancelled["actions"], json!(["clean"]));
+    assert_eq!(cancelled["abandon"], true);
+}
+
+#[test]
+fn a_cleanup_entry_of_a_cancelled_task_with_a_pull_request_offers_nothing_and_says_why() {
+    let fx = uncleaned();
+    let url = "https://github.com/org/repo/pull/9";
+    fx.set("p1", "b", "cancelled", None, Some(url));
+    let v = queue_json(&fx);
+    let n = entry(&v, "cleanup:p1-b-1");
+    assert_eq!(n["actions"], json!([]));
+    assert!(
+        n["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("; the task is cancelled and has a pull request"),
+        "{n}"
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("  p1-b-1 is not cleaned: skipped: pull request is recorded; the task is cancelled and has a pull request\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_cleanup_entry_waits_while_a_task_stacked_on_it_is_open() {
+    let fx = uncleaned();
+    // `c` is stacked on `a` and its pull request is open.
+    fx.db()
+        .execute(
+            "UPDATE attempts SET parent_key = 'a' WHERE thread_id = 'p1-c-1'",
+            [],
+        )
+        .unwrap();
+    let url = "https://github.com/org/repo/pull/3";
+    fx.set("p1", "c", "pr_open", None, Some(url));
+    let v = queue_json(&fx);
+    let n = entry(&v, "cleanup:p1-a-2");
+    assert_eq!(n["actions"], json!([]));
+    assert!(
+        n["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("; c, stacked on it, is pr_open"),
+        "{n}"
+    );
+    fx.set("p1", "c", "merged", None, Some(url));
+    let v = queue_json(&fx);
+    assert_eq!(entry(&v, "cleanup:p1-a-2")["actions"], json!(["clean"]));
+}
+
+#[test]
+fn the_continue_that_is_listed_is_accepted_and_none_is_listed_once_the_starts_are_used() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None).unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(task_actions(&v, "p1", "a"), json!(["cancel", "continue"]));
+    let o = fx.hm(&["continue", "p1", "a"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(fx.state("p1", "a"), ("planned".into(), None));
+    // The second start is the last one.
+    fx.record("p1", "a");
+    work::finish_attempt(&mut fx.db(), "p1-a-2", Outcome::Stalled, None).unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(task_actions(&v, "p1", "a"), json!(["cancel"]));
+    let o = fx.hm(&["continue", "p1", "a"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has used its 2 starts"),
+        "{o:?}"
+    );
+    assert_eq!(
+        fx.state("p1", "a"),
+        ("needs_person".into(), Some("stalled".into()))
+    );
+}
+
+#[test]
+fn a_running_task_offers_stop_and_not_cancel() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    let v = queue_json(&fx);
+    assert_eq!(task_actions(&v, "p1", "a"), json!(["stop"]));
+}
+
+#[test]
+fn a_finished_plan_whose_configuration_changed_is_headed_finished() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "merged", None, None);
+    let config = fx.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("gate: \"true\"", "gate: \"false\"")).unwrap();
+    let text = fx.ok(&["queue"]);
+    assert!(text.starts_with("p1  finished\n"), "{text}");
+    assert!(!text.contains("CHANGED"), "{text}");
+    assert_eq!(queue_json(&fx)["plans"][0]["finished"], true);
+}
+
+#[test]
+fn a_finished_plan_that_does_not_load_is_headed_finished_with_the_load_error() {
+    let fx = one_planned_task();
+    fx.set("p1", "a", "merged", None, None);
+    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.starts_with("p1  finished  the plan does not load: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_cancel_is_not_listed_for_a_cancelled_task_and_a_repeat_is_still_accepted() {
+    let fx = one_planned_task();
+    assert_eq!(task_actions(&queue_json(&fx), "p1", "a"), json!(["cancel"]));
+    fx.ok(&["cancel", "p1", "a"]);
+    assert_eq!(task_actions(&queue_json(&fx), "p1", "a"), json!([]));
+    fx.ok(&["cancel", "p1", "a"]);
+    assert_eq!(fx.state("p1", "a"), ("cancelled".into(), None));
 }
 
 #[test]

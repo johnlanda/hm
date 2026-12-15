@@ -38,7 +38,13 @@ USAGE
       Validate a plan file (check prints one line per task); import also
       stores it as hm/plans/p<n> in the repository's common Git directory
       and prints p<n>.
-  hm plan approve <id> [--repo <path>]
+  hm plan preview <id> [--repo <path>]
+      Print, as one JSON object and writing nothing, the stored plan's hash,
+      the configuration's hash and text, the resolved publish destination
+      with its hash, and each task as `hm plan render` prints it. Fails as
+      approve would.
+  hm plan approve <id> [--repo <path>] [--expect-repo <dir>]
+      [--expect-plan <hash>] [--expect-config <hash>] [--expect-destination <hash>]
       Record a person's approval of stored plan <id>: its hash, the hash of
       the configuration (which must have publish) and the resolved publish
       destination, which is printed with the number of tasks.
@@ -81,6 +87,12 @@ USAGE
       cleanup go on; nothing is cancelled. The flag is stored in the work
       database. Both are idempotent and print `starts are held` or
       `starts are released`.
+
+  hm cancel, stop, continue, hold and release also take --expect-repo <dir>;
+  cancel, stop and continue also take --expect-approval <n|none> and
+  --expect-attempt <n>. They are refused, changing nothing, unless <dir> is
+  in the same repository and the plan's newest approval (its row id, or
+  none) and the task's newest attempt (its number, or 0) are as given.
 
   hm work [<plan id>] [--repo <path>] [--run-root <path>] [--watch]
       Supervise the approved plan: start its tasks as threads, up to the
@@ -129,19 +141,27 @@ USAGE
   hm notice --run-dir <path> [--ack]
                                Read the final notice; --ack marks it read.
   hm pr     --run-dir <path> [--remote <name>] [--base <branch>] [--draft]
-            [--repo <owner>/<name>] [--dry-run]
+            [--repo <owner>/<name>] [--dry-run [--json]]
+            [--expect-repo <dir>] [--expect-commit <sha>]
+            [--expect-destination <hash>] [--expect-text <hash>]
                                Push an approved thread's commit to branch
                                hm/<id> on the remote (default origin) and open
                                a pull request with `gh`. Repeatable. Without
                                --repo the remote must be on github.com (not
                                so for a thread with a recorded destination).
                                --dry-run prints the title and body only (and
-                               the destination, for a thread that has one).
+                               the destination, for a thread that has one);
+                               with --json it prints one JSON object holding
+                               the commit, destination, text and their hashes.
+                               The --expect-* options refuse, changing
+                               nothing, unless the repository, commit,
+                               destination hash or text hash (title, newline,
+                               body) are those confirmed.
                                A thread started with publish in the
                                configuration is pushed to the address recorded
                                at its start; --remote, --repo and --base are
                                then refused.
-  hm clean  --run-dir <path> [--keep-remote | --abandon]
+  hm clean  --run-dir <path> [--keep-remote | --abandon] [--expect-repo <dir>]
                                After the pull request is merged, remove the
                                thread's worktree, local branch hm/<id> and
                                remote branch hm/<id> (--keep-remote keeps it).
@@ -206,6 +226,9 @@ fn real_main() -> Result<ExitCode> {
         if opts.contains_key("dry-run") {
             bail!("--dry-run is only for `hm pr`");
         }
+        if opts.contains_key("json") {
+            bail!("--json is only for `hm pr --dry-run`");
+        }
         if opts.contains_key("keep-remote") {
             bail!("--keep-remote is only for `hm clean`");
         }
@@ -239,7 +262,7 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve <id> or \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview <id> or \
              hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -247,7 +270,7 @@ fn real_main() -> Result<ExitCode> {
             bail!(PLAN_USAGE);
         };
         let sub = sub.as_str();
-        if !matches!(sub, "check" | "import" | "approve" | "render") {
+        if !matches!(sub, "check" | "import" | "approve" | "preview" | "render") {
             bail!(PLAN_USAGE);
         }
         let key = if sub == "render" {
@@ -260,9 +283,17 @@ fn real_main() -> Result<ExitCode> {
             None
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo", "run-root"])?;
+        require_utf8(&raw, &["repo", "run-root", "expect-repo"])?;
         let allowed: &[&str] = if sub == "render" {
             &["repo", "run-root"]
+        } else if sub == "approve" {
+            &[
+                "repo",
+                "expect-repo",
+                "expect-plan",
+                "expect-config",
+                "expect-destination",
+            ]
         } else {
             &["repo"]
         };
@@ -270,8 +301,17 @@ fn real_main() -> Result<ExitCode> {
             bail!("--{name} is not an option of `hm plan {sub}`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        if sub == "approve" {
+            let expect_repo = raw.get("expect-repo").map(PathBuf::from);
+            check_expected_repo(expect_repo.as_deref(), &repo)?;
+        }
         if let Some(key) = key {
             print!("{}", hm::queue::render_task(&file, &key, &repo)?);
+        } else if sub == "preview" {
+            let id = file
+                .to_str()
+                .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+            println!("{}", hm::approval::preview(&repo, id)?);
         } else if sub == "check" {
             print!("{}", hm::plan::summary(&hm::plan::check(&file, &repo)?));
         } else {
@@ -281,7 +321,12 @@ fn real_main() -> Result<ExitCode> {
                 let id = file
                     .to_str()
                     .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
-                let done = hm::approval::approve(&repo, id)?;
+                let expected = hm::approval::Expected {
+                    plan: opts.get("expect-plan").cloned(),
+                    config: opts.get("expect-config").cloned(),
+                    destination: opts.get("expect-destination").cloned(),
+                };
+                let done = hm::approval::approve_expecting(&repo, id, &expected)?;
                 println!(
                     "Approved plan {id}: {} task{}\n{}",
                     done.tasks,
@@ -322,11 +367,10 @@ fn real_main() -> Result<ExitCode> {
     }
     if command == "hold" || command == "release" {
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm {command}`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, _) = parse_expectations(&opts, &raw, &command, false)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
         let hold = command == "hold";
         hm::work::set_held(&mut hm::approval::open(&repo)?, hold)?;
         println!("starts are {}", if hold { "held" } else { "released" });
@@ -339,12 +383,11 @@ fn real_main() -> Result<ExitCode> {
             bail!(CANCEL_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm cancel`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "cancel", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::cancel(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!("{}", hm::queue::cancel(&repo, &plan_id, &key, &expect)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stop" {
@@ -354,12 +397,11 @@ fn real_main() -> Result<ExitCode> {
             bail!(STOP_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm stop`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "stop", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::stop_task(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!("{}", hm::queue::stop_task(&repo, &plan_id, &key, &expect)?);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "continue" {
@@ -369,12 +411,14 @@ fn real_main() -> Result<ExitCode> {
             bail!(CONTINUE_USAGE);
         };
         let (opts, raw) = parse_os_options(args)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
-            bail!("--{name} is not an option of `hm continue`");
-        }
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let (expect_repo, expect) = parse_expectations(&opts, &raw, "continue", true)?;
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
-        print!("{}", hm::queue::continue_task(&repo, &plan_id, &key)?);
+        check_expected_repo(expect_repo.as_deref(), &repo)?;
+        print!(
+            "{}",
+            hm::queue::continue_task(&repo, &plan_id, &key, &expect)?
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {
@@ -434,6 +478,9 @@ fn real_main() -> Result<ExitCode> {
             if opts.contains_key("dry-run") {
                 bail!("--dry-run is only for `hm pr`");
             }
+            if opts.contains_key("json") {
+                bail!("--json is only for `hm pr --dry-run`");
+            }
             if opts.contains_key("keep-remote") {
                 bail!("--keep-remote is only for `hm clean`");
             }
@@ -453,9 +500,17 @@ fn real_main() -> Result<ExitCode> {
         return result;
     }
     let (opts, raw) = parse_os_options(args)?;
-    require_utf8(&raw, &[])?;
+    let paths: &[&str] = if matches!(command.as_str(), "pr" | "clean") {
+        &["expect-repo"]
+    } else {
+        &[]
+    };
+    require_utf8(&raw, paths)?;
     if command != "pr" && opts.contains_key("dry-run") {
         bail!("--dry-run is only for `hm pr`");
+    }
+    if command != "pr" && opts.contains_key("json") {
+        bail!("--json is only for `hm pr --dry-run`");
     }
     if command != "clean" && opts.contains_key("keep-remote") {
         bail!("--keep-remote is only for `hm clean`");
@@ -466,8 +521,8 @@ fn real_main() -> Result<ExitCode> {
     match command.as_str() {
         "status" => status(&opts),
         "notice" => notice(&opts),
-        "pr" => pr(&opts),
-        "clean" => clean(&opts),
+        "pr" => pr(&opts, &raw),
+        "clean" => clean(&opts, &raw),
         "log" => {
             let (store, cfg) = open_run(&opts)?;
             print!("{}", store.export_jsonl(str_field(&cfg, "id")?)?);
@@ -514,7 +569,15 @@ fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
+            "abandon"
+                | "ack"
+                | "all"
+                | "dismiss"
+                | "draft"
+                | "dry-run"
+                | "json"
+                | "keep-remote"
+                | "watch"
         ) {
             opts.insert(name.to_string(), "true".to_string());
             raw.insert(name.to_string(), OsString::from("true"));
@@ -546,7 +609,15 @@ fn early_id(args: &[OsString]) -> Option<&str> {
         };
         if matches!(
             name,
-            "abandon" | "ack" | "all" | "dismiss" | "draft" | "dry-run" | "keep-remote" | "watch"
+            "abandon"
+                | "ack"
+                | "all"
+                | "dismiss"
+                | "draft"
+                | "dry-run"
+                | "json"
+                | "keep-remote"
+                | "watch"
         ) {
             i += 1;
             continue;
@@ -565,6 +636,59 @@ fn require_utf8(raw: &RawOptions, paths: &[&str]) -> Result<()> {
         if !paths.contains(&name.as_str()) && value.to_str().is_none() {
             bail!("--{name} is not valid UTF-8");
         }
+    }
+    Ok(())
+}
+
+/// The `--expect-*` options of `hm cancel`, `stop`, `continue`, `hold` and
+/// `release`, after refusing every other option but `--repo`. `task` says
+/// whether the command takes `--expect-approval` and `--expect-attempt`.
+fn parse_expectations(
+    opts: &Options,
+    raw: &RawOptions,
+    command: &str,
+    task: bool,
+) -> Result<(Option<PathBuf>, hm::work::Expect)> {
+    let allowed: &[&str] = if task {
+        &["repo", "expect-repo", "expect-approval", "expect-attempt"]
+    } else {
+        &["repo", "expect-repo"]
+    };
+    if let Some(name) = opts.keys().find(|n| !allowed.contains(&n.as_str())) {
+        bail!("--{name} is not an option of `hm {command}`");
+    }
+    let mut expect = hm::work::Expect::default();
+    if let Some(v) = opts.get("expect-approval") {
+        expect.approval = Some(match v.as_str() {
+            "none" => None,
+            n => Some(
+                n.parse::<i64>()
+                    .map_err(|_| anyhow!("--expect-approval needs a number or none, not {v:?}"))?,
+            ),
+        });
+    }
+    if let Some(v) = opts.get("expect-attempt") {
+        expect.attempt = Some(
+            v.parse::<i64>()
+                .map_err(|_| anyhow!("--expect-attempt needs a number, not {v:?}"))?,
+        );
+    }
+    Ok((raw.get("expect-repo").map(PathBuf::from), expect))
+}
+
+/// Refuse unless `expected` and `repo` have the same common Git directory.
+fn check_expected_repo(expected: Option<&Path>, repo: &Path) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let want = std::fs::canonicalize(hm::git::common_dir(expected)?)?;
+    let now = std::fs::canonicalize(hm::git::common_dir(repo)?)?;
+    if want != now {
+        bail!(
+            "the confirmation no longer matches: repo is {}, not {}; nothing was changed",
+            now.display(),
+            want.display()
+        );
     }
     Ok(())
 }
@@ -1222,7 +1346,12 @@ fn status(opts: &Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn pr(opts: &Options) -> Result<ExitCode> {
+fn pr(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
+    let json = opts.contains_key("json");
+    if json && !opts.contains_key("dry-run") {
+        bail!("--json is only for `hm pr --dry-run`");
+    }
+    let expect_repo = raw.get("expect-repo").map(PathBuf::from);
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     // One `hm pr` at a time, and never beside a running engine.
     let _lock = RunLock::acquire(&run_dir)?;
@@ -1257,6 +1386,18 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         };
         bail!("task {key} of {plan_id} is {what}; nothing was pushed");
     }
+    // What a person confirmed, against what would be published now; before
+    // the scan, the fetch and the push intent.
+    check_expected_repo(expect_repo.as_deref(), Path::new(str_field(&cfg, "repo")?))?;
+    hm::pr::check_expected(
+        &store,
+        &cfg,
+        &hm::pr::Expected {
+            commit: opts.get("expect-commit").cloned(),
+            destination: opts.get("expect-destination").cloned(),
+            text: opts.get("expect-text").cloned(),
+        },
+    )?;
     // Before the base is looked up (which may fetch) and before the push
     // intent is recorded: a refusal touches nothing and changes no state.
     if !dry {
@@ -1276,6 +1417,20 @@ fn pr(opts: &Options) -> Result<ExitCode> {
         hm::pr::StackBase::Unstacked => None,
         hm::pr::StackBase::Recorded(url) => {
             if dry {
+                if json {
+                    let (commit, text) = hm::pr::preview_text(&store, &cfg)?;
+                    // The base the pull request was opened against, as the
+                    // stack stands now.
+                    let base = match &conn {
+                        Some(conn) => match hm::pr::stack_base_below(conn, &cfg, &run_dir)? {
+                            hm::pr::StackBase::Branch(b) => Some(b),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    print_pr_json(&cfg, &commit, &text, base.as_deref(), Some(&url))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 println!("{url}");
                 if let Some(scan) = cfg.get("scan").and_then(Value::as_str) {
                     println!("Scan: {scan} (not run)");
@@ -1305,6 +1460,18 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     };
     if dry {
         let text = hm::pr::dry_run(&store, &cfg)?;
+        if json {
+            let (commit, _) = hm::pr::preview_text(&store, &cfg)?;
+            let recorded_url = store.pull_request(str_field(&cfg, "id")?)?.map(|p| p.url);
+            print_pr_json(
+                &cfg,
+                &commit,
+                &text,
+                stack_base.as_deref(),
+                recorded_url.as_deref(),
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         if let Some(dest) = &recorded {
             println!("Destination:\n{}\n", dest.describe());
         }
@@ -1388,7 +1555,34 @@ fn pr(opts: &Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn clean(opts: &Options) -> Result<ExitCode> {
+/// `hm pr --dry-run --json`: the commit, destination and text a person
+/// confirms, with the hashes to pass back.
+fn print_pr_json(
+    cfg: &Value,
+    commit: &str,
+    text: &hm::pr::PrText,
+    base: Option<&str>,
+    url: Option<&str>,
+) -> Result<()> {
+    let repo = Path::new(str_field(cfg, "repo")?);
+    let out = serde_json::json!({
+        "version": 1,
+        "thread": str_field(cfg, "id")?,
+        "commit": commit,
+        "destination": hm::pr::recorded_destination(cfg)?,
+        "destination_hash": hm::pr::recorded_destination_hash(cfg)?,
+        "base": base,
+        "title": text.title,
+        "body": text.body,
+        "text_hash": hm::pr::text_hash(repo, text)?,
+        "scan": cfg.get("scan").and_then(Value::as_str),
+        "url": url,
+    });
+    println!("{out}");
+    Ok(())
+}
+
+fn clean(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
     let (keep_remote, abandon) = (
         opts.contains_key("keep-remote"),
         opts.contains_key("abandon"),
@@ -1399,6 +1593,10 @@ fn clean(opts: &Options) -> Result<ExitCode> {
     let run_dir = fs::canonicalize(required(opts, "run-dir")?).context("--run-dir")?;
     let _lock = RunLock::acquire(&run_dir)?;
     let (mut store, cfg) = open_run_dir(&run_dir)?;
+    check_expected_repo(
+        raw.get("expect-repo").map(PathBuf::from).as_deref(),
+        Path::new(str_field(&cfg, "repo")?),
+    )?;
     hm::clean::clean(&mut store, &cfg, keep_remote, abandon)?;
     Ok(ExitCode::SUCCESS)
 }

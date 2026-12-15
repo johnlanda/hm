@@ -16,8 +16,8 @@ import { exec, home, checking, focused, panes, theme, run, props, notify, openOv
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
 const DONE_KEY = "hm.command-done"; // the dialog publishes here after a command succeeds
-const STARTED_KEY = "hm.supervisor-started"; // startSupervisor publishes here, so the panel reads the queue on the next polls
-const STARTED_POLLS = 5; // polls that each re-read the queue after a supervisor start
+const STARTED_KEY = "hm.supervisor-started"; // startSupervisor publishes here the time until which every poll reads the queue
+const STARTED_WINDOW_MS = 10000;
 const NEWER_HM = "this panel needs a newer hm";
 
 // `hm` as the person's shell finds it, else where the build installs it.
@@ -48,7 +48,7 @@ function terminalPane(folder) {
 
 // Splits a pane running the supervisor for the whole repository.
 function startSupervisor(folder, pane) {
-  setShared(STARTED_KEY, String(Date.now()));
+  setShared(STARTED_KEY, String(Date.now() + STARTED_WINDOW_MS));
   run("pane.split", { direction: "down", pane, argv: [program, "work", "--repo", folder, "--watch"] });
 }
 
@@ -77,8 +77,6 @@ export default class Hm extends View {
     this.prev = null; // { needs, finished } of the last snapshot of this repository
     this.ticks = 0;
     this.seenDone = shared(DONE_KEY); // the last value of DONE_KEY acted on
-    this.seenStarted = shared(STARTED_KEY); // the last value of STARTED_KEY acted on
-    this.startedPolls = 0; // polls left that re-read the queue after a supervisor start
     this.busy = false;
     this.showFinished = false;
     if (checking()) return;
@@ -91,14 +89,6 @@ export default class Hm extends View {
   // elsewhere (a log viewer, a shell at home) leaves the shown one in place.
   poll(cx) {
     this.ticks += 1;
-    const started = shared(STARTED_KEY);
-    if (started !== this.seenStarted) {
-      this.seenStarted = started;
-      this.startedPolls = STARTED_POLLS;
-    }
-    // The window counts reads a poll starts (in refresh), so a poll that only
-    // resolves a directory, or finds a read running, leaves it pending.
-    const soon = this.startedPolls > 0;
     const cwd = focusedFolder();
     if (cwd && cwd !== this.cwd) {
       this.cwd = cwd;
@@ -121,16 +111,15 @@ export default class Hm extends View {
       // started before the command, so a new one follows when it ends.
       const told = done !== this.seenDone && !this.busy;
       if (told) this.seenDone = done;
-      if (told || soon || this.ticks % REFRESH_EVERY === 0) this.refresh(cx, soon);
+      // Until the time startSupervisor recorded, every poll reads the queue.
+      const soon = Date.now() < Number(shared(STARTED_KEY));
+      if (told || soon || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
     }
   }
 
-  // `fromPoll`: a poll started this read, so it counts toward the window
-  // after a supervisor start. The Refresh button's reads do not.
-  refresh(cx, fromPoll = false) {
+  refresh(cx) {
     if (this.busy || !this.folder) return cx.notify();
     this.busy = true;
-    if (fromPoll && this.startedPolls > 0) this.startedPolls -= 1;
     const folder = this.folder;
     cx.spawn(async (cx) => {
       try {

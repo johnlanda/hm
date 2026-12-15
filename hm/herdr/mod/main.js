@@ -11,11 +11,11 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay } from "herdr";
+import { exec, home, checking, focused, panes, theme, run, props, notify, openOverlay, closeOverlay, shared, setShared } from "herdr";
 
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
-const FAST_MS = 60000; // after a dialog opens, refresh on every poll for this long
+const DONE_KEY = "hm.command-done"; // the dialog publishes here after a command succeeds
 const NEWER_HM = "this panel needs a newer hm";
 
 // `hm` as the person's shell finds it, else where the build installs it.
@@ -73,7 +73,7 @@ export default class Hm extends View {
     this.error = null;
     this.prev = null; // { needs, finished } of the last snapshot of this repository
     this.ticks = 0;
-    this.fastUntil = 0; // until then the queue is re-read on every poll
+    this.seenDone = shared(DONE_KEY); // the last value of DONE_KEY acted on
     this.busy = false;
     this.showFinished = false;
     if (checking()) return;
@@ -102,7 +102,12 @@ export default class Hm extends View {
         this.prev = null;
         this.refresh(cx);
       });
-    } else if (this.ticks % REFRESH_EVERY === 0 || Date.now() < this.fastUntil) this.refresh(cx);
+    } else {
+      const done = shared(DONE_KEY);
+      const told = done !== this.seenDone;
+      this.seenDone = done;
+      if (told || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
+    }
   }
 
   refresh(cx) {
@@ -153,10 +158,7 @@ export default class Hm extends View {
     for (const id of finished) if (!prev.finished.has(id)) notify({ title: `hm: ${id} is finished`, body: "", level: "success" });
   }
 
-  // The dialog is a separate overlay that cannot tell the panel its command
-  // succeeded, so the panel re-reads the queue on every poll for a minute.
   dialogFor(kind, extra, size) {
-    this.fastUntil = Date.now() + FAST_MS;
     openOverlay({ mod: "hm", kind: "dialog", modal: true, width: size[0], height: size[1], props: { dialog: kind, folder: this.folder, pane: terminalPane(this.folder), ...extra } });
   }
 
@@ -167,7 +169,7 @@ export default class Hm extends View {
   }
 
   button(t, id, label, onClick, strong) {
-    return div().id(id).px(7).h(22).flex().items_center().rounded(5).text_size(12).cursor_pointer()
+    return div().id(id).px(7).h(21).flex().items_center().rounded(5).text_size(12).cursor_pointer()
       .border_1().border_color(strong ? t.solid : t.input).bg(strong ? t.solid : t.raised)
       .text_color(strong ? t.solid_foreground : t.foreground)
       .hover((s) => s.opacity(0.85))
@@ -197,13 +199,13 @@ export default class Hm extends View {
   }
 
   planBlock(t, plan) {
-    const head = h_flex().px(10).h(30).items_center().gap(8)
+    const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(12).text_color(plan.halted ? t.blocked : t.muted)
         .child(plan.halted ?? "approved"));
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
-      return h_flex().id(`plan-${plan.id}`).px(10).h(28).items_center().gap(8).text_size(12).text_color(t.dim)
+      return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
         .child(div().child(plan.id))
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
@@ -230,7 +232,7 @@ export default class Hm extends View {
   needsYou(t) {
     const list = this.data.needs_you ?? [];
     if (list.length === 0) return div().id("hm-needs").flex_none().px(10).pb(6).text_color(t.muted).child("Nothing needs you.");
-    const head = div().px(10).h(26).flex().items_center().font_semibold().child("Needs you");
+    const head = div().px(10).h(25).flex().items_center().font_semibold().child("Needs you");
     const rows = list.map((n) => {
       const group = n.kind === "ready" ? (this.data.ready ?? []).find((g) => g.plan === n.plan && g.members.includes(n.key)) : null;
       const plan = this.data.plans.find((p) => p.id === n.plan);
@@ -266,7 +268,7 @@ export default class Hm extends View {
       : plans.length === 0 ? "No plans here. Import one with `hm plan import <file>`."
       : null;
     return v_flex().id("hm-root").size_full().bg(t.chrome).text_size(13).text_color(t.foreground)
-      .child(h_flex().h(34).px(10).items_center().gap(8)
+      .child(h_flex().h(33).px(10).items_center().gap(8)
         .child(div().font_semibold().child("hm"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(name))
         .when(!!this.data && (this.data.actions ?? []).includes("hold"), (el) => el.child(this.button(t, "hold", ACTION_LABEL.hold, () => this.dialogFor("hold", {}, [480, 220]))))
@@ -279,7 +281,7 @@ export default class Hm extends View {
         : v_flex().id("hm-plans").flex_1().min_h(0).overflow_y_scrollbar().children(active.map((p) => this.planBlock(t, p)))
           .when(active.length === 0, (el) => el.child(div().px(10).py(8).text_color(t.muted).child("No active plans."))))
       .when(!body && finished.length > 0, (el) => el.child(v_flex().id("hm-finished").flex_none().border_t_1().border_color(t.border)
-        .child(h_flex().id("hm-finished-head").px(10).h(30).items_center().gap(6).text_size(12).text_color(t.muted).cursor_pointer()
+        .child(h_flex().id("hm-finished-head").px(10).h(29).items_center().gap(6).text_size(12).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
             this.showFinished = !this.showFinished;
@@ -383,6 +385,7 @@ export default class Hm extends View {
         if (r.code === 0) {
           notify({ title: `hm ${args[0] === "plan" ? "plan approve" : args[0]}`, body: r.stdout.trim(), level: "success" });
           if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
+          setShared(DONE_KEY, String(Date.now()));
           return closeOverlay(p.overlay);
         }
         this.fail(r);
@@ -410,7 +413,7 @@ export default class Hm extends View {
     const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
-    const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(16).child(line)));
+    const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(15).child(line)));
     return v_flex().id("hm-dialog").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;

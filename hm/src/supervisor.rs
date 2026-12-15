@@ -1624,8 +1624,22 @@ impl Supervisor {
         // For the repository, 0 only when nothing waits on a person.
         // A plan halted in the last pass (its destination could not be
         // fetched, say) is in the report even when its approval still verifies.
-        let waiting = self.one.is_none()
-            && (!self.halts.is_empty() || !needs::lines(&self.conn, &self.repo)?.is_empty());
+        // A plan halted only because it was never approved does not count.
+        let mut waiting = false;
+        if self.one.is_none() {
+            for id in self.halts.keys() {
+                if !matches!(
+                    needs::standing(&self.repo, id)?,
+                    needs::Standing::Halted("not approved")
+                ) {
+                    waiting = true;
+                }
+            }
+            waiting = waiting
+                || needs::lines(&self.conn, &self.repo)?
+                    .iter()
+                    .any(|l| !l.is_unapproved());
+        }
         Ok(if waiting {
             ExitCode::from(1)
         } else {

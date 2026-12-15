@@ -1774,6 +1774,55 @@ fn a_finished_plan_is_never_halted_whatever_its_approval() {
     assert_eq!(s.lines("starts"), [format!("{p2}-b-1")]);
 }
 
+/// A repository with a finished approved plan and a second plan, imported.
+fn finished_and_second(s: &Setup) -> (String, String) {
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let plan = hm::plan::load_stored(&p1, &s.repo).unwrap();
+    let mut conn = s.db();
+    work::ensure_tasks(&mut conn, &p1, &plan).unwrap();
+    conn.execute(
+        "UPDATE tasks SET state = 'merged' WHERE plan_id = ?1",
+        [&p1],
+    )
+    .unwrap();
+    drop(conn);
+    let p2 = s.import(&plan_text(None, &[("b", "pb", &[])]));
+    (p1, p2)
+}
+
+#[test]
+fn a_plan_never_approved_is_reported_but_does_not_make_the_status_one() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let (_, p2) = finished_and_second(&s);
+    let f = s.work_all();
+    assert_eq!(f.code, Some(0), "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        [format!(
+            "{p2}  halted  {p2} was never approved; run `hm plan approve {p2}`"
+        )]
+    );
+}
+
+#[test]
+fn a_plan_approved_and_then_edited_still_makes_the_status_one() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let (_, p2) = finished_and_second(&s);
+    s.approve(&p2);
+    std::fs::write(
+        stored_plan(&s, &p2),
+        plan_text(None, &[("b", "pb", &[])]) + "# edited\n",
+    )
+    .unwrap();
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert!(
+        lines_of(&f)[0].starts_with(&format!("{p2}  halted  ")),
+        "{}",
+        f.out
+    );
+}
+
 #[test]
 fn an_open_attempt_whose_plan_does_not_load_blocks_every_start_and_is_still_recorded() {
     let s = Setup::new(&config(3, 3), 0, "NEVER");

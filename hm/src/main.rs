@@ -252,7 +252,9 @@ fn real_main() -> Result<ExitCode> {
         }
         let mut input = Vec::new();
         // An input that cannot be read is an input that cannot be understood.
-        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
+        if std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).is_err() {
+            input.clear();
+        }
         let decision = hm::agents::planner_hook_decision(&input, Path::new(&dir));
         println!("{decision}");
         return Ok(ExitCode::SUCCESS);

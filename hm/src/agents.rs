@@ -657,10 +657,13 @@ fn planner_hook_check(input: &[u8], source: &Path) -> std::result::Result<(), St
         "Grep" | "Glob" => "path",
         other => return Err(format!("the planner may not use {other}")),
     };
-    let input = call.get("tool_input").ok_or("the tool call has no input")?;
+    let input = call
+        .get("tool_input")
+        .filter(|i| i.is_object())
+        .ok_or("the tool call has no input object")?;
     let root = fs::canonicalize(source).map_err(|_| "the planner's folder is unreadable")?;
     let path = match input.get(field) {
-        None | Some(Value::Null) if tool != "Read" => root.clone(),
+        None if tool != "Read" => root.clone(),
         Some(Value::String(p)) if !p.is_empty() => {
             let p = Path::new(p);
             let full = if p.is_absolute() {
@@ -754,6 +757,13 @@ mod planner_hook_tests {
             decide(&source, call("Glob", json!({"pattern": "*"}))).0,
             "allow"
         );
+        // Only an absent path means the folder: not null, not a bad input.
+        assert_eq!(
+            decide(&source, call("Grep", json!({"path": null}))).0,
+            "deny"
+        );
+        assert_eq!(decide(&source, call("Grep", json!(null))).0, "deny");
+        assert_eq!(decide(&source, call("Glob", json!("x"))).0, "deny");
         // A Read has no such default.
         assert_eq!(decide(&source, call("Read", json!({}))).0, "deny");
         fs::remove_dir_all(&root).unwrap();

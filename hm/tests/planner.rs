@@ -17,7 +17,6 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 struct Setup {
     root: TempDir,
     dir: PathBuf,
-    claude: PathBuf,
 }
 
 impl Setup {
@@ -25,7 +24,9 @@ impl Setup {
         let root = TempDir::new(label);
         let dir = root.0.join("planning");
         std::fs::create_dir_all(dir.join("source")).unwrap();
-        let claude = root.0.join("claude");
+        let bin = root.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
         let state = root.0.join("state");
         std::fs::create_dir_all(&state).unwrap();
         let script = format!(
@@ -36,7 +37,7 @@ impl Setup {
         );
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Setup { root, dir, claude }
+        Setup { root, dir }
     }
 
     /// A claude that gives each answer in turn: `answers[n-1]` is the whole
@@ -64,8 +65,11 @@ impl Setup {
     }
 
     fn run(&self, limit: Duration) -> anyhow::Result<Outcome> {
+        // The scripted `claude` is found on an isolated `PATH`, as the real
+        // one is.
+        let path = format!("{}:/usr/bin:/bin", self.root.0.join("bin").display());
         planner::run(&Run {
-            program: OsStr::new(self.claude.as_os_str()),
+            path: Some(OsStr::new(&path)),
             dir: &self.dir,
             model: Some("m1"),
             prompt: "FIRST PROMPT",
@@ -122,7 +126,8 @@ fn a_valid_answer_the_first_time() {
     // The settings are beside source/ and hold the hook.
     let i = args.iter().position(|a| *a == "--settings").unwrap();
     let settings = PathBuf::from(args[i + 1]);
-    assert_eq!(settings.parent().unwrap(), s.dir);
+    let dir = std::fs::canonicalize(&s.dir).unwrap();
+    assert_eq!(settings.parent().unwrap(), dir);
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
     let h = &v["hooks"]["PreToolUse"][0]["hooks"][0];
@@ -132,7 +137,10 @@ fn a_valid_answer_the_first_time() {
         h["command"],
         std::env::current_exe().unwrap().to_str().unwrap()
     );
-    assert_eq!(h["args"][3], s.dir.join("source").to_str().unwrap());
+    assert_eq!(h["args"][3], dir.join("source").to_str().unwrap());
+    // No settings source, so a tracked project file adds nothing.
+    let i = args.iter().position(|a| *a == "--setting-sources").unwrap();
+    assert_eq!(args[i + 1], "");
 }
 
 #[test]

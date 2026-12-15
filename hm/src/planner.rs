@@ -257,12 +257,17 @@ pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_task
 /// The schema of the planner's answer.
 pub fn answer_schema() -> Value {
     let strings = json!({ "type": "array", "items": { "type": "string" } });
+    let mut questions = strings.clone();
+    questions["minItems"] = json!(1);
+    questions["maxItems"] = json!(MAX_QUESTIONS);
     json!({
         "type": "object",
         "additionalProperties": false,
+        "oneOf": [{ "required": ["tasks"] }, { "required": ["questions"] }],
         "properties": {
             "tasks": {
                 "type": "array",
+                "minItems": 1,
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -280,7 +285,7 @@ pub fn answer_schema() -> Value {
                     }
                 }
             },
-            "questions": strings
+            "questions": questions
         }
     })
 }
@@ -290,8 +295,8 @@ const MAX_REJECTIONS: usize = 3;
 
 /// What a planner run needs.
 pub struct Run<'a> {
-    /// The program to start; `claude` outside tests.
-    pub program: &'a OsStr,
+    /// The `PATH` `claude` is looked up on; `None` keeps this process's.
+    pub path: Option<&'a OsStr>,
     /// The planning folder; `source/` and the settings file are inside it.
     pub dir: &'a Path,
     pub model: Option<&'a str>,
@@ -310,9 +315,13 @@ pub struct Run<'a> {
 /// result is a plan, questions or the third rejection. A planner that fails,
 /// or that is still running when the limit passes, is an error.
 pub fn run(run: &Run) -> Result<Outcome> {
-    let source = run.dir.join("source");
+    // Absolute, so Claude, started in `source/`, and the hook find the same
+    // files as this process.
+    let dir = fs::canonicalize(run.dir)
+        .with_context(|| format!("cannot resolve {}", run.dir.display()))?;
+    let source = dir.join("source");
     let exe = std::env::current_exe().context("cannot find this executable")?;
-    let settings = run.dir.join("claude-settings.json");
+    let settings = dir.join("claude-settings.json");
     fs::write(
         &settings,
         serde_json::to_string_pretty(&agents::planner_settings(&exe, &source))?,
@@ -327,7 +336,10 @@ pub fn run(run: &Run) -> Result<Outcome> {
         if left.is_zero() {
             bail!("the planner did not finish within {}s", run.limit.as_secs());
         }
-        let mut cmd = Command::new(run.program);
+        let mut cmd = Command::new("claude");
+        if let Some(path) = run.path {
+            cmd.env("PATH", path);
+        }
         cmd.arg("-p").arg(&text);
         if let Some(model) = run.model {
             cmd.args(["--model", model]);
@@ -337,7 +349,9 @@ pub fn run(run: &Run) -> Result<Outcome> {
             .arg("--strict-mcp-config")
             .arg("--settings")
             .arg(&settings)
-            .args(["--setting-sources", "project"])
+            // No settings source: a tracked `.claude/settings.json` in the
+            // repository must not add hooks. Only the file above is read.
+            .args(["--setting-sources", ""])
             .args(["--json-schema", &schema])
             .current_dir(&source);
         if let Some(id) = &session {

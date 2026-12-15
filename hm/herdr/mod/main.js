@@ -15,6 +15,7 @@ import { exec, home, checking, focused, panes, theme, run, props, notify, openOv
 
 const POLL_MS = 2000;
 const REFRESH_EVERY = 3; // polls between refreshes when nothing else changed
+const NEWER_HM = "this panel needs a newer hm";
 
 // `hm` as the person's shell finds it, else where the build installs it.
 let program = "hm";
@@ -103,7 +104,7 @@ export default class Hm extends View {
           const data = JSON.parse(r.stdout);
           if (data?.version !== 2) {
             this.data = null;
-            this.error = "this panel needs a newer hm";
+            this.error = NEWER_HM;
           } else {
             this.announce(data);
             this.data = data;
@@ -187,6 +188,7 @@ export default class Hm extends View {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
       return h_flex().id(`plan-${plan.id}`).px(10).h(26).items_center().gap(8).text_size(11).text_color(t.dim)
         .child(div().child(plan.id))
+        .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
     if (plan.approval !== "approved")
@@ -216,8 +218,8 @@ export default class Hm extends View {
 
   needsYou(t) {
     const list = this.data.needs_you ?? [];
+    if (list.length === 0) return div().id("hm-needs").flex_none().px(10).pb(6).text_color(t.muted).child("Nothing needs you.");
     const head = div().px(10).h(24).flex().items_center().font_semibold().child("Needs you");
-    if (list.length === 0) return v_flex().id("hm-needs").flex_none().child(head).child(div().px(10).pb(6).text_color(t.muted).child("Nothing needs you."));
     return v_flex().id("hm-needs").flex_none().max_h(220).overflow_y_scrollbar().child(head).children(list.map((n) => {
       const group = n.kind === "ready" ? (this.data.ready ?? []).find((g) => g.plan === n.plan && g.members.includes(n.key)) : null;
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
@@ -229,6 +231,8 @@ export default class Hm extends View {
   render(cx) {
     if (this.dialog) return this.renderDialog(cx);
     const t = theme();
+    if (this.error === NEWER_HM)
+      return v_flex().id("hm-root").size_full().bg(t.chrome).text_size(12).child(div().px(10).py(8).text_color(t.blocked).child(NEWER_HM));
     const name = this.folder ? this.folder.split("/").filter(Boolean).pop() : "";
     const plans = this.data?.plans ?? [];
     const active = plans.filter((p) => !p.finished);

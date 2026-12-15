@@ -230,6 +230,14 @@ pub fn work_remains(
     Ok(false)
 }
 
+impl Line {
+    /// Whether this is the line of a plan halted only because it was never
+    /// approved, which the exit status of `hm work` does not count.
+    pub fn is_unapproved(&self) -> bool {
+        self.kind == Kind::Halted && self.reason == "not approved"
+    }
+}
+
 /// The lines for every plan of the repository, in plan order.
 pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
     let mut plans = Vec::new();

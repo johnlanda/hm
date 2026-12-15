@@ -232,12 +232,14 @@ pub(crate) fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
 
 /// Whether `hm work` still owes this thread a clean, from what is recorded
 /// now: no run database records it as cleaned (nor, for an abandoned thread, a
-/// pull request). A run folder that is missing or has no database is owed
-/// too, until a person cleans the thread. The run database is only read.
+/// pull request). A run folder that has `run.json` but no database is owed
+/// too, until a person cleans the thread; one with neither file (or that does
+/// not exist) is not, since there is nothing to clean. The run database is
+/// only read.
 pub(crate) fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
     let db = run_dir.join("run.db");
     if !db.is_file() {
-        return true;
+        return run_dir.join("run.json").is_file();
     }
     let Ok(conn) = open_run_db(&db) else {
         return true;
@@ -775,8 +777,8 @@ fn recorded_pr(dir: &Path, thread: &str) -> Option<bool> {
 /// task `key` (`task` is its entry, `plan` the plan's), if it is not, and
 /// whether the attempt has a recorded pull request (without one, `hm clean`
 /// needs `--abandon`). It is offered when the task is `merged`, or the attempt
-/// has no pull request; not for a `cancelled` task that has one, nor while a
-/// task stacked on this one is `pr_open`. `hm clean` itself asks GitHub for the
+/// has no pull request, or the task is `cancelled` (`hm clean` refuses while
+/// its pull request is open); not while a task stacked on this one is `pr_open`. `hm clean` itself asks GitHub for the
 /// pull request's state, which the queue does not.
 fn clean_refusal(
     conn: &Connection,
@@ -793,12 +795,6 @@ fn clean_refusal(
     });
     let has_pr = recorded_pr(dir, thread).unwrap_or(newest_pr);
     let state = task.map(|t| t.state.as_str());
-    if state == Some("cancelled") && task.is_some_and(|t| t.pr_url.is_some()) {
-        return (
-            Some("the task is cancelled and has a pull request".to_string()),
-            has_pr,
-        );
-    }
     let open_above = work::above(conn, plan_id, key)
         .unwrap_or_default()
         .into_iter()
@@ -808,7 +804,7 @@ fn clean_refusal(
     if let Some(up) = open_above {
         return (Some(format!("{up}, stacked on it, is pr_open")), has_pr);
     }
-    if state != Some("merged") && has_pr {
+    if !matches!(state, Some("merged" | "cancelled")) && has_pr {
         return (Some("its pull request is not merged".to_string()), has_pr);
     }
     (None, has_pr)
@@ -1364,6 +1360,22 @@ pub fn render_task(plan_arg: &Path, key: &str, repo: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_owed_needs_a_run_db_or_a_run_json() {
+        let base = std::env::temp_dir().join(format!("hm-clean-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("missing");
+        assert!(!clean_owed(&missing, "t", true));
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!clean_owed(&empty, "t", true));
+        let json_only = base.join("json");
+        std::fs::create_dir_all(&json_only).unwrap();
+        std::fs::write(json_only.join("run.json"), "{}").unwrap();
+        assert!(clean_owed(&json_only, "t", true));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn empty_queue_text() {

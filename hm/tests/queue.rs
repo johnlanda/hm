@@ -1141,6 +1141,11 @@ fn uncleaned() -> Fx {
             )
             .unwrap();
     }
+    // `p1-a-1` has a run folder with a `run.json` and no database, so a clean
+    // is still owed for it.
+    let owed = fx.runs().join("p1-a-1");
+    std::fs::create_dir_all(&owed).unwrap();
+    std::fs::write(owed.join("run.json"), "{}").unwrap();
     let dir = fx.runs().join("p1-c-1");
     std::fs::create_dir_all(&dir).unwrap();
     let run = rusqlite::Connection::open(dir.join("run.db")).unwrap();
@@ -1754,23 +1759,25 @@ fn a_cleanup_entry_offers_clean_with_abandon_for_a_thread_with_no_pull_request()
 }
 
 #[test]
-fn a_cleanup_entry_of_a_cancelled_task_with_a_pull_request_offers_nothing_and_says_why() {
+fn a_cleanup_entry_of_a_cancelled_task_with_a_pull_request_offers_clean() {
     let fx = uncleaned();
     let url = "https://github.com/org/repo/pull/9";
     fx.set("p1", "b", "cancelled", None, Some(url));
+    let note = "skipped: pull request https://github.com/org/repo/pull/9 is recorded for this cancelled task; close it on GitHub, then clean up";
+    fx.db()
+        .execute(
+            "UPDATE attempts SET clean_note = ?1 WHERE thread_id = 'p1-b-1'",
+            [note],
+        )
+        .unwrap();
     let v = queue_json(&fx);
     let n = entry(&v, "cleanup:p1-b-1");
-    assert_eq!(n["actions"], json!([]));
-    assert!(
-        n["text"]
-            .as_str()
-            .unwrap()
-            .ends_with("; the task is cancelled and has a pull request"),
-        "{n}"
-    );
+    assert_eq!(n["actions"], json!(["clean"]));
+    assert_eq!(n["abandon"], false);
+    assert!(n["text"].as_str().unwrap().ends_with(note), "{n}");
     let text = fx.ok(&["queue"]);
     assert!(
-        text.contains("  p1-b-1 is not cleaned: skipped: pull request is recorded; the task is cancelled and has a pull request\n"),
+        text.contains(&format!("  p1-b-1 is not cleaned: {note}\n")),
         "{text}"
     );
 }

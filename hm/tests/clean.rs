@@ -534,6 +534,85 @@ fn no_recorded_pull_request_without_abandon_gets_a_hint() {
     assert!(f.worktree.exists());
 }
 
+/// A work database in the repository's `.git/hm` that records `t1` as the
+/// attempt of a task in `state`.
+fn record_task(f: &Fixture, state: &str) {
+    let dir = f.repo.join(".git").join("hm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("work.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE tasks (plan_id TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL,
+            reason TEXT, pr_url TEXT, merge_commit TEXT, PRIMARY KEY (plan_id, key));
+         CREATE TABLE attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+            key TEXT NOT NULL, number INTEGER NOT NULL, thread_id TEXT NOT NULL UNIQUE);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tasks (plan_id, key, state, pr_url) VALUES ('p', 'a', ?1, ?2)",
+        rusqlite::params![state, URL],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attempts (plan_id, key, number, thread_id) VALUES ('p', 'a', 1, 't1')",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_closed_pull_request_of_a_cancelled_task_is_cleaned() {
+    let f = fixture(true);
+    record_task(&f, "cancelled");
+    f.set_state("CLOSED");
+    let out = f.hm(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.worktree.exists());
+    assert_eq!(f.local_branches(), "");
+    assert_eq!(f.remote_branches(), "");
+    assert!(f.store().cleaned("t1").unwrap().is_some());
+}
+
+#[test]
+fn an_open_pull_request_of_a_cancelled_task_is_refused_and_nothing_is_changed() {
+    let f = fixture(true);
+    record_task(&f, "cancelled");
+    f.set_state("OPEN");
+    let out = f.hm(&[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains(&format!(
+            "the pull request {URL} is OPEN; close it on GitHub, then run hm clean again; nothing was changed"
+        )),
+        "{}",
+        stderr(&out)
+    );
+    assert_kept(&f);
+}
+
+#[test]
+fn a_closed_pull_request_of_a_task_that_is_not_cancelled_is_refused() {
+    let f = fixture(true);
+    record_task(&f, "pr_open");
+    f.set_state("CLOSED");
+    let out = f.hm(&[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("is CLOSED, not MERGED"),
+        "{}",
+        stderr(&out)
+    );
+    assert_kept(&f);
+}
+
+#[test]
+fn a_closed_pull_request_with_no_work_database_is_refused() {
+    let f = fixture(true);
+    f.set_state("CLOSED");
+    let out = f.hm(&[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_kept(&f);
+}
+
 #[test]
 fn abandon_with_keep_remote_is_refused() {
     let f = fixture(false);

@@ -30,6 +30,58 @@ struct PlanFile<'a> {
     tasks: &'a [Task],
 }
 
+/// A JSON value read so that a repeated member name in any object is an
+/// error, where `serde_json::Value` would keep the last one.
+struct Strict(Value);
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Strict, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(Strict(x)) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Value::Array(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut m = serde_json::Map::new();
+                while let Some((k, Strict(v))) = a.next_entry::<String, Strict>()? {
+                    if m.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!("duplicate key {k:?}")));
+                    }
+                    m.insert(k, v);
+                }
+                Ok(Value::Object(m))
+            }
+        }
+        d.deserialize_any(V).map(Strict)
+    }
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -42,8 +94,8 @@ fn reject(reason: impl AsRef<str>) -> Outcome {
 /// numbers the goal names, `commit` the commit planned at, and `max_tasks`
 /// is `work.max_tasks`.
 pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
-    let value: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
+    let value: Value = match serde_json::from_str::<Strict>(text) {
+        Ok(v) => v.0,
         Err(e) => return reject(format!("the answer is not JSON: {e}")),
     };
     let Value::Object(mut obj) = value else {
@@ -87,7 +139,9 @@ fn questions(value: Value) -> Outcome {
         if q.trim().is_empty() {
             return reject(format!("question {} is only white space", i + 1));
         }
-        if q.contains(['\n', '\r']) {
+        if q.contains([
+            '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+        ]) {
             return reject(format!("question {} holds a line break", i + 1));
         }
     }
@@ -95,6 +149,12 @@ fn questions(value: Value) -> Outcome {
 }
 
 fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+    let Value::Array(items) = &value else {
+        return reject("tasks must be a list");
+    };
+    if let Some(i) = items.iter().position(|t| !t.is_object()) {
+        return reject(format!("task {} must be a JSON object", i + 1));
+    }
     let tasks: Vec<Task> = match serde_json::from_value(value) {
         Ok(t) => t,
         Err(e) => return reject(format!("tasks: {e}")),
@@ -235,6 +295,21 @@ mod tests {
     fn question_with_line_break() {
         rejected(r#"{"questions":["a\nb"]}"#);
         rejected(r#"{"questions":["a\rb"]}"#);
+        rejected(r#"{"questions":["a b"]}"#);
+        rejected(r#"{"questions":["a b"]}"#);
+        rejected(r#"{"questions":["a\u0085b"]}"#);
+    }
+
+    #[test]
+    fn task_must_be_an_object() {
+        rejected(r#"{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]]}"#);
+    }
+
+    #[test]
+    fn repeated_member() {
+        rejected(r#"{"questions":[],"questions":["Which file?"]}"#);
+        let t = task("a", "").replace(r#""why":"w""#, r#""why":"w","why":"x""#);
+        rejected(&tasks_json(&[t]));
     }
 
     #[test]

@@ -496,8 +496,16 @@ fn queue_with_no_work_database_says_so_and_creates_nothing() {
         v,
         json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
                "supervisor_waiting": false,
-               "supervisor_needed": false, "needs_you": [], "plans": []})
+               "supervisor_needed": false, "needs_you": [], "ready": [], "plans": []})
     );
+}
+
+#[test]
+fn a_queue_with_no_ready_group_prints_an_empty_ready_list() {
+    let fx = Fx::new();
+    let v = queue_json(&fx);
+    assert_eq!(v["ready"], json!([]));
+    assert!(v.as_object().unwrap().contains_key("ready"));
 }
 
 #[test]
@@ -1468,7 +1476,7 @@ fn a_stack_of_two_open_pull_requests_is_a_ready_group() {
         &plan::load_stored(&id, &fx.repo).unwrap(),
     )
     .unwrap();
-    assert!(queue_json(&fx).get("ready").is_none());
+    assert_eq!(queue_json(&fx)["ready"], json!([]));
     let plan = plan::load_stored(&id, &fx.repo).unwrap();
     let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
     for (key, parent) in [("a", None), ("b", Some("a"))] {

@@ -1090,9 +1090,10 @@ pub fn to_json(q: &Queue) -> Value {
             )
         })
         .collect();
-    let mut v = json!({
+    json!({
         "version": 2,
         "held": q.held,
+        "ready": ready,
         "supervisor": q.supervisor.as_ref().map(|s| json!({
             "scope": s.scope,
             "plan": s.plan,
@@ -1153,12 +1154,7 @@ pub fn to_json(q: &Queue) -> Value {
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-    });
-    // Present only when a group is ready.
-    if !ready.is_empty() {
-        v["ready"] = Value::Array(ready);
-    }
-    v
+    })
 }
 
 /// The text `hm queue` prints, from the same data as the JSON.
@@ -1377,7 +1373,7 @@ mod tests {
             to_json(&q),
             json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
                    "supervisor_waiting": false, "supervisor_needed": false,
-                   "needs_you": [], "plans": []})
+                   "needs_you": [], "ready": [], "plans": []})
         );
     }
 }

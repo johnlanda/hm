@@ -104,8 +104,10 @@ export default class Hm extends View {
       });
     } else {
       const done = shared(DONE_KEY);
-      const told = done !== this.seenDone;
-      this.seenDone = done;
+      // A signal stays pending while a read is running: that read may have
+      // started before the command, so a new one follows when it ends.
+      const told = done !== this.seenDone && !this.busy;
+      if (told) this.seenDone = done;
       if (told || this.ticks % REFRESH_EVERY === 0) this.refresh(cx);
     }
   }
@@ -384,8 +386,8 @@ export default class Hm extends View {
         const r = await hm(args, p.folder);
         if (r.code === 0) {
           notify({ title: `hm ${args[0] === "plan" ? "plan approve" : args[0]}`, body: r.stdout.trim(), level: "success" });
-          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
           setShared(DONE_KEY, String(Date.now()));
+          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
           return closeOverlay(p.overlay);
         }
         this.fail(r);

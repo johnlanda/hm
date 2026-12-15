@@ -96,8 +96,9 @@ export default class Hm extends View {
       this.seenStarted = started;
       this.startedPolls = STARTED_POLLS;
     }
+    // The window counts reads that start (in refresh), so a poll that only
+    // resolves a directory, or finds a read running, leaves it pending.
     const soon = this.startedPolls > 0;
-    if (soon) this.startedPolls -= 1;
     const cwd = focusedFolder();
     if (cwd && cwd !== this.cwd) {
       this.cwd = cwd;
@@ -127,6 +128,7 @@ export default class Hm extends View {
   refresh(cx) {
     if (this.busy || !this.folder) return cx.notify();
     this.busy = true;
+    if (this.startedPolls > 0) this.startedPolls -= 1;
     const folder = this.folder;
     cx.spawn(async (cx) => {
       try {

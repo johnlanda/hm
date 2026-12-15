@@ -1141,6 +1141,11 @@ fn uncleaned() -> Fx {
             )
             .unwrap();
     }
+    // `p1-a-1` has a run folder with a `run.json` and no database, so a clean
+    // is still owed for it.
+    let owed = fx.runs().join("p1-a-1");
+    std::fs::create_dir_all(&owed).unwrap();
+    std::fs::write(owed.join("run.json"), "{}").unwrap();
     let dir = fx.runs().join("p1-c-1");
     std::fs::create_dir_all(&dir).unwrap();
     let run = rusqlite::Connection::open(dir.join("run.db")).unwrap();

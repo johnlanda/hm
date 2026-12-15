@@ -3205,6 +3205,18 @@ fn a_clean_that_fails_does_not_keep_the_watch_up_and_the_status_is_one() {
 }
 
 #[test]
+fn a_merged_task_whose_run_folder_was_removed_does_not_keep_the_watch_up() {
+    let (s, head) = Setup::open_alone();
+    let merge = s.merge_a();
+    s.view("MERGED", "main", &head, Some(&merge));
+    std::fs::remove_dir_all(s.run_dir("a")).unwrap();
+    let w = s.spawn_repo("w", &["--watch"], "600");
+    let e = s.exit_of(w, "w", 30);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    assert_eq!(s.state("a"), "merged");
+}
+
+#[test]
 fn a_plan_whose_destination_cannot_be_fetched_is_reported_halted_with_status_one() {
     let s = Setup::with_plan(&[("a", "")]);
     std::fs::rename(s.p("remote.git"), s.p("remote.gone")).unwrap();

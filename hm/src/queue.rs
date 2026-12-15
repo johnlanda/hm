@@ -232,12 +232,14 @@ pub(crate) fn thread_cleaned(dir: &Path, thread: &str) -> Option<bool> {
 
 /// Whether `hm work` still owes this thread a clean, from what is recorded
 /// now: no run database records it as cleaned (nor, for an abandoned thread, a
-/// pull request). A run folder that is missing or has no database is owed
-/// too, until a person cleans the thread. The run database is only read.
+/// pull request). A run folder that has `run.json` but no database is owed
+/// too, until a person cleans the thread; one with neither file (or that does
+/// not exist) is not, since there is nothing to clean. The run database is
+/// only read.
 pub(crate) fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
     let db = run_dir.join("run.db");
     if !db.is_file() {
-        return true;
+        return run_dir.join("run.json").is_file();
     }
     let Ok(conn) = open_run_db(&db) else {
         return true;
@@ -1364,6 +1366,22 @@ pub fn render_task(plan_arg: &Path, key: &str, repo: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_owed_needs_a_run_db_or_a_run_json() {
+        let base = std::env::temp_dir().join(format!("hm-clean-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("missing");
+        assert!(!clean_owed(&missing, "t", true));
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!clean_owed(&empty, "t", true));
+        let json_only = base.join("json");
+        std::fs::create_dir_all(&json_only).unwrap();
+        std::fs::write(json_only.join("run.json"), "{}").unwrap();
+        assert!(clean_owed(&json_only, "t", true));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn empty_queue_text() {

@@ -41,7 +41,9 @@ USAGE
       it writes as the next hm/plans/p<n> with the goal as goal.md. Exactly
       one of the two options is given. Prints the id as soon as the plan is
       stored, then one line per task as `hm plan check` does, then, if any,
-      one line of the goal's backlog numbers that no task names; exits 0.
+      one line of the goal's backlog numbers that no task names, then the
+      outcome of `hm plan review` on the stored plan; exits 0 whatever the
+      review did.
       Questions are printed one per line and exit 2; a refusal, a failure,
       a timeout or three rejected answers print a reason and exit 1, and
       store nothing. Nothing is approved and nothing starts.
@@ -325,12 +327,23 @@ fn real_main() -> Result<ExitCode> {
         })?;
         return Ok(match planned {
             hm::planner::Planned::Stored {
-                summary, unnamed, ..
+                id,
+                summary,
+                unnamed,
             } => {
                 print!("{summary}");
                 if !unnamed.is_empty() {
                     let list: Vec<String> = unnamed.iter().map(u32::to_string).collect();
                     println!("backlog entries no task names: {}", list.join(", "));
+                }
+                // The review is advisory: whatever it does, the exit is 0.
+                match hm::plan_review::review(&repo, &id, None) {
+                    Ok(record) => print!("{}", hm::plan_review::describe(&record)),
+                    Err(e) => {
+                        let e = format!("{e:#}");
+                        let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
+                        println!("review: failed: {e}");
+                    }
                 }
                 ExitCode::SUCCESS
             }

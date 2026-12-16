@@ -58,6 +58,41 @@ function destLines(d) {
   return `${d.repo} (remote ${d.remote}, ${d.push_url}), branch ${d.branch}`;
 }
 
+// The goal, backlog and plan review lines the Approve dialog shows above the
+// tasks. Empty when the preview has none of them.
+function approveContext(d) {
+  const lines = [];
+  if (typeof d.goal === "string") {
+    lines.push("Goal:", ...d.goal.split("\n").map((l) => `  ${l}`));
+  }
+  if (Array.isArray(d.backlog) && d.backlog.length) {
+    lines.push("Backlog:");
+    for (const b of d.backlog) {
+      const closed = b.open === false ? "  (closed)" : "";
+      const noTask = !Array.isArray(b.tasks) || b.tasks.length === 0 ? "  (no task)" : "";
+      lines.push(`  #${b.id}  ${b.title ?? "(title unknown)"}${closed}${noTask}`);
+    }
+  }
+  const r = d.review;
+  if (r && typeof r === "object") {
+    if (r.state === "done") {
+      const all = Array.isArray(r.findings) ? r.findings : [];
+      lines.push(`Review: ${all.length} ${all.length === 1 ? "finding" : "findings"}`);
+      const sorted = [...all.filter((f) => f.severity === "blocking"), ...all.filter((f) => f.severity !== "blocking")];
+      for (const f of sorted) {
+        const [first, ...rest] = String(f.text ?? "").split("\n");
+        lines.push(`  ${f.severity}  ${f.task ?? "plan"}  ${first}`);
+        for (const l of rest) lines.push(`    ${l}`);
+      }
+    } else if (r.state === "none") {
+      lines.push("Review: the plan has not been reviewed.");
+    } else if (r.state === "did not run") {
+      lines.push(`Review: did not run: ${r.reason}`);
+    }
+  }
+  return lines;
+}
+
 function stateColor(t, state) {
   return { running: t.working, approved: t.accent, pr_open: t.accent, merged: t.done, needs_person: t.blocked }[state] ?? t.dim;
 }
@@ -336,7 +371,10 @@ export default class Hm extends View {
           else {
             const d = JSON.parse(r.stdout);
             this.preview = d;
-            const lines = ["Tasks:"];
+            const lines = [];
+            const context = approveContext(d);
+            if (context.length) lines.push("Context (not part of what you approve):", ...context, "");
+            lines.push("Tasks:");
             for (const k of d.tasks) {
               lines.push(`  ${k.key}  ${k.title ?? ""}`);
               lines.push(`    needs: ${(k.needs ?? []).length ? k.needs.join(", ") : "none"}`);

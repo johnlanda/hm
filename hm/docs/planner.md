@@ -82,8 +82,11 @@ G5. **Where the planner reads.** `hm` makes a new folder under
 G6. **What the planner may do.** It is Claude, headless, started in
     `source/` and allowed only Claude Code's `Read`, `Grep` and `Glob`
     tools. `hm` writes its settings and a hook with this profile and not
-    the builder's: every other tool is refused, and so is a `Read`, `Grep`
-    or `Glob` whose path, with links resolved, is outside `source/`. Since
+    the builder's: every other tool is refused, except `StructuredOutput`,
+    with which Claude hands in its answer, and so is a `Read`, `Grep`
+    or `Glob` whose path, with links resolved, is outside `source/`, or a
+    `Glob` `pattern` or `Grep` `glob` that is absolute or has a `..`
+    component. Since
     `source/` holds no link, a search inside it returns only tracked
     content of the one commit. "No network" means the agent's tools; the
     model is still called.

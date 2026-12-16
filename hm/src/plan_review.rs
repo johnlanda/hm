@@ -73,7 +73,13 @@ pub fn key(plan_bytes: &[u8], goal: &GoalState) -> Result<String> {
 
 /// Check the reviewer's answer; the error is a one-line reason.
 pub fn check_answer(text: &str, plan: &Plan) -> Result<Vec<Finding>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let Strict(v) = serde_json::from_str(text).map_err(|e| {
+        let e = e.to_string();
+        format!(
+            "not JSON: {}",
+            e.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    })?;
     let obj = v.as_object().ok_or("the answer is not an object")?;
     if obj.len() != 1 {
         return Err("the answer must have only the member findings".into());
@@ -145,11 +151,68 @@ pub fn write_record(plan_dir: &Path, r: &Record) -> Result<()> {
     let dest = plan_dir.join(format!("review-{}.json", r.key));
     let mut bytes = serde_json::to_vec(r)?;
     bytes.push(b'\n');
-    fs::write(&tmp, bytes).with_context(|| tmp.display().to_string())?;
-    fs::rename(&tmp, &dest).map_err(|e| {
+    // The temporary name is per process, so writers in one process take turns.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let result = fs::write(&tmp, bytes)
+        .with_context(|| tmp.display().to_string())
+        .and_then(|()| fs::rename(&tmp, &dest).map_err(|e| anyhow!("{}: {e}", dest.display())));
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        anyhow!("{}: {e}", dest.display())
-    })
+    }
+    result
+}
+
+/// A JSON value that refuses an object with a repeated member.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
+                Ok(Value::Bool(b))
+            }
+            fn visit_i64<E: Error>(self, n: i64) -> Result<Value, E> {
+                Ok(n.into())
+            }
+            fn visit_u64<E: Error>(self, n: u64) -> Result<Value, E> {
+                Ok(n.into())
+            }
+            fn visit_f64<E: Error>(self, n: f64) -> Result<Value, E> {
+                Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+            }
+            fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
+                Ok(Value::String(s.to_string()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(Strict(x)) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Value::Array(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut m = serde_json::Map::new();
+                while let Some((k, Strict(x))) = a.next_entry::<String, Strict>()? {
+                    if m.contains_key(&k) {
+                        return Err(A::Error::custom(format!("repeated member {k:?}")));
+                    }
+                    m.insert(k, x);
+                }
+                Ok(Value::Object(m))
+            }
+        }
+        d.deserialize_any(V).map(Strict)
+    }
 }
 
 /// Read the record for a key: None when there is none.
@@ -167,7 +230,10 @@ pub fn read_record(plan_dir: &Path, key: &str) -> Result<Option<Record>> {
 /// The lines later tasks print for a record.
 pub fn describe(r: &Record) -> String {
     match &r.outcome {
-        Outcome::DidNotRun { reason } => format!("review: did not run: {reason}\n"),
+        Outcome::DidNotRun { reason } => {
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("review: did not run: {reason}\n")
+        }
         Outcome::Done { findings } => {
             let blocking = findings
                 .iter()
@@ -245,6 +311,8 @@ mod tests {
         for bad in [
             "nope",
             r#"{"findings":[],"x":1}"#,
+            r#"{"findings":[{"task":null,"severity":"blocking","text":"x"}],"findings":[]}"#,
+            r#"{"findings":[{"task":null,"task":"a","severity":"minor","text":"x"}]}"#,
             r#"{"findings":[{"task":null,"severity":"minor","text":"x","y":1}]}"#,
             r#"{"findings":[{"task":"zz","severity":"minor","text":"x"}]}"#,
             r#"{"findings":[{"task":"a","severity":"serious","text":"x"}]}"#,
@@ -312,6 +380,11 @@ mod tests {
         assert_eq!(v["state"], "did not run");
         assert!(v["commit"].is_null());
         assert_eq!(describe(&n), "review: did not run: boom\n");
+        let mut multi = n.clone();
+        multi.outcome = Outcome::DidNotRun {
+            reason: "a\r\nb\n c".into(),
+        };
+        assert_eq!(describe(&multi), "review: did not run: a b c\n");
         assert_eq!(
             describe(&done("k")),
             "review: done, 2 findings, 1 blocking\nblocking a: no good here\nminor plan: meh\n"

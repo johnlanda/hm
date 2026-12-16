@@ -21,6 +21,7 @@ pub mod needs;
 pub mod notes;
 pub mod osc7501;
 pub mod plan;
+pub mod plan_review;
 pub mod planner;
 pub mod planning;
 pub mod pr;

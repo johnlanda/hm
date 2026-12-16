@@ -362,15 +362,39 @@ pub struct Stored {
     pub plan: Result<Plan>,
 }
 
-/// Read a stored plan once. An unknown id or an unreadable file is an error;
-/// a plan that does not validate is reported in `plan`, so a caller that
-/// only needs the bytes can still use them.
-pub fn read_stored(id: &str, repo: &Path) -> Result<Stored> {
+/// The folder `hm/plans/<id>`; refuses an id that is not `p<digits>`.
+pub fn stored_dir(repo: &Path, id: &str) -> Result<PathBuf> {
     let digits = id.strip_prefix('p').unwrap_or("");
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         bail!("{id:?} is not a plan id");
     }
-    let path = plans_dir(repo)?.join(id).join("plan.yaml");
+    Ok(plans_dir(repo)?.join(id))
+}
+
+/// What a plan's goal file contributes to a review key.
+pub enum GoalState {
+    NoGoal,
+    Missing,
+    Bytes(Vec<u8>),
+}
+
+/// The goal file's state: ignored when the plan has no goal, otherwise read
+/// once; any read error counts as missing.
+pub fn goal_state(plan: &Plan, plan_dir: &Path) -> GoalState {
+    if plan.goal.is_none() {
+        return GoalState::NoGoal;
+    }
+    match fs::read(plan_dir.join("goal.md")) {
+        Ok(b) => GoalState::Bytes(b),
+        Err(_) => GoalState::Missing,
+    }
+}
+
+/// Read a stored plan once. An unknown id or an unreadable file is an error;
+/// a plan that does not validate is reported in `plan`, so a caller that
+/// only needs the bytes can still use them.
+pub fn read_stored(id: &str, repo: &Path) -> Result<Stored> {
+    let path = stored_dir(repo, id)?.join("plan.yaml");
     let bytes = fs::read(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let plan = parse(&bytes, &path.display().to_string(), max_tasks(repo)?);
     Ok(Stored { bytes, plan })

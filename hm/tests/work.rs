@@ -1621,8 +1621,13 @@ fn every_approved_plan_gets_a_thread_in_one_run_and_the_lock_says_repository() {
     let s = Setup::new(&config(2, 3), 1, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    // The hold keeps a live until the other builders have started, so the
+    // result does not depend on the builder's sleep.
+    std::fs::write(s.p("hold"), "").unwrap();
     let w = s.spawn_repo("all", &[]);
     let pid = w.child.id();
+    s.wait_for_starts(2);
+    std::fs::remove_file(s.p("hold")).unwrap();
     let f = w.finish();
     // The tasks wait for a person to publish them.
     assert_eq!(f.code, Some(1), "{}", f.err);
@@ -1667,16 +1672,25 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
     let s = Setup::new(&config(3, 3), 1, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let p2 = s.plan(&plan_text(None, &[("b", "pa/x", &[]), ("c", "pc", &[])]));
-    let f = s.work_all();
-    assert_eq!(f.code, Some(1), "{}", f.err);
-    let starts = s.lines("starts");
-    let together = s.lines("together");
-    let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
     let (a, b, c) = (
         format!("{p1}-a-1"),
         format!("{p2}-b-1"),
         format!("{p2}-c-1"),
     );
+    // The hold keeps a live until the other builders have started, so the
+    // result does not depend on the builder's sleep.
+    std::fs::write(s.p("hold"), "").unwrap();
+    let w = s.spawn_repo("all", &[]);
+    s.wait_for_starts(2);
+    let early = s.lines("starts");
+    assert_eq!(early.len(), 2, "{early:?}");
+    assert!(!early.iter().any(|l| l.contains(&b)), "{early:?}");
+    std::fs::remove_file(s.p("hold")).unwrap();
+    let f = w.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    let starts = s.lines("starts");
+    let together = s.lines("together");
+    let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
     // c, later in the plan, started beside a; b only once a was done.
     assert!(at(&c) < at(&b), "{starts:?}");
     assert!(together[at(&c)].contains(&a), "{together:?}");

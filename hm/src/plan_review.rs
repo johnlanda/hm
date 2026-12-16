@@ -1,0 +1,403 @@
+//! The stored record of a plan review: its key, the check of the reviewer's
+//! answer, and reading and writing the record file.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::git;
+use crate::plan::{GoalState, Plan};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Blocking,
+    Minor,
+}
+
+impl Severity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Severity::Blocking => "blocking",
+            Severity::Minor => "minor",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub task: Option<String>,
+    pub severity: Severity,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum Outcome {
+    #[serde(rename = "done")]
+    Done { findings: Vec<Finding> },
+    #[serde(rename = "did not run")]
+    DidNotRun { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub version: u32,
+    pub key: String,
+    pub commit: Option<String>,
+    pub reviewed_at: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// The key of a review: a hash of the plan bytes and the goal state.
+pub fn key(plan_bytes: &[u8], goal: &GoalState) -> Result<String> {
+    let mut b = format!("hm plan review 1\nplan {}\n", plan_bytes.len()).into_bytes();
+    b.extend_from_slice(plan_bytes);
+    b.push(b'\n');
+    match goal {
+        GoalState::Bytes(g) => {
+            b.extend_from_slice(format!("goal {}\n", g.len()).as_bytes());
+            b.extend_from_slice(g);
+        }
+        GoalState::NoGoal => b.extend_from_slice(b"no goal\n"),
+        GoalState::Missing => b.extend_from_slice(b"goal missing\n"),
+    }
+    git::hash_bytes_sha1(&b)
+}
+
+/// Check the reviewer's answer; the error is a one-line reason.
+pub fn check_answer(text: &str, plan: &Plan) -> Result<Vec<Finding>, String> {
+    let Strict(v) = serde_json::from_str(text).map_err(|e| {
+        let e = e.to_string();
+        format!(
+            "not JSON: {}",
+            e.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    })?;
+    let obj = v.as_object().ok_or("the answer is not an object")?;
+    if obj.len() != 1 {
+        return Err("the answer must have only the member findings".into());
+    }
+    let list = obj
+        .get("findings")
+        .and_then(Value::as_array)
+        .ok_or("findings is missing or not a list")?;
+    let mut out = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        let n = i + 1;
+        let o = item
+            .as_object()
+            .ok_or_else(|| format!("finding {n} is not an object"))?;
+        if o.len() != 3
+            || ["task", "severity", "text"]
+                .iter()
+                .any(|k| !o.contains_key(*k))
+        {
+            return Err(format!(
+                "finding {n} must have exactly task, severity and text"
+            ));
+        }
+        let task = match &o["task"] {
+            Value::Null => None,
+            Value::String(k) if plan.tasks.iter().any(|t| &t.key == k) => Some(k.clone()),
+            Value::String(k) => {
+                return Err(format!(
+                    "finding {n} names an unknown task {}",
+                    k.escape_debug()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "finding {n} has a task that is not a string or null"
+                ));
+            }
+        };
+        let severity = match o["severity"].as_str() {
+            Some("blocking") => Severity::Blocking,
+            Some("minor") => Severity::Minor,
+            _ => {
+                return Err(format!(
+                    "finding {n} has a severity that is not blocking or minor"
+                ));
+            }
+        };
+        let text = match o["text"].as_str() {
+            Some(t) if !t.trim().is_empty() => t.to_string(),
+            _ => return Err(format!("finding {n} has no text")),
+        };
+        out.push(Finding {
+            task,
+            severity,
+            text,
+        });
+    }
+    Ok(out)
+}
+
+/// The schema given to Codex for its answer.
+pub fn answer_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["task","severity","text"],"properties":{"task":{"type":["string","null"]},"severity":{"type":"string","enum":["blocking","minor"]},"text":{"type":"string"}}}}}})
+}
+
+/// Write the record to `review-<key>.json` through a temporary file.
+pub fn write_record(plan_dir: &Path, r: &Record) -> Result<()> {
+    let tmp = plan_dir.join(format!(".review-{}.json.{}.tmp", r.key, std::process::id()));
+    let dest = plan_dir.join(format!("review-{}.json", r.key));
+    let mut bytes = serde_json::to_vec(r)?;
+    bytes.push(b'\n');
+    // The temporary name is per process, so writers in one process take turns.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let result = fs::write(&tmp, bytes)
+        .with_context(|| tmp.display().to_string())
+        .and_then(|()| fs::rename(&tmp, &dest).map_err(|e| anyhow!("{}: {e}", dest.display())));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A JSON value that refuses an object with a repeated member.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
+                Ok(Value::Bool(b))
+            }
+            fn visit_i64<E: Error>(self, n: i64) -> Result<Value, E> {
+                Ok(n.into())
+            }
+            fn visit_u64<E: Error>(self, n: u64) -> Result<Value, E> {
+                Ok(n.into())
+            }
+            fn visit_f64<E: Error>(self, n: f64) -> Result<Value, E> {
+                Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+            }
+            fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
+                Ok(Value::String(s.to_string()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(Strict(x)) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Value::Array(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut m = serde_json::Map::new();
+                while let Some((k, Strict(x))) = a.next_entry::<String, Strict>()? {
+                    if m.contains_key(&k) {
+                        return Err(A::Error::custom(format!("repeated member {k:?}")));
+                    }
+                    m.insert(k, x);
+                }
+                Ok(Value::Object(m))
+            }
+        }
+        d.deserialize_any(V).map(Strict)
+    }
+}
+
+/// Read the record for a key: None when there is none.
+pub fn read_record(plan_dir: &Path, key: &str) -> Result<Option<Record>> {
+    let path = plan_dir.join(format!("review-{key}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+    };
+    let r = serde_json::from_slice(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Ok(Some(r))
+}
+
+/// The lines later tasks print for a record.
+pub fn describe(r: &Record) -> String {
+    match &r.outcome {
+        Outcome::DidNotRun { reason } => {
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("review: did not run: {reason}\n")
+        }
+        Outcome::Done { findings } => {
+            let blocking = findings
+                .iter()
+                .filter(|f| f.severity == Severity::Blocking)
+                .count();
+            let mut s = format!(
+                "review: done, {} findings, {blocking} blocking\n",
+                findings.len()
+            );
+            for f in findings {
+                let text = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                s.push_str(&format!(
+                    "{} {}: {text}\n",
+                    f.severity.as_str(),
+                    f.task.as_deref().unwrap_or("plan")
+                ));
+            }
+            s
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> Plan {
+        let y = "version: 1\ntasks:\n  - key: a\n    title: t\n    why: w\n    change: [c]\n    limits: [l]\n    done_when: [d]\n    paths: [p]\n";
+        crate::plan::parse(y.as_bytes(), "t", 10).unwrap()
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hm-pr-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn k(p: &[u8], g: GoalState) -> String {
+        key(p, &g).unwrap()
+    }
+
+    #[test]
+    fn key_properties() {
+        let a = k(b"plan", GoalState::NoGoal);
+        assert_eq!(a, k(b"plan", GoalState::NoGoal));
+        assert_eq!(a.len(), 40);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        let m = k(b"plan", GoalState::Missing);
+        let e = k(b"plan", GoalState::Bytes(vec![]));
+        assert!(a != m && a != e && m != e);
+        assert_ne!(a, k(b"plam", GoalState::NoGoal));
+        assert_ne!(e, k(b"plan", GoalState::Bytes(b"x".to_vec())));
+        assert_ne!(
+            k(b"plan", GoalState::Bytes(b"g1".to_vec())),
+            k(b"plan", GoalState::Bytes(b"g2".to_vec()))
+        );
+        assert_ne!(
+            k(b"ab", GoalState::Bytes(b"c".to_vec())),
+            k(b"a", GoalState::Bytes(b"bc".to_vec()))
+        );
+    }
+
+    #[test]
+    fn answers() {
+        let p = plan();
+        assert!(check_answer(r#"{"findings":[]}"#, &p).unwrap().is_empty());
+        let f = check_answer(
+            r#"{"findings":[{"task":"a","severity":"minor","text":"x"},{"task":null,"severity":"blocking","text":"y"}]}"#,
+            &p,
+        )
+        .unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[1].task, None);
+        for bad in [
+            "nope",
+            r#"{"findings":[],"x":1}"#,
+            r#"{"findings":[{"task":null,"severity":"blocking","text":"x"}],"findings":[]}"#,
+            r#"{"findings":[{"task":null,"task":"a","severity":"minor","text":"x"}]}"#,
+            r#"{"findings":[{"task":null,"severity":"minor","text":"x","y":1}]}"#,
+            r#"{"findings":[{"task":"zz","severity":"minor","text":"x"}]}"#,
+            r#"{"findings":[{"task":"a","severity":"serious","text":"x"}]}"#,
+            r#"{"findings":[{"task":"a","severity":"minor","text":" \n\t"}]}"#,
+        ] {
+            let e = check_answer(bad, &p).unwrap_err();
+            assert!(!e.contains('\n'), "{e}");
+        }
+    }
+
+    fn done(key: &str) -> Record {
+        Record {
+            version: 1,
+            key: key.into(),
+            commit: Some("abc".into()),
+            reviewed_at: 5,
+            outcome: Outcome::Done {
+                findings: vec![
+                    Finding {
+                        task: Some("a".into()),
+                        severity: Severity::Blocking,
+                        text: "no  good\n here".into(),
+                    },
+                    Finding {
+                        task: None,
+                        severity: Severity::Minor,
+                        text: "meh".into(),
+                    },
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn records() {
+        let d = dir("rec");
+        let r = done("k1");
+        write_record(&d, &r).unwrap();
+        assert_eq!(read_record(&d, "k1").unwrap(), Some(r));
+        let mut r2 = done("k1");
+        r2.reviewed_at = 9;
+        write_record(&d, &r2).unwrap();
+        assert_eq!(read_record(&d, "k1").unwrap(), Some(r2));
+        let names: Vec<String> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["review-k1.json".to_string()]);
+        assert_eq!(read_record(&d, "none").unwrap(), None);
+        fs::write(d.join("review-bad.json"), "{").unwrap();
+        assert!(read_record(&d, "bad").is_err());
+        let n = Record {
+            version: 1,
+            key: "k2".into(),
+            commit: None,
+            reviewed_at: 1,
+            outcome: Outcome::DidNotRun {
+                reason: "boom".into(),
+            },
+        };
+        write_record(&d, &n).unwrap();
+        assert_eq!(read_record(&d, "k2").unwrap(), Some(n.clone()));
+        let text = fs::read_to_string(d.join("review-k2.json")).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["state"], "did not run");
+        assert!(v["commit"].is_null());
+        assert_eq!(describe(&n), "review: did not run: boom\n");
+        let mut multi = n.clone();
+        multi.outcome = Outcome::DidNotRun {
+            reason: "a\r\nb\n c".into(),
+        };
+        assert_eq!(describe(&multi), "review: did not run: a b c\n");
+        assert_eq!(
+            describe(&done("k")),
+            "review: done, 2 findings, 1 blocking\nblocking a: no good here\nminor plan: meh\n"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_goal_ignores_goal_file() {
+        let d = dir("goal");
+        fs::write(d.join("goal.md"), "g").unwrap();
+        let p = plan();
+        assert!(matches!(crate::plan::goal_state(&p, &d), GoalState::NoGoal));
+        let _ = fs::remove_dir_all(&d);
+    }
+}

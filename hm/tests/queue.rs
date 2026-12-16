@@ -1189,6 +1189,22 @@ fn cleanup_lists_each_attempt_not_recorded_as_cleaned_with_what_it_was() {
 }
 
 #[test]
+fn a_cancelled_task_with_a_pull_request_needs_no_abandon_in_either_place() {
+    let fx = uncleaned();
+    fx.set(
+        "p1",
+        "b",
+        "cancelled",
+        None,
+        Some("https://example.com/o/r/pull/3"),
+    );
+    let v = queue_json(&fx);
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[1]["cleanup"][0]["abandon"], json!(false));
+    assert_eq!(entry(&v, "cleanup:p1-b-1")["abandon"], json!(false));
+}
+
+#[test]
 fn a_not_cleaned_line_follows_its_task() {
     let fx = uncleaned();
     let text = fx.ok(&["queue"]);

@@ -56,8 +56,9 @@ USAGE
   hm plan preview <id> [--repo <path>]
       Print, as one JSON object and writing nothing, the stored plan's hash,
       the configuration's hash and text, the resolved publish destination
-      with its hash, and each task as `hm plan render` prints it. Fails as
-      approve would.
+      with its hash, and each task as `hm plan render` prints it, then, as
+      context that never fails the preview, the goal, its backlog entries and
+      the stored review. Fails as approve would.
   hm plan review <id> [--repo <path>]
       Run a read-only Codex reviewer on stored plan <id> and store its findings
       in the plan's folder, one record per plan and goal. Advisory: approve is

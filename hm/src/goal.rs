@@ -40,6 +40,16 @@ pub fn read(bytes: &[u8]) -> Result<Goal, String> {
     Ok(Goal { text, backlog })
 }
 
+/// The numbers of the goal's `Backlog:` line: Some only when exactly one line
+/// starts with `Backlog:` and it passes the checks of `numbers`.
+pub fn backlog_line(text: &str) -> Option<Vec<u32>> {
+    let mut lines = text.split('\n').filter(|l| l.starts_with(PREFIX));
+    match (lines.next(), lines.next()) {
+        (Some(line), None) => numbers(line).ok(),
+        _ => None,
+    }
+}
+
 fn numbers(line: &str) -> Result<Vec<u32>, String> {
     let malformed =
         || "G2: a line that starts with Backlog: is not of the form `Backlog: 21, 24`".to_string();
@@ -108,6 +118,15 @@ mod tests {
             read(b"Backlog: 4294967295").unwrap().backlog,
             Some(vec![4294967295])
         );
+    }
+
+    #[test]
+    fn backlog_line_needs_one_valid_line() {
+        assert_eq!(backlog_line("Goal\nBacklog: 21, 24\n"), Some(vec![21, 24]));
+        assert_eq!(backlog_line("Backlog: 1\nBacklog: 2"), None);
+        assert_eq!(backlog_line("Backlog: 1,2"), None);
+        assert_eq!(backlog_line("Backlog: 3, 3"), None);
+        assert_eq!(backlog_line("no line"), None);
     }
 
     #[test]

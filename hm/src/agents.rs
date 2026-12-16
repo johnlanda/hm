@@ -637,10 +637,15 @@ fn hook_answer(decision: &str, reason: &str) -> Value {
 /// `docs/planner.md`). `input` is the call as the hook is given it. `Read`
 /// (its `file_path`), `Grep` and `Glob` (their `path`, which when absent
 /// means `source`) are allowed when the path, with links resolved, is
-/// `source` or inside it. Everything else is denied.
+/// `source` or inside it, and a `Glob` `pattern` or `Grep` `glob` is not
+/// absolute and has no `..` component. `StructuredOutput`, with which Claude
+/// hands in its answer, is allowed. Everything else is denied.
 pub fn planner_hook_decision(input: &[u8], source: &Path) -> Value {
     match planner_hook_check(input, source) {
-        Ok(()) => hook_answer("allow", "A read inside the planner's folder."),
+        Ok(()) => hook_answer(
+            "allow",
+            "A read inside the planner's folder, or the planner's answer.",
+        ),
         Err(why) => hook_answer("deny", &format!("Blocked by the pipeline: {why}.")),
     }
 }
@@ -653,6 +658,7 @@ fn planner_hook_check(input: &[u8], source: &Path) -> std::result::Result<(), St
         .and_then(Value::as_str)
         .ok_or("the tool call has no tool name")?;
     let field = match tool {
+        "StructuredOutput" => return Ok(()),
         "Read" => "file_path",
         "Grep" | "Glob" => "path",
         other => return Err(format!("the planner may not use {other}")),
@@ -675,10 +681,19 @@ fn planner_hook_check(input: &[u8], source: &Path) -> std::result::Result<(), St
         }
         _ => return Err(format!("{tool} has no usable {field}")),
     };
-    if path.starts_with(&root) {
-        Ok(())
-    } else {
-        Err(format!("{tool} may only read inside the planner's folder"))
+    if !path.starts_with(&root) {
+        return Err(format!("{tool} may only read inside the planner's folder"));
+    }
+    let pattern = match tool {
+        "Glob" => input.get("pattern"),
+        "Grep" => input.get("glob"),
+        _ => None,
+    };
+    match pattern {
+        Some(Value::String(p)) if p.starts_with('/') || p.split('/').any(|c| c == "..") => Err(
+            format!("{tool} may only search inside the planner's folder"),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -728,6 +743,38 @@ mod planner_hook_tests {
 
     fn call(tool: &str, input: Value) -> Value {
         json!({ "tool_name": tool, "tool_input": input })
+    }
+
+    #[test]
+    fn patterns_that_leave_source_are_refused() {
+        let (root, source) = setup("pat");
+        let d = |c| decide(&source, c);
+        for p in ["/etc/*", "../*", "sub/../../*"] {
+            let (dec, why) = d(call("Glob", json!({"pattern": p})));
+            assert_eq!(dec, "deny", "{p}");
+            assert!(why.contains("Glob may only search inside the planner's folder"));
+        }
+        for g in ["/tmp/*.rs", "../**/*.md"] {
+            assert_eq!(
+                d(call("Grep", json!({"pattern": "a", "glob": g}))).0,
+                "deny"
+            );
+        }
+        for p in ["**/*.rs", "sub/*..txt"] {
+            assert_eq!(d(call("Glob", json!({"pattern": p}))).0, "allow", "{p}");
+        }
+        let grep = call("Grep", json!({"pattern": "a", "glob": "*.{ts,tsx}"}));
+        assert_eq!(d(grep).0, "allow");
+        assert_eq!(d(call("Grep", json!({"pattern": "a"}))).0, "allow");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn structured_output_is_allowed() {
+        let (root, source) = setup("so");
+        let c = call("StructuredOutput", json!({"tasks": []}));
+        assert_eq!(decide(&source, c).0, "allow");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

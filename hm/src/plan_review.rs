@@ -271,7 +271,8 @@ pub fn review_within(
         limit,
     };
     let outcome = run.run();
-    folder.remove()?;
+    // A folder that cannot be removed must not discard the outcome.
+    let _ = folder.remove();
     finish(record(Some(commit), outcome))
 }
 

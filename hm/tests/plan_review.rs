@@ -375,26 +375,43 @@ fn one_record_per_plan_and_goal() {
 
 #[test]
 fn a_review_that_runs_too_long_is_stopped() {
+    // The child process is this test run again, with its own HOME.
+    if let Ok(repo) = std::env::var("HM_TEST_TIMEOUT_REPO") {
+        let id = std::env::var("HM_TEST_TIMEOUT_ID").unwrap();
+        let path = std::env::var_os("HM_TEST_TIMEOUT_PATH").unwrap();
+        let started = std::time::Instant::now();
+        let record = hm::plan_review::review_within(
+            Path::new(&repo),
+            &id,
+            Some(&path),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        match record.outcome {
+            hm::plan_review::Outcome::DidNotRun { reason } => {
+                assert_eq!(reason, "the review did not finish within 1s");
+            }
+            other => panic!("{other:?}"),
+        }
+        return;
+    }
     let env = Env::new("rev-timeout", None, None);
     env.codex("exec sleep 30\n");
     let id = env.import(Some(&env.first), None);
-    // This process is the only one in this file that runs the library.
-    unsafe { std::env::set_var("HOME", env.root.0.join("home")) };
-    let started = std::time::Instant::now();
-    let record = hm::plan_review::review_within(
-        &env.repo,
-        &id,
-        Some(env.path().as_ref()),
-        Some(Duration::from_secs(1)),
-    )
-    .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(20));
-    match record.outcome {
-        hm::plan_review::Outcome::DidNotRun { reason } => {
-            assert_eq!(reason, "the review did not finish within 1s");
-        }
-        other => panic!("{other:?}"),
-    }
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_review_that_runs_too_long_is_stopped",
+            "--nocapture",
+        ])
+        .env("HOME", env.root.0.join("home"))
+        .env("HM_TEST_TIMEOUT_REPO", &env.repo)
+        .env("HM_TEST_TIMEOUT_ID", &id)
+        .env("HM_TEST_TIMEOUT_PATH", env.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
     assert_eq!(env.records(&id).len(), 1);
     assert!(env.left_in_planning().is_empty());
 }

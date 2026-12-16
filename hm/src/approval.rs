@@ -201,6 +201,13 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
             })
         })
         .collect();
+    let goal_state = plan::goal_state(&loaded, &plan::stored_dir(repo, id)?);
+    let goal_text = match &goal_state {
+        plan::GoalState::Bytes(b) => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    };
+    let backlog = preview_backlog(repo, &loaded, goal_text.as_deref());
+    let review = preview_review(repo, id, &bytes, &goal_state);
     Ok(serde_json::json!({
         "version": 1,
         "plan": id,
@@ -210,7 +217,82 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
         "destination": destination,
         "config": rendered,
         "tasks": tasks,
+        "goal": goal_text,
+        "backlog": backlog,
+        "review": review,
     }))
+}
+
+/// The backlog entries a preview shows, as context only: the goal's numbers,
+/// else those the tasks name. Reads the database read-only, if it exists.
+fn preview_backlog(repo: &Path, plan: &plan::Plan, goal: Option<&str>) -> Vec<serde_json::Value> {
+    let numbers = goal.and_then(crate::goal::backlog_line).unwrap_or_else(|| {
+        let mut all: Vec<u32> = Vec::new();
+        for n in plan.tasks.iter().flat_map(|t| &t.backlog) {
+            if !all.contains(n) {
+                all.push(*n);
+            }
+        }
+        all
+    });
+    let conn = backlog::Backlog::path_for(repo)
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::queue::open_run_db(&p).ok());
+    numbers
+        .into_iter()
+        .map(|n| {
+            let found: Option<(String, String)> = conn.as_ref().and_then(|c| {
+                c.query_row(
+                    "SELECT title, status FROM entries WHERE id = ?1",
+                    params![i64::from(n)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+            let tasks: Vec<&str> = plan
+                .tasks
+                .iter()
+                .filter(|t| t.backlog.contains(&n))
+                .map(|t| t.key.as_str())
+                .collect();
+            serde_json::json!({
+                "id": n,
+                "title": found.as_ref().map(|f| &f.0),
+                "open": found.as_ref().map(|f| f.1 == "open"),
+                "tasks": tasks,
+            })
+        })
+        .collect()
+}
+
+/// The stored review of this plan and goal, as context only.
+fn preview_review(
+    repo: &Path,
+    id: &str,
+    bytes: &[u8],
+    goal: &plan::GoalState,
+) -> serde_json::Value {
+    use crate::plan_review::{Outcome, key, read_record};
+    let record = key(bytes, goal)
+        .and_then(|k| read_record(&plan::stored_dir(repo, id)?, &k))
+        .ok();
+    match record {
+        None => serde_json::json!({
+            "state": "did not run", "reason": "the review record cannot be read",
+        }),
+        Some(None) => serde_json::json!({"state": "none"}),
+        Some(Some(r)) => match r.outcome {
+            Outcome::DidNotRun { reason } => {
+                serde_json::json!({"state": "did not run", "reason": reason})
+            }
+            Outcome::Done { findings } => serde_json::json!({
+                "state": "done", "commit": r.commit, "findings": findings,
+            }),
+        },
+    }
 }
 
 /// Record the approval of the stored plan `id`. Writes nothing unless the

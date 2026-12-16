@@ -948,6 +948,194 @@ fn preview_of_an_existing_database_writes_nothing_even_from_an_old_schema() {
     assert_eq!(std::fs::read(s.work_db()).unwrap(), bytes);
 }
 
+fn import_with(s: &Setup, goal: Option<&[u8]>, backlogs: [&str; 2]) -> String {
+    let task = |key: &str, b: &str| {
+        format!(
+            "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [a/b]\n{b}"
+        )
+    };
+    let head = if goal.is_some() {
+        "goal: goal.md\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        s.p("plan.yaml"),
+        format!(
+            "version: 1\n{head}tasks:\n{}{}",
+            task("a", backlogs[0]),
+            task("b", backlogs[1])
+        ),
+    )
+    .unwrap();
+    if let Some(g) = goal {
+        std::fs::write(s.p("goal.md"), g).unwrap();
+    }
+    let o = s
+        .hm(&["plan", "import", "plan.yaml", "--repo"])
+        .arg(&s.repo)
+        .current_dir(&s.root.0)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    out(&o).trim().to_string()
+}
+
+fn preview_json(s: &Setup, id: &str) -> serde_json::Value {
+    let o = preview_of(s, id);
+    assert!(o.status.success(), "{}", err(&o));
+    serde_json::from_str(&out(&o)).unwrap()
+}
+
+fn stored_goal(s: &Setup, id: &str) -> PathBuf {
+    s.stored_plan(id).with_file_name("goal.md")
+}
+
+#[test]
+fn preview_shows_the_goal_only_when_the_plan_declares_one() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = import_with(&s, Some(b"Do the thing.\n"), ["", ""]);
+    assert_eq!(preview_json(&s, &id)["goal"], "Do the thing.\n");
+
+    let id = import_with(&s, None, ["", ""]);
+    std::fs::write(stored_goal(&s, &id), "stray").unwrap();
+    assert_eq!(preview_json(&s, &id)["goal"], serde_json::Value::Null);
+
+    let id = import_with(&s, Some(b"fine"), ["", ""]);
+    std::fs::write(stored_goal(&s, &id), [0x66, 0xff]).unwrap();
+    assert_eq!(preview_json(&s, &id)["goal"], serde_json::Value::Null);
+    let id = import_with(&s, Some(b"fine"), ["", ""]);
+    std::fs::remove_file(stored_goal(&s, &id)).unwrap();
+    assert_eq!(preview_json(&s, &id)["goal"], serde_json::Value::Null);
+}
+
+#[test]
+fn preview_lists_backlog_entries_from_the_goal_or_the_tasks() {
+    use hm::backlog::{Backlog, Closing, Filer, NewEntry, Severity};
+    let s = Setup::new();
+    s.init_publish();
+    let id = import_with(
+        &s,
+        Some(b"Goal\nBacklog: 1, 2, 3\n"),
+        ["    backlog: [1, 3]\n", "    backlog: [1]\n"],
+    );
+    // No database: null title and open, and none is created.
+    let v = preview_json(&s, &id);
+    assert_eq!(
+        v["backlog"],
+        serde_json::json!([
+            {"id": 1, "title": null, "open": null, "tasks": ["a", "b"]},
+            {"id": 2, "title": null, "open": null, "tasks": []},
+            {"id": 3, "title": null, "open": null, "tasks": ["a"]},
+        ])
+    );
+    assert!(!s.repo.join(".git/hm/backlog.db").exists());
+
+    let mut b = Backlog::open(&s.repo).unwrap();
+    let new = |title: &str| NewEntry {
+        title: title.to_string(),
+        detail: String::new(),
+        severity: Severity::Minor,
+        filed_by: Filer::Reviewer,
+        source_run: None,
+        source_key: None,
+        commit: None,
+        created: 1,
+    };
+    b.file(&new("first")).unwrap();
+    let closed = b.file(&new("second")).unwrap();
+    b.close(closed, Closing::Done, None, 2).unwrap();
+    drop(b);
+    let v = preview_json(&s, &id);
+    assert_eq!(
+        v["backlog"],
+        serde_json::json!([
+            {"id": 1, "title": "first", "open": true, "tasks": ["a", "b"]},
+            {"id": 2, "title": "second", "open": false, "tasks": []},
+            {"id": 3, "title": null, "open": null, "tasks": ["a"]},
+        ])
+    );
+
+    // A malformed Backlog: line falls back to the numbers the tasks name.
+    let id = import_with(
+        &s,
+        Some(b"Goal\nBacklog: 1,2\n"),
+        ["    backlog: [3, 1]\n", "    backlog: [1]\n"],
+    );
+    let ids: Vec<_> = preview_json(&s, &id)["backlog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [3, 1]);
+}
+
+#[test]
+fn preview_shows_the_stored_review_for_the_current_key() {
+    use hm::plan::goal_state;
+    use hm::plan_review::{Finding, Outcome, Record, key, write_record};
+    let s = Setup::new();
+    s.init_publish();
+    let id = import_with(&s, Some(b"Goal"), ["", ""]);
+    assert_eq!(
+        preview_json(&s, &id)["review"],
+        serde_json::json!({"state": "none"})
+    );
+    let dir = s.stored_plan(&id).parent().unwrap().to_path_buf();
+    let current_key = || {
+        let bytes = std::fs::read(dir.join("plan.yaml")).unwrap();
+        let plan = hm::plan::load_stored_bytes(&id, &s.repo).unwrap().0;
+        key(&bytes, &goal_state(&plan, &dir)).unwrap()
+    };
+    let record = |outcome| Record {
+        version: 1,
+        key: current_key(),
+        commit: Some("abc".into()),
+        reviewed_at: 1,
+        outcome,
+    };
+    let findings = vec![Finding {
+        task: None,
+        severity: hm::plan_review::Severity::Minor,
+        text: "t".into(),
+    }];
+    write_record(&dir, &record(Outcome::Done { findings })).unwrap();
+    let v = preview_json(&s, &id);
+    assert_eq!(
+        v["review"],
+        serde_json::json!({
+            "state": "done", "commit": "abc",
+            "findings": [{"task": null, "severity": "minor", "text": "t"}],
+        })
+    );
+    // Hashes of a preview with these members still approve.
+    assert!(approve_expecting(&s, &id, &v).status.success());
+
+    let reason = Outcome::DidNotRun { reason: "r".into() };
+    write_record(&dir, &record(reason)).unwrap();
+    assert_eq!(
+        preview_json(&s, &id)["review"],
+        serde_json::json!({"state": "did not run", "reason": "r"})
+    );
+
+    std::fs::write(dir.join(format!("review-{}.json", current_key())), "{").unwrap();
+    assert_eq!(
+        preview_json(&s, &id)["review"],
+        serde_json::json!({
+            "state": "did not run", "reason": "the review record cannot be read",
+        })
+    );
+
+    std::fs::write(dir.join("goal.md"), "edited").unwrap();
+    assert_eq!(
+        preview_json(&s, &id)["review"],
+        serde_json::json!({"state": "none"})
+    );
+}
+
 fn pr_preview(s: &Setup) -> serde_json::Value {
     let o = s.pr(&["--dry-run", "--json"]);
     assert!(o.status.success(), "{}", err(&o));

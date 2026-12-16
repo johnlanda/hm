@@ -74,7 +74,11 @@ hm queue
 hm plan approve p1
 hm work --watch
 hm pr --run-dir <dir>
+# a person merges the pull request on GitHub
+hm work
 ```
+
+The planner reads `hm/docs/writing-tasks.md` from the latest commit of the publish branch, so that file must be committed and pushed there before you run `hm plan`; `hm init` does not create it. Take it from this repository's `hm/docs/`.
 
 1. `hm init` writes `.hm/config.yaml` with your gate and the repository to publish to.
 2. `hm plan --goal goal.md` gives the goal to the planner. It prints a plan id such as `p1`, or prints questions and stores nothing.
@@ -83,7 +87,8 @@ hm pr --run-dir <dir>
 5. `hm work --watch` runs the plan's tasks as threads and stays up while pull requests are open.
 6. `hm pr --run-dir <dir>` pushes an approved task's commit and opens its pull request. You need this only when `publish.auto` is false; with it true, `hm work` does it. `<dir>` is the thread's run folder.
 7. A person reviews and merges the pull request on GitHub.
-8. `hm work` sees the merge, records it and runs `hm clean`, which removes the thread's worktree and branches.
+8. `hm work` sees the merge, records it and runs `hm clean`, which removes the thread's worktree and branches. If the earlier `hm work` is no longer running, start it again after the merge.
+
 ## Where to read more
 
 - [`hm/README.md`](hm/README.md): every command and option, the configuration file and the plan format.

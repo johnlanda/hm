@@ -269,6 +269,9 @@ mod command {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    const CODEX_BODY: &str = "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+         printf '%s' '{\"findings\":[]}' > \"$out\"\n";
+
     struct Env {
         root: TempDir,
         repo: PathBuf,
@@ -315,6 +318,16 @@ mod command {
             )
             .unwrap();
             std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let codex = bin.join("codex");
+            std::fs::write(
+                &codex,
+                format!(
+                    "#!/bin/sh\necho x >> '{}/codex-calls'\n{CODEX_BODY}",
+                    state.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
             let env = Env { root, repo, tip };
             let mut init = vec!["init", "--gate", "true"];
             if publish {
@@ -428,7 +441,7 @@ mod command {
         assert!(o.status.success(), "{o:?}");
         assert_eq!(
             out(&o),
-            "p2\na  T a\nbacklog entries no task names: 2\n",
+            "p2\na  T a\nbacklog entries no task names: 2\nreview: done, 0 findings, 0 blocking\n",
             "{}",
             err(&o)
         );
@@ -449,7 +462,10 @@ mod command {
         std::fs::write(&file, "Plain goal\r\nno newline at the end").unwrap();
         let o = env.plan(&["--goal", file.to_str().unwrap()]);
         assert!(o.status.success(), "{o:?}");
-        assert_eq!(out(&o), "p1\na  T a\n");
+        assert_eq!(
+            out(&o),
+            "p1\na  T a\nreview: done, 0 findings, 0 blocking\n"
+        );
         assert_eq!(
             std::fs::read(env.plans().join("p1/goal.md")).unwrap(),
             b"Plain goal\r\nno newline at the end"
@@ -464,6 +480,7 @@ mod command {
         let o = env.plan(&["--goal-text", "Vague."]);
         assert_eq!(o.status.code(), Some(2), "{o:?}");
         assert_eq!(out(&o), "Which file?\nWhy now?\n");
+        assert!(!env.root.0.join("state/codex-calls").exists());
         assert!(env.stored().is_empty());
         assert!(env.left_in_planning().is_empty());
     }
@@ -513,6 +530,43 @@ mod command {
         assert!(err(&o).contains("publish"), "{}", err(&o));
         assert_eq!(env.calls(), 0);
         assert!(env.stored().is_empty());
+    }
+
+    #[test]
+    fn the_review_is_stored_for_the_fetched_tip() {
+        let env = Env::new("cmd-review", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert!(o.status.success(), "{o:?}");
+        let reviews: Vec<PathBuf> = std::fs::read_dir(env.plans().join("p1"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with("review-") && n.ends_with(".json")
+            })
+            .collect();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        let text = std::fs::read_to_string(&reviews[0]).unwrap();
+        assert!(text.contains(&env.tip), "{text}");
+    }
+
+    #[test]
+    fn a_codex_that_fails_does_not_change_the_exit() {
+        let env = Env::new("cmd-codex-fail", true, &[tasks(&[task("a", "")])]);
+        std::fs::write(
+            env.root.0.join("bin/codex"),
+            "#!/bin/sh\necho 'it broke' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        let stdout = out(&o);
+        assert!(stdout.starts_with("p1\na  T a\n"), "{stdout}");
+        let last = stdout.lines().last().unwrap();
+        assert!(
+            last.starts_with("review: did not run: codex exited with"),
+            "{stdout}"
+        );
     }
 
     #[test]

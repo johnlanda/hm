@@ -56,6 +56,10 @@ USAGE
       the configuration's hash and text, the resolved publish destination
       with its hash, and each task as `hm plan render` prints it. Fails as
       approve would.
+  hm plan review <id> [--repo <path>]
+      Run a read-only Codex reviewer on stored plan <id> and store its findings
+      in the plan's folder, one record per plan and goal. Advisory: approve is
+      not affected. Exits 0 when the review completed, 1 when it did not run.
   hm plan approve <id> [--repo <path>] [--expect-repo <dir>]
       [--expect-plan <hash>] [--expect-config <hash>] [--expect-destination <hash>]
       Record a person's approval of stored plan <id>: its hash, the hash of
@@ -345,7 +349,7 @@ fn real_main() -> Result<ExitCode> {
         });
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview <id> or \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review <id> or \
              hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -353,7 +357,10 @@ fn real_main() -> Result<ExitCode> {
             bail!(PLAN_USAGE);
         };
         let sub = sub.as_str();
-        if !matches!(sub, "check" | "import" | "approve" | "preview" | "render") {
+        if !matches!(
+            sub,
+            "check" | "import" | "approve" | "preview" | "render" | "review"
+        ) {
             bail!(PLAN_USAGE);
         }
         let key = if sub == "render" {
@@ -387,6 +394,17 @@ fn real_main() -> Result<ExitCode> {
         if sub == "approve" {
             let expect_repo = raw.get("expect-repo").map(PathBuf::from);
             check_expected_repo(expect_repo.as_deref(), &repo)?;
+        }
+        if sub == "review" {
+            let id = file
+                .to_str()
+                .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+            let record = hm::plan_review::review(&repo, id, None)?;
+            print!("{}", hm::plan_review::describe(&record));
+            return Ok(match record.outcome {
+                hm::plan_review::Outcome::Done { .. } => ExitCode::SUCCESS,
+                hm::plan_review::Outcome::DidNotRun { .. } => ExitCode::FAILURE,
+            });
         }
         if let Some(key) = key {
             print!("{}", hm::queue::render_task(&file, &key, &repo)?);

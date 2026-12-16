@@ -1,16 +1,21 @@
 //! The stored record of a plan review: its key, the check of the reviewer's
 //! answer, and reading and writing the record file.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::PlanConfig;
 use crate::git;
 use crate::plan::{GoalState, Plan};
+use crate::{planning, proc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -143,6 +148,201 @@ pub fn check_answer(text: &str, plan: &Plan) -> Result<Vec<Finding>, String> {
 /// The schema given to Codex for its answer.
 pub fn answer_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["task","severity","text"],"properties":{"task":{"type":["string","null"]},"severity":{"type":"string","enum":["blocking","minor"]},"text":{"type":"string"}}}}}})
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+const PROMPT_HEAD: &str = "You are reviewing a plan of tasks that builders will carry out in \
+this repository. You may only read; change nothing. Look for four kinds of problem: a task that \
+the code makes impossible; two tasks that change the same thing; a done_when that cannot be \
+checked; and a limit that the task does not state. Answer with the findings as JSON in the \
+given schema. Name the task of a finding by its key, or use null for the plan as a whole. Use \
+severity blocking for a problem that stops the plan from working, and minor for the rest. If \
+there is nothing to report, answer with an empty list of findings.\n\n";
+
+fn prompt(plan_yaml: &[u8], goal: &GoalState, writing_tasks: Option<&[u8]>) -> String {
+    let goal = match goal {
+        GoalState::Bytes(g) => String::from_utf8_lossy(g).into_owned(),
+        _ => "The plan declares no goal.".to_string(),
+    };
+    let writing = writing_tasks.map_or_else(
+        || "hm/docs/writing-tasks.md is not in this commit.".to_string(),
+        |w| String::from_utf8_lossy(w).into_owned(),
+    );
+    format!(
+        "{PROMPT_HEAD}## The plan\n\n{}\n\n## The goal\n\n{goal}\n\n## How to write tasks\n\n{writing}\n",
+        String::from_utf8_lossy(plan_yaml)
+    )
+}
+
+/// Review the stored plan `id` with a read-only Codex and store the outcome.
+/// `path` replaces `PATH` when looking up `codex`.
+pub fn review(repo: &Path, id: &str, path: Option<&OsStr>) -> Result<Record> {
+    review_within(repo, id, path, None)
+}
+
+/// `review`, with the limit given in place of the configured one.
+pub fn review_within(
+    repo: &Path,
+    id: &str,
+    path: Option<&OsStr>,
+    limit: Option<Duration>,
+) -> Result<Record> {
+    let stored = crate::plan::read_stored(id, repo)?;
+    let plan = stored.plan?;
+    let plan_dir = crate::plan::stored_dir(repo, id)?;
+    let goal = crate::plan::goal_state(&plan, &plan_dir);
+    let key = key(&stored.bytes, &goal)?;
+    let record = |commit: Option<String>, outcome: Outcome| Record {
+        version: 1,
+        key: key.clone(),
+        commit,
+        reviewed_at: now(),
+        outcome,
+    };
+    let did_not =
+        |commit: Option<String>, reason: String| record(commit, Outcome::DidNotRun { reason });
+    let finish = |r: Record| write_record(&plan_dir, &r).map(|()| r);
+    if matches!(goal, GoalState::Missing) {
+        return finish(did_not(None, "the declared goal.md is missing".into()));
+    }
+    let config = crate::config::load(repo).ok().flatten();
+    let commit = match &plan.planned_at {
+        Some(name) => match git::resolve(repo, name)? {
+            Some(c) => c,
+            None => {
+                let reason = format!("planned_at {name} names no commit of the repository");
+                return finish(did_not(None, reason));
+            }
+        },
+        None => {
+            let fetched = (|| {
+                let config =
+                    crate::config::load(repo)?.ok_or_else(|| anyhow!("no configuration"))?;
+                let publish = config
+                    .publish
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("the configuration has no `publish`"))?;
+                let d = crate::approval::resolve(repo, publish)?;
+                git::fetch_destination(repo, &d.push_url, &d.branch)
+            })();
+            match fetched {
+                Ok(c) => c,
+                Err(e) => {
+                    let reason = format!(
+                        "fetching the destination failed: {}",
+                        one_line(&format!("{e:#}"))
+                    );
+                    return finish(did_not(None, reason));
+                }
+            }
+        }
+    };
+    let (plan_cfg, thread_model) = config.map_or((PlanConfig::default(), None), |c| {
+        (c.plan, c.thread.reviewer_model)
+    });
+    let model = plan_cfg.reviewer_model.or(thread_model);
+    let limit = limit.unwrap_or_else(|| {
+        Duration::from_secs(u64::try_from(plan_cfg.review_minutes).unwrap_or(1) * 60)
+    });
+
+    let folder = planning::make(&crate::supervisor::default_run_root(repo)?, repo, &commit)?;
+    let run = Codex {
+        path,
+        dir: folder.dir(),
+        source: &folder.source(),
+        model: model.as_deref(),
+        prompt: &prompt(
+            &stored.bytes,
+            &goal,
+            fs::read(folder.source().join("hm/docs/writing-tasks.md"))
+                .ok()
+                .as_deref(),
+        ),
+        plan: &plan,
+        limit,
+    };
+    let outcome = run.run();
+    folder.remove()?;
+    finish(record(Some(commit), outcome))
+}
+
+struct Codex<'a> {
+    path: Option<&'a OsStr>,
+    dir: &'a Path,
+    source: &'a Path,
+    model: Option<&'a str>,
+    prompt: &'a str,
+    plan: &'a Plan,
+    limit: Duration,
+}
+
+impl Codex<'_> {
+    fn run(&self) -> Outcome {
+        let did_not = |reason: String| Outcome::DidNotRun { reason };
+        let schema = self.dir.join("review-schema.json");
+        let answer = self.dir.join("review-answer.json");
+        if let Err(e) = fs::write(&schema, answer_schema().to_string()) {
+            return did_not(format!(
+                "codex could not be started: {}: {e}",
+                schema.display()
+            ));
+        }
+        let mut cmd = Command::new("codex");
+        if let Some(path) = self.path {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("exec");
+        if let Some(m) = self.model {
+            cmd.args(["-m", m]);
+        }
+        cmd.args(["--sandbox", "read-only", "--skip-git-repo-check"])
+            .arg("--output-schema")
+            .arg(&schema)
+            .arg("-o")
+            .arg(&answer)
+            .arg("--json")
+            .arg(self.prompt)
+            .current_dir(self.source);
+        let done = match proc::run_watched(cmd, self.limit) {
+            Ok(d) => d,
+            Err(e) => {
+                return did_not(format!(
+                    "codex could not be started: {}",
+                    one_line(&format!("{e:#}"))
+                ));
+            }
+        };
+        if done.timed_out {
+            return did_not(format!(
+                "the review did not finish within {}s",
+                self.limit.as_secs()
+            ));
+        }
+        if !done.success() {
+            let code = done.code.map_or("a signal".to_string(), |c| c.to_string());
+            return did_not(format!(
+                "codex exited with {code}: {}",
+                one_line(proc::tail(done.stderr.trim(), 500))
+            ));
+        }
+        let checked = match fs::read_to_string(&answer) {
+            Ok(text) => check_answer(&text, self.plan),
+            Err(e) => Err(format!("no answer file: {e}")),
+        };
+        match checked {
+            Ok(findings) => Outcome::Done { findings },
+            Err(reason) => did_not(format!("the answer is invalid: {}", one_line(&reason))),
+        }
+    }
 }
 
 /// Write the record to `review-<key>.json` through a temporary file.

@@ -82,7 +82,9 @@ pub struct Uncleaned {
     /// `merged` or `cancelled` for the newest attempt, `abandoned` for an
     /// earlier one.
     pub was: &'static str,
-    /// False only when `was` is `merged`.
+    /// Whether `hm clean` needs `--abandon`: true when the thread has no
+    /// recorded pull request (the run database's, else, for the newest
+    /// attempt, the task's pull request URL or its being `merged`).
     pub abandon: bool,
     pub note: Option<String>,
 }
@@ -773,6 +775,13 @@ fn recorded_pr(dir: &Path, thread: &str) -> Option<bool> {
     .ok()
 }
 
+/// Whether the thread has a pull request: the run database's record, else
+/// `newest_pr` (true for the newest attempt of a task with a pull request URL
+/// or that is `merged`).
+fn has_pr(dir: &Path, thread: &str, newest_pr: bool) -> bool {
+    recorded_pr(dir, thread).unwrap_or(newest_pr)
+}
+
 /// Why `hm clean` is not offered for the attempt `(thread, run folder)` of the
 /// task `key` (`task` is its entry, `plan` the plan's), if it is not, and
 /// whether the attempt has a recorded pull request (without one, `hm clean`
@@ -793,7 +802,7 @@ fn clean_refusal(
     let newest_pr = task.is_some_and(|t| {
         t.thread.as_deref() == Some(thread) && (t.pr_url.is_some() || t.state == "merged")
     });
-    let has_pr = recorded_pr(dir, thread).unwrap_or(newest_pr);
+    let has_pr = has_pr(dir, thread, newest_pr);
     let state = task.map(|t| t.state.as_str());
     let open_above = work::above(conn, plan_id, key)
         .unwrap_or_default()
@@ -987,13 +996,17 @@ fn plans(
                     all.iter()
                         .rev()
                         .enumerate()
-                        .map(|(i, a)| (if i == 0 { newest } else { "abandoned" }, a, locate(a)))
-                        .filter(|(_, a, d)| thread_cleaned(d, &a.thread) != Some(true))
-                        .map(|(was, a, d)| Uncleaned {
+                        .map(|(i, a)| (i, if i == 0 { newest } else { "abandoned" }, a, locate(a)))
+                        .filter(|(_, _, a, d)| thread_cleaned(d, &a.thread) != Some(true))
+                        .map(|(i, was, a, d)| Uncleaned {
                             thread: a.thread.clone(),
                             run_dir: d.to_string_lossy().into_owned(),
                             was,
-                            abandon: was != "merged",
+                            abandon: !has_pr(
+                                &d,
+                                &a.thread,
+                                i == 0 && (pr_url.is_some() || row.state == "merged"),
+                            ),
                             note: a.note.clone(),
                         })
                         .collect()

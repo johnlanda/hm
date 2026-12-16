@@ -1,0 +1,417 @@
+//! `hm plan review` with a scripted `codex`: no test calls the real one.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use common::TempDir;
+use serde_json::Value;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+const ANSWER_ONE: &str =
+    r#"{"findings":[{"task":"a","severity":"blocking","text":"a cannot work"}]}"#;
+
+struct Env {
+    root: TempDir,
+    repo: PathBuf,
+    /// The commit both the checkout and the bare repository had first.
+    first: String,
+    /// The tip of the bare repository, which the checkout has moved past.
+    tip: String,
+}
+
+impl Env {
+    /// A repository whose `origin` is a bare repository, a scripted `codex`
+    /// that records its call and writes `answer` to the `-o` file, and a
+    /// configuration with `config_extra` appended to it.
+    fn new(label: &str, thread_model: Option<&str>, plan_model: Option<&str>) -> Env {
+        let root = TempDir::new(label);
+        let repo = root.0.join("repo");
+        let bare = root.0.join("remote.git");
+        std::fs::create_dir_all(repo.join("hm/docs")).unwrap();
+        git(&root.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("hm/docs/writing-tasks.md"), "Write well.\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "second"]);
+        let tip = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        // The checkout moves on past what the bare repository holds.
+        std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "third"]);
+        let bin = root.0.join("bin");
+        let state = root.0.join("state");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("answer"), ANSWER_ONE).unwrap();
+        let env = Env {
+            root,
+            repo,
+            first,
+            tip,
+        };
+        env.codex(
+            "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+             cat \"$d/answer\" > \"$out\"\n",
+        );
+        let init = env.hm(&["init", "--gate", "true", "--publish-repo", "org/repo"]);
+        assert!(init.status.success(), "{init:?}");
+        let mut config = std::fs::read_to_string(env.repo.join(".hm/config.yaml")).unwrap();
+        if let Some(m) = thread_model {
+            config = config.replacen("thread:\n", &format!("thread:\n  reviewer_model: {m}\n"), 1);
+        }
+        if let Some(m) = plan_model {
+            config.push_str(&format!("plan:\n  reviewer_model: {m}\n"));
+        }
+        std::fs::write(env.repo.join(".hm/config.yaml"), config).unwrap();
+        env
+    }
+
+    /// Replace the scripted `codex`; `body` runs after it has recorded its
+    /// call, with the state folder in `$d` and the arguments in `$@`.
+    fn codex(&self, body: &str) {
+        let state = self.root.0.join("state");
+        let path = self.root.0.join("bin/codex");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nd='{}'\nn=$(cat \"$d/n\" 2>/dev/null || echo 0)\nn=$((n+1))\n\
+                 echo $n > \"$d/n\"\nprintf '%s\\n' \"$@\" > \"$d/args$n\"\npwd > \"$d/cwd$n\"\n{body}",
+                state.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.root.0.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn hm(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_hm"))
+            .args(args)
+            .arg("--repo")
+            .arg(&self.repo)
+            .env("PATH", self.path())
+            .env("HOME", self.root.0.join("home"))
+            .output()
+            .unwrap()
+    }
+
+    /// Store a plan with one task `a`; returns its id.
+    fn import(&self, planned_at: Option<&str>, goal: Option<&str>) -> String {
+        let mut yaml = "version: 1\n".to_string();
+        if let Some(g) = goal {
+            yaml.push_str("goal: goal.md\n");
+            std::fs::write(self.root.0.join("goal.md"), g).unwrap();
+        }
+        if let Some(c) = planned_at {
+            yaml.push_str(&format!("planned_at: {c}\n"));
+        }
+        yaml.push_str(
+            "tasks:\n  - key: a\n    title: T a\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [p]\n",
+        );
+        let file = self.root.0.join("plan.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        let o = self.hm(&["plan", "import", file.to_str().unwrap()]);
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn review(&self, id: &str) -> Output {
+        self.hm(&["plan", "review", id])
+    }
+
+    fn plan_dir(&self, id: &str) -> PathBuf {
+        self.repo.join(".git/hm/plans").join(id)
+    }
+
+    fn records(&self, id: &str) -> Vec<Value> {
+        let mut names: Vec<_> = std::fs::read_dir(self.plan_dir(id))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("review-"))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|n| {
+                assert!(n.ends_with(".json"), "{n}");
+                serde_json::from_slice(&std::fs::read(self.plan_dir(id).join(n)).unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.root.0.join("state/n"))
+            .map(|s| s.trim().parse().unwrap())
+            .unwrap_or(0)
+    }
+
+    fn state(&self, name: &str) -> String {
+        std::fs::read_to_string(self.root.0.join("state").join(name)).unwrap()
+    }
+
+    fn left_in_planning(&self) -> Vec<String> {
+        let mut left = Vec::new();
+        for run in std::fs::read_dir(self.root.0.join("home/.hm-runs"))
+            .into_iter()
+            .flatten()
+        {
+            let planning = run.unwrap().path().join("planning");
+            for e in std::fs::read_dir(planning).into_iter().flatten() {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                if name != "setup.lock" {
+                    left.push(name);
+                }
+            }
+        }
+        left
+    }
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn reason(r: &Value) -> &str {
+    assert_eq!(r["state"], "did not run", "{r}");
+    assert!(r["commit"].is_null() || r["commit"].is_string());
+    r["reason"].as_str().unwrap()
+}
+
+#[test]
+fn a_done_review_is_stored_with_the_planned_commit() {
+    let env = Env::new("rev-done", Some("thread-model"), Some("plan-model"));
+    let id = env.import(Some(&env.first), Some("The goal text.\n"));
+    let o = env.review(&id);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        out(&o),
+        "review: done, 1 findings, 1 blocking\nblocking a: a cannot work\n"
+    );
+    let records = env.records(&id);
+    assert_eq!(records.len(), 1);
+    let r = &records[0];
+    assert_eq!(r["state"], "done");
+    assert_eq!(r["commit"], env.first.as_str());
+    assert_eq!(r["findings"][0]["task"], "a");
+    assert_eq!(r["findings"][0]["severity"], "blocking");
+    let key = r["key"].as_str().unwrap();
+    assert!(
+        env.plan_dir(&id)
+            .join(format!("review-{key}.json"))
+            .is_file()
+    );
+
+    let args: Vec<String> = env.state("args1").lines().map(String::from).collect();
+    let has = |a: &[&str]| args.windows(a.len()).any(|w| w == a);
+    assert_eq!(args[0], "exec");
+    assert!(has(&["--sandbox", "read-only"]), "{args:?}");
+    assert!(args.iter().any(|a| a == "--skip-git-repo-check"));
+    assert!(has(&["-m", "plan-model"]), "{args:?}");
+    assert!(args.iter().any(|a| a == "--json"));
+    assert!(args.iter().any(|a| a == "--output-schema"));
+    assert!(env.state("cwd1").trim().ends_with("/source"));
+    let prompt = env.state("args1");
+    for needle in [
+        "## The plan",
+        "key: a",
+        "## The goal",
+        "The goal text.",
+        "## How to write tasks",
+        "Write well.",
+    ] {
+        assert!(prompt.contains(needle), "{needle}");
+    }
+    assert!(env.left_in_planning().is_empty());
+}
+
+#[test]
+fn the_thread_reviewer_model_is_the_fallback() {
+    let env = Env::new("rev-thread", Some("thread-model"), None);
+    let id = env.import(Some(&env.first), None);
+    let o = env.review(&id);
+    assert!(o.status.success(), "{o:?}");
+    let args: Vec<String> = env.state("args1").lines().map(String::from).collect();
+    assert!(args.windows(2).any(|w| w == ["-m", "thread-model"]));
+    assert!(env.state("args1").contains("The plan declares no goal."));
+}
+
+#[test]
+fn no_model_means_no_m() {
+    let env = Env::new("rev-nomodel", None, None);
+    let id = env.import(Some(&env.first), None);
+    assert!(env.review(&id).status.success());
+    assert!(!env.state("args1").lines().any(|a| a == "-m"));
+}
+
+#[test]
+fn an_unknown_task_gives_a_did_not_run_record() {
+    let env = Env::new("rev-unknown", None, None);
+    std::fs::write(
+        env.root.0.join("state/answer"),
+        r#"{"findings":[{"task":"zz","severity":"minor","text":"x"}]}"#,
+    )
+    .unwrap();
+    let id = env.import(Some(&env.first), None);
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let records = env.records(&id);
+    let why = reason(&records[0]);
+    assert!(why.starts_with("the answer is invalid: "), "{why}");
+    assert!(why.contains("unknown task"), "{why}");
+    assert_eq!(records[0]["commit"], env.first.as_str());
+    assert!(out(&o).starts_with("review: did not run: "));
+    assert!(env.left_in_planning().is_empty());
+}
+
+#[test]
+fn a_codex_that_fails_gives_a_did_not_run_record() {
+    let env = Env::new("rev-fail", None, None);
+    env.codex("echo 'it broke' >&2\nexit 1\n");
+    let id = env.import(Some(&env.first), None);
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(
+        reason(&env.records(&id)[0]),
+        "codex exited with 1: it broke"
+    );
+}
+
+#[test]
+fn no_answer_file_is_an_invalid_answer() {
+    let env = Env::new("rev-noanswer", None, None);
+    env.codex("exit 0\n");
+    let id = env.import(Some(&env.first), None);
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(reason(&env.records(&id)[0]).starts_with("the answer is invalid: "));
+}
+
+#[test]
+fn a_planned_at_that_names_no_commit_does_not_call_codex() {
+    let env = Env::new("rev-nocommit", None, None);
+    let bad = "0000000000000000000000000000000000000001";
+    let id = env.import(Some(bad), None);
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let records = env.records(&id);
+    assert_eq!(
+        reason(&records[0]),
+        format!("planned_at {bad} names no commit of the repository")
+    );
+    assert!(records[0]["commit"].is_null());
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
+fn a_missing_goal_file_does_not_call_codex() {
+    let env = Env::new("rev-nogoal", None, None);
+    let id = env.import(Some(&env.first), Some("goal\n"));
+    std::fs::remove_file(env.plan_dir(&id).join("goal.md")).unwrap();
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let records = env.records(&id);
+    assert_eq!(reason(&records[0]), "the declared goal.md is missing");
+    assert!(records[0]["commit"].is_null());
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
+fn without_planned_at_the_fetched_tip_is_reviewed() {
+    let env = Env::new("rev-tip", None, None);
+    let id = env.import(None, None);
+    let o = env.review(&id);
+    assert!(o.status.success(), "{o:?} {}", out(&o));
+    assert_eq!(env.records(&id)[0]["commit"], env.tip.as_str());
+}
+
+#[test]
+fn one_record_per_plan_and_goal() {
+    let env = Env::new("rev-once", None, None);
+    let id = env.import(Some(&env.first), Some("one\n"));
+    assert!(env.review(&id).status.success());
+    assert!(env.review(&id).status.success());
+    assert_eq!(env.records(&id).len(), 1);
+    assert_eq!(env.calls(), 2);
+    std::fs::write(env.plan_dir(&id).join("goal.md"), "two\n").unwrap();
+    assert!(env.review(&id).status.success());
+    let records = env.records(&id);
+    assert_eq!(records.len(), 2);
+    assert_ne!(records[0]["key"], records[1]["key"]);
+}
+
+#[test]
+fn a_review_that_runs_too_long_is_stopped() {
+    // The child process is this test run again, with its own HOME.
+    if let Ok(repo) = std::env::var("HM_TEST_TIMEOUT_REPO") {
+        let id = std::env::var("HM_TEST_TIMEOUT_ID").unwrap();
+        let path = std::env::var_os("HM_TEST_TIMEOUT_PATH").unwrap();
+        let started = std::time::Instant::now();
+        let record = hm::plan_review::review_within(
+            Path::new(&repo),
+            &id,
+            Some(&path),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        match record.outcome {
+            hm::plan_review::Outcome::DidNotRun { reason } => {
+                assert_eq!(reason, "the review did not finish within 1s");
+            }
+            other => panic!("{other:?}"),
+        }
+        return;
+    }
+    let env = Env::new("rev-timeout", None, None);
+    env.codex("exec sleep 30\n");
+    let id = env.import(Some(&env.first), None);
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_review_that_runs_too_long_is_stopped",
+            "--nocapture",
+        ])
+        .env("HOME", env.root.0.join("home"))
+        .env("HM_TEST_TIMEOUT_REPO", &env.repo)
+        .env("HM_TEST_TIMEOUT_ID", &id)
+        .env("HM_TEST_TIMEOUT_PATH", env.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(env.records(&id).len(), 1);
+    assert!(env.left_in_planning().is_empty());
+}

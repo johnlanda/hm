@@ -642,7 +642,10 @@ fn hook_answer(decision: &str, reason: &str) -> Value {
 /// hands in its answer, is allowed. Everything else is denied.
 pub fn planner_hook_decision(input: &[u8], source: &Path) -> Value {
     match planner_hook_check(input, source) {
-        Ok(()) => hook_answer("allow", "A read inside the planner's folder."),
+        Ok(()) => hook_answer(
+            "allow",
+            "A read inside the planner's folder, or the planner's answer.",
+        ),
         Err(why) => hook_answer("deny", &format!("Blocked by the pipeline: {why}.")),
     }
 }

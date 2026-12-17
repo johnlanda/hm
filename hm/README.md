@@ -59,6 +59,8 @@ plan:                   # optional; for the planner and the plan review; not par
   reviewer_model: r     # optional, not empty
   minutes: 15           # whole number, 1 to 120
   review_minutes: 10    # whole number, 1 to 120
+session:                # optional; not part of what an approval hashes
+  allow: [[cargo, test], [git, status]]   # list of word lists; default: none
 publish:                # optional; hm run records its resolved destination, hm plan approve approves it
   repo: owner/name      # required when publish is present
   remote: origin
@@ -70,6 +72,8 @@ publish:                # optional; hm run records its resolved destination, hm 
 The file is looked up at the root of the working tree that holds `--repo` (or, for `hm init`, the current directory): the nearest directory at or above it that has a `.git` entry, found by reading the file system, not by running Git; with none, the directory itself. `hm init` run in a subdirectory therefore writes, or finds, the root's file. A `.hm/config.yaml` that is a link to nothing is an error, not an absent file.
 
 The `plan` block sets the model and the time limits of the planner and of the plan review. Its keys are checked like the others (an unknown key, a blank value, or `minutes` or `review_minutes` outside 1 to 120 is an error), but the rendered configuration, and so the configuration hash of an approval, never includes it. Nothing reads these values yet.
+
+`session.allow` lists commands, each a list of words, that the session hook allows word for word; like `plan`, it is never rendered and so is not part of what an approval hashes.
 
 Everything except `version` and `gate` is optional, with the values shown as defaults; a key that is present must have a value (a blank or `null` is an error, not the default) and must have the YAML type shown (`gate: true` is a boolean, not a command, and is refused; quote it). `publish.repo` must be `owner/name`, and `remote` and `branch` must be valid Git names. An unknown key, a value of the wrong type, a zero or negative number, a missing gate, a version other than 1 or an `allow` item that `--allow` would refuse is an error naming the file and the key; nothing is guessed.
 

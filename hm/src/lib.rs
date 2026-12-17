@@ -30,6 +30,7 @@ pub mod proc;
 pub mod protected;
 pub mod queue;
 pub mod ready;
+pub mod session;
 pub mod store;
 pub mod supervisor;
 pub mod work;

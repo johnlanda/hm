@@ -220,6 +220,36 @@ Run state lives in `~/.hm-runs/<id>` unless `--run-dir` says otherwise: `run.db`
 
 `hm run` refuses an option it does not know, an empty gate or model name, a limit below 1 or too large to turn into seconds (a turn's lease expiry included), and a thread id for which `hm/<id>` is not a valid branch name (`git check-ref-format`), all before it writes anything. It validates every option, reads the configuration file and resolves `--base` to a commit before it creates anything but the run folder and its lock. It then writes `run.json` whole (a temporary file in the run folder, renamed into place), creates branch `hm/<id>` and the worktree at the recorded base commit, and last creates the thread row, so a stop between any two steps leaves something `hm resume` can finish. `run.json` is not modified afterwards. Its fields: `id`, `repo`, `worktree`, `branch`, `base_commit` (the resolved commit id), `task`, `gate`, `allow`, `model`, `builder`, `reviewer`, `reviewer_model` (only when chosen), `lease_secs`, `deadline` (unix seconds), and `rounds`, `gate_failures` and `claims` (the thread's limits, from which `hm resume` recreates a missing thread row), and, only when the configuration has `publish`, `publish`: `{"remote", "push_url", "repo", "branch"}`. It is resolved once, with the other checks before anything is created: `push_url` is the output of `git remote get-url --push --all <remote>`, which must be exactly one line, so a remote that does not exist or has more than one push URL is an error and nothing is created. Without `publish` in the configuration the field is absent. `hm run` on a folder that already has `run.json` refuses and says to use `hm resume`.
 
+## The session hook
+
+`hm hook pre-tool --repo <dir>` is run by Claude Code before every tool call of the person's session, with the call as JSON on stdin. It prints one decision (`allow` or `deny`, with a one-line reason) and exits 0. It allows `Read`, `Grep` and `Glob`, and a `Bash` call whose command passes two checks; every other tool, and input it cannot read as a known tool with the expected fields, is denied.
+
+1. The words. The command is scanned once, character by character. Outside quotes a space or tab ends a word, `'` and `"` start quotes, and any of `; & | < > ( ) $` `` ` `` `\ * ? [ ] { } ~ # ! = ^`, a newline or a carriage return denies. Inside single quotes every character is literal. Inside double quotes `$`, a backtick, `\` and `!` deny. A command that ends inside quotes, or has no words, is denied. Adjacent quoted and unquoted parts join into one word. This is not a shell parser, and it is written for Bash and zsh only: a command the rule refuses is refused even if a shell would run it harmlessly.
+2. The forms. When the first word is a shell reserved word (`time`, `if`, `for`, `case`, `repeat`, `noglob`, and the like) or `-`, the command is denied, even if `session.allow` lists it. Otherwise the words must match a row below, or equal an entry of `session.allow` word for word. `hm` stands for the absolute, canonicalized path of the running executable, which is the `command` that `hm session install` writes. `<repo>` must be absolute and in the same repository as `<dir>`; `<run>` must be absolute and strictly inside the default run root (a run under another `--run-root` is refused); no placeholder may start with `-`. A command whose first word is that executable, or whose first word's last path component is `hm`, and that matches no row, is denied whatever `session.allow` says.
+
+| Form |
+|---|
+| `hm plan --goal-text <text> --repo <repo>` |
+| `hm plan check <file> --repo <repo>` |
+| `hm plan import <file> --repo <repo>` |
+| `hm plan render <plan id> <key> --repo <repo>` |
+| `hm plan preview <plan id> --repo <repo>` |
+| `hm plan review <plan id> --repo <repo>` |
+| `hm queue --repo <repo>`, optionally `--json` last |
+| `hm work --repo <repo>`, optionally `--watch` last |
+| `hm status --run-dir <run>` |
+| `hm notice --run-dir <run>` |
+| `hm pr --run-dir <run> --dry-run`, optionally `--json` last |
+| `hm backlog list --repo <repo>` |
+| `hm backlog show --repo <repo> --id <n>` |
+| `hm backlog add --repo <repo> --severity <word> --title <text> --detail <text>` |
+
+What this guarantees: a session that loads these settings (one started in that folder, or forked from one that was) cannot run a person-only `hm` command (`plan approve`, `cancel`, `stop`, `continue`, `hold`, `release`, `clean`, `pr` without `--dry-run`) as a tool call, alone or inside a compound command. A session started in another folder or worktree is not covered, and builders are not affected. Three limits remain:
+
+- `session.allow` is the person's own trust. A command listed there can do whatever its program does; a command that rebuilds the executable the hook names changes the hook, and a link to `hm` under another name that is listed there is not caught.
+- The gate runs a builder's code as the person.
+- The person can remove the hook. It guards against a mistake by the agent, not against the person.
+
 ## Herdr
 
 When `hm run` or `hm resume` runs in a [Herdr](https://herdr.dev) pane (`HERDR_ENV` is exactly `1` and `HERDR_PANE_ID` is not empty), it reports the thread's progress by calling `herdr` (or the program named by `HM_HERDR`). Otherwise `hm` never runs `herdr`.

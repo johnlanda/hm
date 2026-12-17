@@ -625,7 +625,7 @@ impl Reviewer for CodexReviewer {
 
 // ----------------------------------------------------------- planner hook
 
-fn hook_answer(decision: &str, reason: &str) -> Value {
+pub(crate) fn hook_answer(decision: &str, reason: &str) -> Value {
     json!({ "hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": decision,

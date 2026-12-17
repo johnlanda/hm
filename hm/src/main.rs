@@ -28,6 +28,11 @@ USAGE
       Write <repo>/.hm/config.yaml (defaults written out) and print its
       path. Refuses if the file exists. Runs no Git and commits nothing.
 
+  hm hook pre-tool --repo <dir>
+      Run by Claude Code before each tool call of the session, with the call
+      as JSON on stdin. Allows Read, Grep, Glob and the fixed list of hm
+      commands in the README, plus session.allow; denies everything else.
+
   hm herdr install [--force] [--mods-dir <dir>]
       Copy the Herdr panel built into this binary to <mods dir>/hm (default
       ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
@@ -261,21 +266,38 @@ fn real_main() -> Result<ExitCode> {
         return backlog(&sub, &opts, repo.unwrap_or_else(|| PathBuf::from(".")));
     }
     if command == "hook" {
-        let usage = "usage: hm hook planner --source <dir>";
+        let usage = "usage: hm hook planner --source <dir> | hm hook pre-tool --repo <dir>";
         let (Some(sub), Some(flag), Some(dir), None) =
             (args.next(), args.next(), args.next(), args.next())
         else {
             bail!(usage);
         };
-        if sub != "planner" || flag != "--source" {
-            bail!(usage);
-        }
+        let pre_tool = match (sub.to_str(), flag.to_str()) {
+            (Some("planner"), Some("--source")) => false,
+            (Some("pre-tool"), Some("--repo")) => true,
+            _ => bail!(usage),
+        };
         let mut input = Vec::new();
         // An input that cannot be read is an input that cannot be understood.
         if std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).is_err() {
             input.clear();
         }
-        let decision = hm::agents::planner_hook_decision(&input, Path::new(&dir));
+        let decision = if pre_tool {
+            let dir = Path::new(&dir);
+            // Without a recorded executable no command can match a form.
+            let exe = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_default();
+            let run_root = hm::supervisor::default_run_root(dir).ok();
+            let allow = hm::config::load(dir)
+                .ok()
+                .flatten()
+                .map(|c| c.session.allow)
+                .unwrap_or_default();
+            hm::session::pre_tool_decision(&input, dir, &exe, run_root.as_deref(), &allow)
+        } else {
+            hm::agents::planner_hook_decision(&input, Path::new(&dir))
+        };
         println!("{decision}");
         return Ok(ExitCode::SUCCESS);
     }

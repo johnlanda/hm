@@ -3,7 +3,11 @@
 //! planner's reason for proposing nothing, or one-line rejection reasons.
 //! Nothing is repaired: an answer is accepted as it is or rejected.
 
-use anyhow::{Result, anyhow};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -229,9 +233,195 @@ pub fn answer_schema() -> Value {
     })
 }
 
+/// The key of a proposal: a hash of the plan, the approval, the stalled
+/// task, the attempt and the commit. No two inputs give the same bytes:
+/// each text field follows its decimal byte length, so where it ends is
+/// fixed, and each integer ends at a newline, so where it ends is fixed.
+pub fn key(
+    plan_bytes: &[u8],
+    approval: i64,
+    task: &str,
+    attempt: i64,
+    commit: &str,
+) -> Result<String> {
+    let mut b = b"hm amend proposal 1\n".to_vec();
+    b.extend(format!("plan {}\n", plan_bytes.len()).as_bytes());
+    b.extend(plan_bytes);
+    b.extend(format!("\napproval {approval}\ntask {}\n{task}\n", task.len()).as_bytes());
+    b.extend(format!("attempt {attempt}\ncommit {}\n{commit}\n", commit.len()).as_bytes());
+    crate::git::hash_bytes_sha1(&b)
+}
+
+/// What a proposal came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum Outcome {
+    #[serde(rename = "reworded")]
+    Reworded { amended_plan: String },
+    #[serde(rename = "none")]
+    None { reason: String },
+    #[serde(rename = "did not run")]
+    DidNotRun { reason: String },
+}
+
+/// The stored proposal for one key. `plan` and `amended_plan` are the YAML
+/// text. The key is not checked against the other fields on read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub version: u32,
+    pub key: String,
+    pub plan: String,
+    pub approval: i64,
+    pub task: String,
+    pub attempt: i64,
+    pub commit: String,
+    pub made_at: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// Write the record to `amend-<key>.json` through a temporary file.
+pub fn write_record(plan_dir: &Path, r: &Record) -> Result<()> {
+    let tmp = plan_dir.join(format!(".amend-{}.json.{}.tmp", r.key, std::process::id()));
+    let dest = plan_dir.join(format!("amend-{}.json", r.key));
+    let mut bytes = serde_json::to_vec(r)?;
+    bytes.push(b'\n');
+    // The temporary name is per process, so writers in one process take turns.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let result = fs::write(&tmp, bytes)
+        .with_context(|| tmp.display().to_string())
+        .and_then(|()| fs::rename(&tmp, &dest).map_err(|e| anyhow!("{}: {e}", dest.display())));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Read the record for a key: None when there is none.
+pub fn read_record(plan_dir: &Path, key: &str) -> Result<Option<Record>> {
+    let path = plan_dir.join(format!("amend-{key}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+    };
+    let r = serde_json::from_slice(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Ok(Some(r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn k(plan: &[u8], ap: i64, task: &str, at: i64, c: &str) -> String {
+        key(plan, ap, task, at, c).unwrap()
+    }
+
+    #[test]
+    fn key_depends_on_every_input() {
+        let base = k(b"p", 1, "t", 2, "c");
+        assert_eq!(base.len(), 40);
+        assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(base, k(b"p", 1, "t", 2, "c"));
+        for other in [
+            k(b"q", 1, "t", 2, "c"),
+            k(b"p", 2, "t", 2, "c"),
+            k(b"p", 1, "u", 2, "c"),
+            k(b"p", 1, "t", 3, "c"),
+            k(b"p", 1, "t", 2, "d"),
+        ] {
+            assert_ne!(base, other);
+        }
+        assert_ne!(k(b"ab", 1, "c", 1, "x"), k(b"a", 1, "bc", 1, "x"));
+        assert_ne!(k(b"p", 1, "t", 1, ""), k(b"p", 1, "t", 1, "0"));
+        let laid =
+            "hm amend proposal 1\nplan 2\nab\napproval 4\ntask 1\na\nattempt 3\ncommit 3\nabc\n";
+        assert_eq!(
+            k(b"ab", 4, "a", 3, "abc"),
+            crate::git::hash_bytes_sha1(laid.as_bytes()).unwrap()
+        );
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hm-am-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn rec(key: &str, outcome: Outcome) -> Record {
+        Record {
+            version: 1,
+            key: key.into(),
+            plan: "version: 1\n".into(),
+            approval: 4,
+            task: "a".into(),
+            attempt: 3,
+            commit: "abc".into(),
+            made_at: 1797534684,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let d = dir("rt");
+        let cases = [
+            (
+                Outcome::Reworded {
+                    amended_plan: "x: 1\n".into(),
+                },
+                "reworded",
+            ),
+            (Outcome::None { reason: "r".into() }, "none"),
+            (Outcome::DidNotRun { reason: "r".into() }, "did not run"),
+        ];
+        for (i, (o, state)) in cases.into_iter().enumerate() {
+            let r = rec(&format!("k{i}"), o);
+            write_record(&d, &r).unwrap();
+            assert_eq!(read_record(&d, &r.key).unwrap(), Some(r.clone()));
+            let text = fs::read_to_string(d.join(format!("amend-k{i}.json"))).unwrap();
+            assert!(text.ends_with('\n'));
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["state"], state);
+            for m in ["key", "plan", "approval", "task", "attempt", "commit"] {
+                assert!(v.get(m).is_some(), "{m}");
+            }
+        }
+    }
+
+    #[test]
+    fn record_is_replaced_and_missing_or_bad_is_told() {
+        let d = dir("rep");
+        write_record(
+            &d,
+            &rec(
+                "k",
+                Outcome::None {
+                    reason: "one".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let second = rec(
+            "k",
+            Outcome::DidNotRun {
+                reason: "two".into(),
+            },
+        );
+        write_record(&d, &second).unwrap();
+        assert_eq!(read_record(&d, "k").unwrap(), Some(second));
+        let names: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["amend-k.json"]);
+        assert_eq!(read_record(&d, "none").unwrap(), None);
+        fs::write(d.join("amend-bad.json"), "{").unwrap();
+        let e = read_record(&d, "bad").unwrap_err().to_string();
+        assert!(e.contains("amend-bad.json"), "{e}");
+    }
 
     const STORED: &str = "\
 # a comment

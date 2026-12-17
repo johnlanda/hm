@@ -1848,6 +1848,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         // in the destination, however it got there, and not before.
         let mut in_dest = false;
         let mut squashed = false;
+        // The head of a request merged by rebase, accepted for its tree.
+        let mut rebased = None;
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
         if let (true, Some((state, base, head, merge_oid))) = (stacked, &view)
             && in_repo
@@ -1911,10 +1913,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     }
                 } {
                     let Some(m) = merge_oid else { continue };
-                    eprintln!(
-                        "hm work: {} of {} is merged: its head {head} is in {} with the tree of {}",
-                        t.key, t.plan_id, dest.branch, t.approved_commit
-                    );
+                    rebased = Some(head.clone());
                     seen = Observation::Merged { commit: m.clone() };
                 } else if into_dest {
                     squashed = true;
@@ -1992,6 +1991,14 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         tasks[i].state = state.to_string();
         match reason {
             Some(why) => eprintln!("hm work: {} of {} needs a person: {why}", t.key, t.plan_id),
+            None if rebased.is_some() => eprintln!(
+                "hm work: {} of {} is merged: its head {} is in {} with the tree of {}",
+                t.key,
+                t.plan_id,
+                rebased.unwrap_or_default(),
+                dest.branch,
+                t.approved_commit
+            ),
             None if in_dest => eprintln!(
                 "hm work: {} of {} is merged: its commit is in {}",
                 t.key, t.plan_id, dest.branch

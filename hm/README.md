@@ -175,7 +175,7 @@ In text, when the list is not empty, `hm queue` prints first, before the supervi
 
 If the task's proposal key (plan, approval, attempt and tip) has changed by the time the planner has answered, nothing is written and the command prints `hm: the proposal <proposal key> is no longer current; nothing was written` on standard error and exits 1. A task that is not eligible, a configuration that is missing or a held lock exit 1 with a message on standard error.
 
-**The lock.** Only one run per task: the command takes the file `amend-<proposal key>.lock` in the plan's folder without waiting, and a second run beside it is refused. The file is never deleted. A second run after the first finished replaces the record.
+**The lock.** Only one run per proposal key at a time: the command takes the file `amend-<proposal key>.lock` in the plan's folder without waiting, and a second run beside it is refused. The file is never deleted. A second run for the same proposal key after the first finished replaces the record; if the stalled branch tip has changed, the key differs and the run takes its own lock and writes its own record.
 
 **Approving.** Applying a proposal is not built yet; `hm plan amend <plan id> <key> --approve` fails with `hm plan amend --approve is not built yet` and exit 1 before anything else happens, and `claude` is not run.
 

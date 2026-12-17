@@ -192,10 +192,7 @@ pub fn answer(plan_bytes: &[u8], key: &str, text: &str, max_tasks: i64) -> Resul
         goal: stored.goal.as_deref(),
         tasks: &stored.tasks,
     };
-    let bytes = match serde_yaml_ng::to_string(&file) {
-        Ok(s) => s.into_bytes(),
-        Err(e) => return Ok(reject(format!("the plan cannot be written: {e}"))),
-    };
+    let bytes = serde_yaml_ng::to_string(&file)?.into_bytes();
     if let Err(e) = plan::parse(&bytes, "plan.yaml", max_tasks) {
         return Ok(reject(e.to_string()));
     }
@@ -351,7 +348,13 @@ tasks:
             r#"the answer has the member "x", which the schema does not have"#,
         );
         let r = rejected(r#"{"x":1,"y":2}"#, r#"the member "x""#);
-        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r,
+            [
+                r#"the answer has the member "x", which the schema does not have"#,
+                r#"the answer has the member "y", which the schema does not have"#,
+            ]
+        );
     }
 
     #[test]
@@ -383,7 +386,13 @@ tasks:
             &t,
             r#"task has the member "key", which the schema does not have"#,
         );
-        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r,
+            [
+                r#"task has the member "key", which the schema does not have"#,
+                r#"task has the member "needs", which the schema does not have"#,
+            ]
+        );
     }
 
     #[test]
@@ -396,7 +405,7 @@ tasks:
     #[test]
     fn r10_plan_refuses() {
         let t = new_task().replace("New B", &"x".repeat(73));
-        rejected(&t, "plan.yaml");
+        rejected(&t, "title must be one non-empty line of at most 72 bytes");
     }
 
     #[test]

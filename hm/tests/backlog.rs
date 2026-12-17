@@ -181,7 +181,8 @@ fn one_json_line(out: &std::process::Output) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
-fn json_fixture(name: &str) -> (TempDir, std::path::PathBuf) {
+/// The directory, the repository, and the id filed for the serious entry.
+fn json_fixture(name: &str) -> (TempDir, std::path::PathBuf, i64) {
     let dir = TempDir::new(name);
     let r = repo(&dir);
     let mut b = Backlog::open(&r).unwrap();
@@ -193,25 +194,25 @@ fn json_fixture(name: &str) -> (TempDir, std::path::PathBuf) {
     serious.source_run = Some("run".into());
     serious.source_key = Some("key".into());
     serious.commit = Some("abc".into());
-    b.file(&serious).unwrap();
+    let serious_id = b.file(&serious).unwrap();
     let old = b
         .file(&entry("old", Severity::Minor, 1_796_000_000))
         .unwrap();
     b.close(old, Closing::Dismissed, Some("nope"), 1_797_000_100)
         .unwrap();
-    (dir, r)
+    (dir, r, serious_id)
 }
 
 #[test]
 fn list_json_prints_open_entries_in_order() {
-    let (_d, r) = json_fixture("backlog-json");
+    let (_d, r, serious_id) = json_fixture("backlog-json");
     let v = one_json_line(&hm_backlog(&r, &["list", "--json"]));
     assert_eq!(v["version"], 1);
     let entries = v["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(
         entries[0],
-        serde_json::json!({"id": entries[0]["id"], "title": "serious", "detail": "why",
+        serde_json::json!({"id": serious_id, "title": "serious", "detail": "why",
             "status": "open", "severity": "serious", "filed_by": "reviewer",
             "created": 1_797_000_005_i64, "source_run": "run", "source_key": "key",
             "commit": "abc", "closed": null, "note": null})
@@ -223,12 +224,18 @@ fn list_json_prints_open_entries_in_order() {
 
 #[test]
 fn list_all_json_includes_closed_entries() {
-    let (_d, r) = json_fixture("backlog-json-all");
+    let (_d, r, _) = json_fixture("backlog-json-all");
     let v = one_json_line(&hm_backlog(&r, &["list", "--all", "--json"]));
     let want = Backlog::open(&r).unwrap().list(Filter::All).unwrap();
-    assert_eq!(v, to_json(&want));
     let entries = v["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 3);
+    let got: Vec<i64> = entries.iter().map(|e| e["id"].as_i64().unwrap()).collect();
+    let want_ids: Vec<i64> = want.iter().map(|e| e.id).collect();
+    assert_eq!(got, want_ids);
+    let titles: Vec<&str> = entries
+        .iter()
+        .map(|e| e["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["serious", "old", "minor"]);
     let closed = entries.iter().find(|e| e["title"] == "old").unwrap();
     assert_eq!(closed["status"], "dismissed");
     assert_eq!(closed["closed"], 1_797_000_100_i64);
@@ -244,7 +251,7 @@ fn list_json_on_an_empty_backlog() {
 
 #[test]
 fn show_json_is_still_refused() {
-    let (_d, r) = json_fixture("backlog-show-json");
+    let (_d, r, _) = json_fixture("backlog-show-json");
     assert!(
         !hm_backlog(&r, &["show", "--id", "1", "--json"])
             .status

@@ -14,6 +14,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backlog::Backlog;
+
+/// The rules for writing tasks, built in from this repository's copy.
+pub const WRITING_TASKS: &str = include_str!("../docs/writing-tasks.md");
 use crate::plan::{self, Task};
 use crate::{agents, proc};
 
@@ -475,12 +478,14 @@ pub fn plan_goal(
     let commit = crate::git::fetch_destination(repo, &destination.push_url, &destination.branch)?;
     let writing = {
         let files = crate::git::tracked_files(repo, &commit)?;
-        let (_, oid) = files
+        match files
             .iter()
             .find(|(p, _)| p.as_slice() == b"hm/docs/writing-tasks.md")
-            .ok_or_else(|| anyhow!("commit {commit} has no hm/docs/writing-tasks.md"))?;
-        String::from_utf8(crate::git::blob_bytes(repo, oid)?)
-            .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8"))?
+        {
+            Some((_, oid)) => String::from_utf8(crate::git::blob_bytes(repo, oid)?)
+                .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8"))?,
+            None => WRITING_TASKS.to_string(),
+        }
     };
     let run_root = crate::supervisor::default_run_root(repo)?;
     let folder = crate::planning::make(&run_root, repo, &commit)?;

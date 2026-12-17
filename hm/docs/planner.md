@@ -58,10 +58,12 @@ G4. **One snapshot.** `--repo` names the worktree whose repository and
     the publish destination as `hm work` does and fetches the destination
     branch from the push URL, as `hm work` does before a start. That one
     commit is used for everything below: what the planner reads,
-    `writing-tasks.md`, and `planned_at`. A configuration without
-    `publish`, a fetch that fails, or a commit without
-    `hm/docs/writing-tasks.md` ends the run with exit 1 before the planner
-    is called. No file of the person's checkout is given to the planner.
+    `writing-tasks.md`, and `planned_at`. The rules are
+    `hm/docs/writing-tasks.md` at the commit when the commit has it,
+    otherwise the text built into `hm` from this repository's
+    `hm/docs/writing-tasks.md` at build time. A configuration without
+    `publish` or a fetch that fails ends the run with exit 1 before the
+    planner is called. No file of the person's checkout is given to the planner.
 
 G5. **Where the planner reads.** `hm` makes a new folder under
     `planning/` in the run root and, inside it, a folder `source/` that
@@ -93,7 +95,8 @@ G6. **What the planner may do.** It is Claude, headless, started in
 
 G7. **What it is given**, as fixed text put together by `hm`: the goal;
     the number, title and detail of each backlog entry the goal names;
-    `hm/docs/writing-tasks.md` at the commit; and the plan format with its
+    the writing-tasks rules of G4 (`hm/docs/writing-tasks.md` at the
+    commit when it has one, otherwise the built-in rules); and the plan format with its
     limits (`work.max_tasks`, 72 bytes for a title, 6144 bytes for a
     rendered task).
 
@@ -157,7 +160,8 @@ G13. `hm plan review <plan id> [--repo <path>]` runs a reviewer on a
 G14. **What is reviewed.** The commit is the plan's `planned_at`. Only
      when the plan has no `planned_at` is the destination tip fetched,
      once, as in G4, and used instead. The reviewer is given the stored
-     `plan.yaml`, the goal, and `hm/docs/writing-tasks.md` at that commit.
+     `plan.yaml`, the goal, and the writing-tasks rules of G4 (the file at that commit
+     when it has one, otherwise the built-in text).
 
      Whether a plan has a goal is what its `plan.yaml` declares. Without
      `goal: goal.md`, a `goal.md` left in the folder is ignored

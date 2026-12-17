@@ -168,15 +168,11 @@ given schema. Name the task of a finding by its key, or use null for the plan as
 severity blocking for a problem that stops the plan from working, and minor for the rest. If \
 there is nothing to report, answer with an empty list of findings.\n\n";
 
-fn prompt(plan_yaml: &[u8], goal: &GoalState, writing_tasks: Option<&[u8]>) -> String {
+fn prompt(plan_yaml: &[u8], goal: &GoalState, writing: &str) -> String {
     let goal = match goal {
         GoalState::Bytes(g) => String::from_utf8_lossy(g).into_owned(),
         _ => "The plan declares no goal.".to_string(),
     };
-    let writing = writing_tasks.map_or_else(
-        || "hm/docs/writing-tasks.md is not in this commit.".to_string(),
-        |w| String::from_utf8_lossy(w).into_owned(),
-    );
     format!(
         "{PROMPT_HEAD}## The plan\n\n{}\n\n## The goal\n\n{goal}\n\n## How to write tasks\n\n{writing}\n",
         String::from_utf8_lossy(plan_yaml)
@@ -263,9 +259,10 @@ pub fn review_within(
         prompt: &prompt(
             &stored.bytes,
             &goal,
-            fs::read(folder.source().join("hm/docs/writing-tasks.md"))
-                .ok()
-                .as_deref(),
+            &fs::read(folder.source().join("hm/docs/writing-tasks.md")).map_or_else(
+                |_| crate::planner::WRITING_TASKS.to_string(),
+                |w| String::from_utf8_lossy(&w).into_owned(),
+            ),
         ),
         plan: &plan,
         limit,

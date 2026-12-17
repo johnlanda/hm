@@ -415,3 +415,18 @@ fn a_review_that_runs_too_long_is_stopped() {
     assert_eq!(env.records(&id).len(), 1);
     assert!(env.left_in_planning().is_empty());
 }
+
+#[test]
+fn a_commit_without_the_rules_file_is_reviewed_with_the_built_in_rules() {
+    let env = Env::new("rev-builtin", None, None);
+    git(&env.repo, &["rm", "-q", "hm/docs/writing-tasks.md"]);
+    git(&env.repo, &["commit", "-q", "-m", "no rules"]);
+    let bare = git(&env.repo, &["rev-parse", "HEAD"]);
+    let id = env.import(Some(&bare), Some("The goal text.\n"));
+    let o = env.review(&id);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(env.records(&id)[0]["state"], "done");
+    let prompt = env.state("args1");
+    assert!(prompt.contains("# Writing a task that converges"));
+    assert!(!prompt.contains("is not in this commit"));
+}

@@ -78,7 +78,7 @@ hm pr --run-dir <dir>
 hm work
 ```
 
-The planner reads `hm/docs/writing-tasks.md` from the latest commit of the publish branch, so that file must be committed and pushed there before you run `hm plan`; `hm init` does not create it. A copy is in this repository's `hm/docs/`.
+A repository may commit its own `hm/docs/writing-tasks.md`, which the planner reads from the latest commit of the publish branch; otherwise the rules built into `hm` are used. A copy of the built-in rules is in this repository's `hm/docs/`.
 
 1. `hm init` writes `.hm/config.yaml` with your gate and the repository to publish to.
 2. `hm plan --goal goal.md` gives the goal to the planner. It prints a plan id such as `p1`, or prints questions and stores nothing.

@@ -283,13 +283,20 @@ mod command {
         /// with `hm/docs/writing-tasks.md`, and a scripted `claude` that
         /// prints `answer<n>` for call `n`.
         fn new(label: &str, publish: bool, answers: &[String]) -> Env {
+            Env::build(label, publish, answers, true)
+        }
+
+        /// As `new`, with the rules file in the repository only if `rules`.
+        fn build(label: &str, publish: bool, answers: &[String], rules: bool) -> Env {
             let root = TempDir::new(label);
             let repo = root.0.join("repo");
             let bare = root.0.join("remote.git");
             std::fs::create_dir_all(repo.join("hm/docs")).unwrap();
             git(&root.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
             git(&repo, &["init", "-q", "-b", "main"]);
-            std::fs::write(repo.join("hm/docs/writing-tasks.md"), "Write well.\n").unwrap();
+            if rules {
+                std::fs::write(repo.join("hm/docs/writing-tasks.md"), "Write well.\n").unwrap();
+            }
             std::fs::write(repo.join("a.txt"), "a\n").unwrap();
             git(&repo, &["add", "-A"]);
             git(&repo, &["commit", "-q", "-m", "first"]);
@@ -312,7 +319,7 @@ mod command {
                 &claude,
                 format!(
                     "#!/bin/sh\nd='{}'\nn=$(cat \"$d/n\" 2>/dev/null || echo 0)\nn=$((n+1))\n\
-                     echo $n > \"$d/n\"\ncat \"$d/answer$n\"\n",
+                     echo $n > \"$d/n\"\nprintf '%s\\n' \"$@\" > \"$d/args$n\"\ncat \"$d/answer$n\"\n",
                     state.display()
                 ),
             )
@@ -453,6 +460,29 @@ mod command {
         assert!(yaml.contains(&format!("planned_at: {}", env.tip)), "{yaml}");
         assert_eq!(env.stored(), ["p1", "p2"]);
         assert!(env.left_in_planning().is_empty());
+    }
+
+    fn prompt_of(env: &Env) -> String {
+        std::fs::read_to_string(env.root.0.join("state/args1")).unwrap()
+    }
+
+    #[test]
+    fn without_the_rules_file_the_built_in_rules_are_used() {
+        let env = Env::build("cmd-builtin", true, &[tasks(&[task("a", "")])], false);
+        let o = env.plan(&["--goal-text", "Do it.\n"]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        assert_eq!(env.stored(), ["p1"]);
+        assert!(prompt_of(&env).contains("# Writing a task that converges"));
+    }
+
+    #[test]
+    fn the_rules_file_of_the_commit_replaces_the_built_in_rules() {
+        let env = Env::new("cmd-own-rules", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Do it.\n"]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        let prompt = prompt_of(&env);
+        assert!(prompt.contains("Write well."));
+        assert!(!prompt.contains("# Writing a task that converges"));
     }
 
     #[test]

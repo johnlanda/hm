@@ -33,6 +33,14 @@ USAGE
       as JSON on stdin. Allows Read, Grep, Glob and the fixed list of hm
       commands in the README, plus session.allow; denies everything else.
 
+  hm session install [--repo <dir>]
+  hm session remove  [--repo <dir>]
+      Put the session hook and a session-start `hm queue` into
+      <repo>/.claude/settings.local.json (install; needs Claude Code 2.1.295
+      or newer, and replaces an earlier installation), or take them out
+      (remove). Other settings are kept. install prints the executable
+      recorded in the hook and the file written.
+
   hm herdr install [--force] [--mods-dir <dir>]
       Copy the Herdr panel built into this binary to <mods dir>/hm (default
       ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
@@ -299,6 +307,33 @@ fn real_main() -> Result<ExitCode> {
             hm::agents::planner_hook_decision(&input, Path::new(&dir))
         };
         println!("{decision}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "session" {
+        let usage = "usage: hm session install [--repo <dir>] | hm session remove [--repo <dir>]";
+        let sub = args.next().ok_or_else(|| anyhow!(usage))?;
+        let dir = match (args.next(), args.next(), args.next()) {
+            (None, ..) => PathBuf::from("."),
+            (Some(flag), Some(dir), None) if flag == "--repo" => PathBuf::from(dir),
+            _ => bail!(usage),
+        };
+        match sub.to_str() {
+            Some("install") => {
+                let exe = fs::canonicalize(std::env::current_exe()?)?;
+                let file = hm::session_install::install(&dir, &exe, None)?;
+                println!("hook executable: {}", exe.display());
+                println!("wrote {}", file.display());
+            }
+            Some("remove") => {
+                let file = hm::session_install::remove(&dir)?;
+                if file.exists() {
+                    println!("wrote {}", file.display());
+                } else {
+                    println!("nothing to remove");
+                }
+            }
+            _ => bail!(usage),
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if command == "herdr" {

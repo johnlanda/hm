@@ -63,6 +63,10 @@ enum Review {
     OutsideBlocking,
     /// A blocking task issue (I1) and an outside blocking issue (O1).
     TaskAndOutside,
+    /// `approach_sound: false`, no issues.
+    Unsound,
+    /// `approach_sound: false`, a blocking task issue (I1) and an outside one (O1).
+    UnsoundWithIssues,
     Fail,
 }
 
@@ -180,6 +184,19 @@ impl Reviewer for ScriptedReviewer {
                     issue("O1", "outside", "old bug elsewhere"),
                 ],
             ),
+            Review::Unsound | Review::UnsoundWithIssues => {
+                let issues = if matches!(act, Review::Unsound) {
+                    vec![]
+                } else {
+                    vec![
+                        issue("I1", "task", "fix this"),
+                        issue("O1", "outside", "old bug elsewhere"),
+                    ]
+                };
+                let mut v = verdict("feedback", input.commit, issues);
+                v.approach_sound = false;
+                v
+            }
             Review::Fail => bail!("the reviewer returned nothing usable"),
         })
     }
@@ -431,6 +448,66 @@ fn feedback_in_the_final_round_stalls() {
         rig.calls.borrow().builder,
         2,
         "the builder is not asked for a third round"
+    );
+    rig.check();
+}
+
+#[test]
+fn an_unsound_verdict_stalls_in_the_first_round() {
+    let rig = Rig::new(
+        &[Build::Commit("v1"), Build::Commit("never")],
+        &[Review::Unsound],
+        &[],
+    );
+    let t = rig.engine().run().unwrap();
+
+    assert_eq!(t.phase, Phase::Stalled);
+    assert_eq!(t.round, 1);
+    assert_eq!(t.approved_commit, None);
+    let notice = rig.notice();
+    assert_eq!(notice.reason, Reason::ApproachUnsound);
+    assert_eq!(notice.commit, Some(rig.head()));
+    assert!(
+        notice.body.contains("feedback in round 1"),
+        "{}",
+        notice.body
+    );
+    assert_eq!(rig.calls.borrow().builder, 1);
+    rig.check();
+}
+
+#[test]
+fn an_unsound_verdict_with_a_blocking_task_issue_is_not_sent_to_the_builder() {
+    let rig = Rig::new(
+        &[Build::Commit("v1"), Build::Commit("never")],
+        &[Review::UnsoundWithIssues],
+        &[],
+    );
+    let t = rig.engine().run().unwrap();
+
+    assert_eq!(t.phase, Phase::Stalled);
+    assert_eq!(rig.notice().reason, Reason::ApproachUnsound);
+    assert!(
+        !rig.store()
+            .messages(TID)
+            .unwrap()
+            .iter()
+            .any(|m| m.kind == Kind::ReviewFeedback)
+    );
+    assert_eq!(rig.calls.borrow().builder, 1);
+    rig.check();
+}
+
+#[test]
+fn an_unsound_verdict_still_files_its_outside_issue() {
+    let rig = Rig::new(&[Build::Commit("v1")], &[Review::UnsoundWithIssues], &[]);
+    rig.engine().run().unwrap();
+
+    let found = rig.store().findings(TID).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].key.as_str(), found[0].filed_by.as_str()),
+        ("O1", "reviewer")
     );
     rig.check();
 }

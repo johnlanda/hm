@@ -132,10 +132,13 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// The outcome `hm` derives: approved unless an issue is both in the
-    /// task's scope and blocking.
+    /// The outcome `hm` derives: `unsound` when the reviewer says the approach
+    /// is not sound, whatever the issues; otherwise approved unless an issue
+    /// is both in the task's scope and blocking.
     pub fn derived(&self) -> &'static str {
-        if self
+        if !self.approach_sound {
+            "unsound"
+        } else if self
             .issues
             .iter()
             .any(|i| i.is_task() && i.severity == "blocking")
@@ -580,10 +583,10 @@ impl Engine {
 
         // The outcome comes from the issues, not from the reviewer.
         verdict.verdict = verdict.derived().to_string();
-        let kind = if verdict.verdict == "approved" {
-            Kind::ReviewApproved
-        } else {
-            Kind::ReviewFeedback
+        let kind = match verdict.verdict.as_str() {
+            "approved" => Kind::ReviewApproved,
+            "unsound" => Kind::ReviewUnsound,
+            _ => Kind::ReviewFeedback,
         };
         let findings = verdict.outside_findings();
         // A short hash is fine; a hash for another commit is not, and the

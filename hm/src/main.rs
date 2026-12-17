@@ -82,7 +82,7 @@ USAGE
       the configuration (which must have publish) and the resolved publish
       destination, which is printed with the number of tasks.
 
-  hm plan amend <plan id> <key> [--repo <path>]
+  hm plan amend <plan id> <key> [--repo <path>] [--preview]
       Propose a rewording of a stalled task (needs_person, reason
       stalled): the planner is shown the task and the reviewers' rounds and
       may reword it. Writes one record in the plan's folder and changes no plan, task or
@@ -91,6 +91,10 @@ USAGE
       exits 1. Exits 1 with a message, writing nothing, when the task is not
       eligible, another proposal for it is running, there is no configuration,
       or the proposal is no longer current once the planner has answered.
+      With --preview nothing is proposed and nothing is written: it prints on
+      one line the stored record's task before and after, the hash of the
+      amended plan, the configuration hash and the destination with its hash,
+      and exits 0, or exits 1 when the record is missing or has no rewording.
   hm plan render <plan id or file> <key> [--repo <path>] [--run-root <path>]
       Print the Markdown a builder receives for one task of a stored plan
       (p<n>) or of a plan file. --run-root is accepted and not used.
@@ -369,7 +373,8 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
     }
     if command == "plan" && args.peek().is_some_and(|a| a == "amend") {
-        const AMEND_USAGE: &str = "usage: hm plan amend <plan id> <key> [--repo <path>]";
+        const AMEND_USAGE: &str =
+            "usage: hm plan amend <plan id> <key> [--repo <path>] [--preview]";
         args.next();
         let rest: Vec<OsString> = args.collect();
         if rest.iter().any(|a| a == "--approve") {
@@ -382,10 +387,18 @@ fn real_main() -> Result<ExitCode> {
         };
         let (opts, raw) = parse_os_options(rest)?;
         require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "repo" | "preview"))
+        {
             bail!("--{name} is not an option of `hm plan amend`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        if opts.contains_key("preview") {
+            let v = hm::proposal::preview(&repo, &plan_id, &key)?;
+            println!("{}", serde_json::to_string(&v)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         return Ok(match hm::proposal::propose(&repo, &plan_id, &key, None)? {
             hm::proposal::Proposed::Stale { key } => {
                 eprintln!("hm: the proposal {key} is no longer current; nothing was written");
@@ -809,6 +822,7 @@ fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options
                 | "dry-run"
                 | "json"
                 | "keep-remote"
+                | "preview"
                 | "watch"
         ) {
             opts.insert(name.to_string(), "true".to_string());
@@ -849,6 +863,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "dry-run"
                 | "json"
                 | "keep-remote"
+                | "preview"
                 | "watch"
         ) {
             i += 1;

@@ -318,6 +318,53 @@ pub fn propose(repo: &Path, plan_id: &str, task: &str, path: Option<&OsStr>) -> 
     Ok(Proposed::Written(record))
 }
 
+/// What an approval of the proposal would install (rule M8). Writes nothing.
+pub fn preview(repo: &Path, plan_id: &str, task: &str) -> Result<serde_json::Value> {
+    let stall = resolve(repo, plan_id, task)?;
+    let plan_dir = plan::stored_dir(repo, plan_id)?;
+    let key = &stall.key;
+    let Some(record) = amend::read_record(&plan_dir, key)? else {
+        bail!("there is no proposal {key} for {task} of {plan_id}");
+    };
+    if record.key != *key {
+        bail!("the record amend-{key}.json holds the key {}", record.key);
+    }
+    let amended = match &record.outcome {
+        amend::Outcome::Reworded { amended_plan } => amended_plan,
+        amend::Outcome::None { reason } => {
+            bail!("the proposal {key} has no rewording: none: {reason}")
+        }
+        amend::Outcome::DidNotRun { reason } => {
+            bail!("the proposal {key} has no rewording: did not run: {reason}")
+        }
+    };
+    let text_of = |bytes: &[u8]| -> Result<String> {
+        let p = plan::parse(bytes, "plan.yaml", i64::MAX)?;
+        let t = p
+            .tasks
+            .iter()
+            .find(|t| t.key == task)
+            .ok_or_else(|| anyhow!("{plan_id} has no task {task}"))?;
+        Ok(plan::render(t))
+    };
+    let (cfg, publish) = approval::publishing_config(repo)?;
+    let destination = approval::resolve(repo, &publish)?;
+    Ok(serde_json::json!({
+        "version": 1,
+        "plan": plan_id,
+        "task": task,
+        "proposal": key,
+        "attempt": stall.attempt,
+        "commit": stall.commit,
+        "before": text_of(&stall.plan_bytes)?,
+        "after": text_of(amended.as_bytes())?,
+        "plan_hash": git::hash_bytes(repo, amended.as_bytes())?,
+        "config_hash": git::hash_bytes(repo, cfg.render()?.as_bytes())?,
+        "destination_hash": approval::destination_hash(repo, &destination)?,
+        "destination": destination,
+    }))
+}
+
 fn failed(reason: String) -> amend::Outcome {
     amend::Outcome::DidNotRun {
         reason: one_line(&reason),

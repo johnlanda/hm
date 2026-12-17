@@ -504,7 +504,8 @@ impl CodexReviewer {
              Outside issues are filed for a person and are never sent to the builder, so do \
              not hold back approval for them: a blocking outside issue does not stop the \
              change. Only a blocking `task` issue does. Set approach_sound to false only if \
-             the overall approach is wrong and patching it would not help. `commit` must be \
+             the overall approach is wrong and patching it would not help. This ends the thread and hands the task to a \
+             person, without further rounds. `commit` must be \
              the hash you reviewed.",
             input.task,
             commit = input.commit,

@@ -88,7 +88,11 @@ pub fn check(store: &Store, thread_id: &str) -> Result<Vec<String>> {
 
     // payloadCitesAttempt: a message about failed work names the commit.
     for m in &msgs {
-        if matches!(m.reason, Reason::ReviewIssues | Reason::GateFailures) && m.commit.is_none() {
+        if matches!(
+            m.reason,
+            Reason::ReviewIssues | Reason::GateFailures | Reason::ApproachUnsound
+        ) && m.commit.is_none()
+        {
             bad.push(format!(
                 "payloadCitesAttempt: message {} has no commit",
                 m.id

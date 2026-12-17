@@ -360,7 +360,10 @@ fn to_builder(
 
 fn allowed_kind(asked: Kind, reply: Kind) -> bool {
     match asked {
-        Kind::ReviewRequest => matches!(reply, Kind::ReviewFeedback | Kind::ReviewApproved),
+        Kind::ReviewRequest => matches!(
+            reply,
+            Kind::ReviewFeedback | Kind::ReviewApproved | Kind::ReviewUnsound
+        ),
         Kind::Notice | Kind::ReviewApproved => false,
         _ => reply == Kind::ReviewRequest,
     }
@@ -803,6 +806,11 @@ impl Store {
                         now,
                     )?;
                 }
+            }
+            Kind::ReviewUnsound => {
+                // The approach is wrong: no further rounds, whatever `round` is.
+                t.outstanding = None;
+                stall(&tx, &mut t, Reason::ApproachUnsound, &reply.body, now)?;
             }
             Kind::ReviewApproved => {
                 // Phase 1: approval is the outcome, recorded with its notice.

@@ -29,7 +29,7 @@ macro_rules! str_enum {
 }
 
 str_enum! {
-    /// What a message is. `ReviewApproved` only ever appears as a reply.
+    /// What a message is. `ReviewApproved` and `ReviewUnsound` only ever appear as replies.
     Kind {
         TaskAssign => "task.assign",
         Brief => "brief",
@@ -37,6 +37,7 @@ str_enum! {
         ReviewRequest => "review.request",
         ReviewFeedback => "review.feedback",
         ReviewApproved => "review.approved",
+        ReviewUnsound => "review.unsound",
         Notice => "notice",
     }
 }
@@ -52,6 +53,7 @@ str_enum! {
         DeadlinePassed => "deadline_passed",
         ToolchainFailure => "toolchain_failure",
         ApprovedOk => "approved",
+        ApproachUnsound => "approach_unsound",
     }
 }
 

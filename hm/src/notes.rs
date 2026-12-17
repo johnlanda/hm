@@ -103,6 +103,10 @@ pub fn open_notes_section(phase: Phase, reason: Reason, issues: &[Issue]) -> Opt
             let noun = if n == 1 { "issue was" } else { "issues were" };
             format!("{n} {noun} unresolved at the round cap:")
         }
+        (_, Reason::ApproachUnsound) => {
+            let noun = if n == 1 { "issue was" } else { "issues were" };
+            format!("The reviewer found the approach unsound; {n} {noun} open:")
+        }
         _ => return None,
     };
     let mut out = heading;
@@ -114,4 +118,36 @@ pub fn open_notes_section(phase: Phase, reason: Reason, issues: &[Issue]) -> Opt
         ));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(id: &str) -> Issue {
+        Issue {
+            id: id.into(),
+            severity: "blocking".into(),
+            summary: format!("problem {id}"),
+            scope: "task".into(),
+        }
+    }
+
+    #[test]
+    fn the_unsound_heading_counts_issues() {
+        let one = open_notes_section(Phase::Stalled, Reason::ApproachUnsound, &[issue("a")]);
+        assert_eq!(
+            one.unwrap(),
+            "The reviewer found the approach unsound; 1 issue was open:\n- [blocking] problem a"
+        );
+        let two = open_notes_section(
+            Phase::Stalled,
+            Reason::ApproachUnsound,
+            &[issue("a"), issue("b")],
+        );
+        assert!(
+            two.unwrap()
+                .starts_with("The reviewer found the approach unsound; 2 issues were open:")
+        );
+    }
 }

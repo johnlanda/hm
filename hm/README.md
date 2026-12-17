@@ -333,6 +333,8 @@ A defect present at the base commit stays `outside` even when the commit makes i
 
 The reviewer does not return a verdict. `hm` derives it: `review.approved` when no issue is both `scope: task` and `severity: blocking`, otherwise `review.feedback`. The derived value is written into the stored body's `verdict` field (any `verdict` the reviewer sends is ignored). Stored verdicts without `scope` parse as `task`.
 
+`approach_sound: false` overrides that: the stored verdict is `unsound` and the reply is `review.unsound`. The thread stalls at once with notice reason `approach_unsound`, whatever the issues and the rounds left, and the notice body is the verdict. Outside issues are filed as above. With `approach_sound: true`, the verdict is derived as before.
+
 Outside issues are never sent to the builder. They are written to the `findings` table of `run.db` (thread, key = issue id, summary, severity, `filed_by` = `reviewer`, commit, time) in the same transaction that accepts the reply, so a rejected reply files nothing; a repeat of the same (thread, filed_by, key) is recorded once. On review feedback the builder is shown the task issues to address, and the outside findings separately with a note that they are filed for a person and must not be worked on.
 
 ## Findings

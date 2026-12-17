@@ -178,15 +178,18 @@ fn check(
         .get("tool_name")
         .and_then(Value::as_str)
         .ok_or("the tool call has no tool name")?;
-    match tool {
-        "Read" | "Grep" | "Glob" => return Ok(()),
-        "Bash" => {}
-        other => return Err(format!("the session may not use {other}")),
+    if !matches!(tool, "Read" | "Grep" | "Glob" | "Bash") {
+        return Err("the session may not use this tool".into());
     }
-    let command = call
+    let input = call
         .get("tool_input")
         .filter(|i| i.is_object())
-        .and_then(|i| i.get("command"))
+        .ok_or("the tool call has no input object")?;
+    if tool != "Bash" {
+        return Ok(());
+    }
+    let command = input
+        .get("command")
         .and_then(Value::as_str)
         .ok_or("the Bash call has no command")?;
     let words = split_words(command)?;
@@ -488,25 +491,36 @@ mod tests {
     fn shell_syntax_is_denied_outside_single_quotes() {
         let e = env("syntax");
         let (x, r) = (e.exe.display(), e.repo.display());
-        let base = format!("{x} queue --repo {r}");
-        for tail in [
-            "; rm x",
-            " && true",
-            " | cat",
-            " $(id)",
-            " `id`",
-            " $HOME",
-            " > out",
-            " < in",
-            " *",
-            " 'open",
-            " \"$x\"",
-            " \"a\\b\"",
-            " \"!\"",
-            "\nid",
+        // The text sits in an otherwise valid --goal-text, so only the
+        // scanner can deny it.
+        assert!(ok(&e, &format!("{x} plan --goal-text plain --repo {r}")));
+        for text in [
+            "a;b", "a&&b", "a|b", "$(id)", "`id`", "$HOME", "a>out", "a<in", "*", "'open",
+            "\"$x\"", "\"a\\b\"", "\"!\"", "a\nb",
         ] {
-            assert!(!ok(&e, &format!("{base}{tail}")), "{tail:?}");
+            let c = format!("{x} plan --goal-text {text} --repo {r}");
+            assert!(!ok(&e, &c), "{text:?}");
         }
+        assert!(!ok(&e, &format!("{x} queue --repo {r}; rm x")));
+        // A tool call without an input object is denied, whatever the tool.
+        for i in [
+            r#"{"tool_name":"Read"}"#,
+            r#"{"tool_name":"Grep","tool_input":"x"}"#,
+            r#"{"tool_name":"Glob","tool_input":null}"#,
+        ] {
+            assert!(!allowed(&e, i.as_bytes(), &[]), "{i}");
+        }
+        let v = pre_tool_decision(
+            br#"{"tool_name":"A\nB","tool_input":{}}"#,
+            &e.repo,
+            &e.exe,
+            None,
+            &[],
+        );
+        let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(!reason.contains('\n'));
         let goal = format!("{x} plan --goal-text 'a; $x\nb' --repo {r}");
         assert!(ok(&e, &goal));
         let _ = std::fs::remove_dir_all(&e.base);

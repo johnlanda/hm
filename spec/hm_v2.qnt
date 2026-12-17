@@ -69,12 +69,14 @@ module hm2 {
     | ReviewRequest   // -> reviewer, only after the fast gate passed
     | ReviewFeedback  // -> builder
     | ReviewApproved  // a reply kind only
+    | ReviewUnsound   // a reply kind only: the reviewer found the approach unsound
     | Notice          // the terminal outcome -> orchestrator
 
   // Why a message was sent. Briefs and notices carry it to their reader.
   type Reason =
     | NoReason
     | ReviewIssues      // feedback with no round left
+    | ApproachUnsound   // the reviewer found the approach unsound
     | GateFailures      // the fast gate failed
     | FullGateFailed    // the full gate failed or the rebase conflicted
     | ClaimsExhausted   // a message's last claim expired
@@ -226,7 +228,7 @@ module hm2 {
 
   pure def allowedKind(asked: Kind, reply: Kind): bool =
     if (asked == ReviewRequest)
-      reply == ReviewFeedback or reply == ReviewApproved
+      reply == ReviewFeedback or reply == ReviewApproved or reply == ReviewUnsound
     else if (asked == Notice)
       false
     else
@@ -256,7 +258,8 @@ module hm2 {
   pure def loose(st: State, a: Reply): bool = and {
     st.phase == Open,
     st.msgs.keys().contains(a.inReplyTo),
-    a.kind == ReviewRequest or a.kind == ReviewFeedback or a.kind == ReviewApproved,
+    a.kind == ReviewRequest or a.kind == ReviewFeedback or a.kind == ReviewApproved or
+      a.kind == ReviewUnsound,
   }
 
   // One transaction: ack the answered message and move the thread.
@@ -274,6 +277,9 @@ module hm2 {
             gateId: st.gateId + 1, gateCommit: a.commit, lastCommit: a.commit }
       | ReviewFeedback =>
           bounce(acked, ReviewFeedback, a.commit, ReviewIssues)
+      | ReviewUnsound =>
+          // The thread goes to a person whatever rounds are left.
+          stall(acked, ApproachUnsound)
       | ReviewApproved =>
           if (PR_ENABLED)
             // Record a full-gate attempt for exactly this commit.
@@ -502,7 +508,7 @@ module hm2 {
     nondet from = AGENTS.oneOf()
     nondet re = s.msgs.keys().oneOf()
     nondet gen = 1.to(MAX_CLAIMS).oneOf()
-    nondet kind = Set(ReviewRequest, ReviewFeedback, ReviewApproved).oneOf()
+    nondet kind = Set(ReviewRequest, ReviewFeedback, ReviewApproved, ReviewUnsound).oneOf()
     nondet c = 0.to(MAX_COMMITS).oneOf()
     submit({ from: from, inReplyTo: re, gen: gen, kind: kind, commit: c })
   }
@@ -567,7 +573,8 @@ module hm2 {
   val payloadCitesAttempt: bool =
     s.msgs.keys().forall(id =>
       (s.msgs.get(id).reason == ReviewIssues or s.msgs.get(id).reason == GateFailures or
-       s.msgs.get(id).reason == FullGateFailed) implies s.msgs.get(id).commit != NONE)
+       s.msgs.get(id).reason == FullGateFailed or
+       s.msgs.get(id).reason == ApproachUnsound) implies s.msgs.get(id).commit != NONE)
 
   val advanceOnce: bool =
     s.advances.keys().forall(id => s.advances.get(id) <= 1)
@@ -637,6 +644,8 @@ module hm2 {
     { from: from, inReplyTo: re, gen: gen, kind: ReviewRequest, commit: c }
   pure def feedback(from: Agent, re: int, gen: int, c: int): Reply =
     { from: from, inReplyTo: re, gen: gen, kind: ReviewFeedback, commit: c }
+  pure def unsound(from: Agent, re: int, gen: int, c: int): Reply =
+    { from: from, inReplyTo: re, gen: gen, kind: ReviewUnsound, commit: c }
   pure def approval(from: Agent, re: int, gen: int, c: int): Reply =
     { from: from, inReplyTo: re, gen: gen, kind: ReviewApproved, commit: c }
 
@@ -830,6 +839,15 @@ module hm2_phase1_test {
       .expect(s.msgs.get(s.outstanding).reason == GateFailures and
               s.msgs.get(s.outstanding).commit == 1 and safety)
 
+  // An unsound-approach verdict stalls at once, though rounds are left.
+  run unsoundStallsTest =
+    firstRequest
+      .then(claim(1))
+      .then(submit(unsound("rev1", 1, 1, 1)))
+      .expect(s.phase == Stalled and s.msgs.get(s.outstanding).reason == ApproachUnsound)
+      .expect(s.msgs.get(s.outstanding).commit == 1 and s.totalRounds == 1)
+      .expect(notices.size() == 1 and safety)
+
   // Feedback in the final round stalls the thread, citing the reviewed commit.
   run roundCapStallsTest =
     secondRequest
@@ -910,6 +928,14 @@ module hm2_phase2_test {
       .expect(s.tier == 1 and s.holder == "b2" and s.msgs.get(2).kind == Brief)
       .expect(s.msgs.get(2).commit == 1 and s.msgs.get(2).reason == GateFailures)
       .expect(s.gateFails == 0 and s.round == 0 and safety)
+
+  // An unsound-approach verdict does not escalate to the next tier.
+  run unsoundDoesNotEscalateTest =
+    firstRequest
+      .then(claim(1))
+      .then(submit(unsound("rev1", 1, 1, 1)))
+      .expect(s.phase == Stalled and s.tier == 0 and s.builderIdx == 0)
+      .expect(s.msgs.get(s.outstanding).reason == ApproachUnsound and safety)
 
   // Feedback in tier 1's final round hands over to b2; feedback in tier 2's
   // final round stalls the thread with one notice. Late requests are refused.

@@ -509,17 +509,35 @@ fn merged_at_rebased_head(s: &Setup, same_tree: bool, in_main: bool) -> (String,
     let approved = git(&s.repo, &["rev-parse", "hm/t1"]);
     let tree_of = if same_tree { approved.as_str() } else { "main" };
     let tree = git(&s.repo, &["rev-parse", &format!("{tree_of}^{{tree}}")]);
-    let r = git(
+    // R sits on a parent that is not the approved commit; main gets a
+    // separate `--no-ff` merge commit M of R, so R is in main but is not its tip.
+    let main_tree = git(&s.repo, &["rev-parse", "main^{tree}"]);
+    let other = git(
         &s.repo,
-        &["commit-tree", &tree, "-p", "main", "-m", "merged"],
+        &["commit-tree", &main_tree, "-p", "main", "-m", "other"],
+    );
+    let r = git(&s.repo, &["commit-tree", &tree, "-p", &other, "-m", "R"]);
+    let merge = git(
+        &s.repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "main",
+            "-p",
+            &r,
+            "-m",
+            "merge R",
+        ],
     );
     let remote = s.p("remote.git");
     let remote = remote.to_str().unwrap();
-    let main = if in_main { r.as_str() } else { "main" };
+    let main = if in_main { merge.as_str() } else { "main" };
     git(
         &s.repo,
         &["push", "-q", remote, &format!("{main}:refs/heads/main")],
     );
+    assert!(s.p("run").join("worktree").exists());
     git(
         &s.repo,
         &["push", "-q", "-f", remote, &format!("{r}:refs/heads/hm/t1")],
@@ -551,6 +569,7 @@ fn clean_refuses_a_merged_head_with_another_tree_or_not_in_main() {
         assert!(err(&o).contains("not the approved commit"), "{}", err(&o));
         assert!(!s.cleaned());
         assert!(s.branch_exists());
+        assert!(s.p("run").join("worktree").exists());
         assert!(s.refs("remote.git").contains("refs/heads/hm/t1"));
     }
 }
@@ -574,6 +593,7 @@ fn clean_refuses_a_merged_head_when_the_local_branch_is_past_the_approved_commit
     );
     assert!(!s.cleaned());
     assert!(s.branch_exists());
+    assert!(s.p("run").join("worktree").exists());
     assert!(s.refs("remote.git").contains("refs/heads/hm/t1"));
 }
 

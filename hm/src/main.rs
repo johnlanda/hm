@@ -203,9 +203,10 @@ USAGE
   hm log    --run-dir <path>   Print the event log as JSON lines.
   hm check  --run-dir <path>   Check the stored state against the invariants.
 
-  hm backlog list  [--repo <path>] [--all]
+  hm backlog list  [--repo <path>] [--all] [--json]
       List open backlog entries (--all adds closed ones): serious first,
-      then oldest first. The backlog is one per Git repository, shared by
+      then oldest first. --json prints one JSON object with a version and
+      every field of each entry. The backlog is one per Git repository, shared by
       all its worktrees, and is never committed.
   hm backlog show  --id <n> [--repo <path>]
       Show every field of one entry.
@@ -259,7 +260,7 @@ fn real_main() -> Result<ExitCode> {
         if opts.contains_key("dry-run") {
             bail!("--dry-run is only for `hm pr`");
         }
-        if opts.contains_key("json") {
+        if opts.contains_key("json") && sub != "list" {
             bail!("--json is only for `hm pr --dry-run`");
         }
         if opts.contains_key("keep-remote") {
@@ -1789,6 +1790,10 @@ fn backlog(sub: &str, opts: &Options, repo: PathBuf) -> Result<ExitCode> {
             let all = opts.contains_key("all");
             let entries =
                 Backlog::open(repo)?.list(if all { Filter::All } else { Filter::Open })?;
+            if opts.contains_key("json") {
+                println!("{}", hm::backlog::to_json(&entries));
+                return Ok(ExitCode::SUCCESS);
+            }
             if entries.is_empty() {
                 println!("The backlog is empty.");
             }

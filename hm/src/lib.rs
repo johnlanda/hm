@@ -5,6 +5,7 @@
 //! in `spec/hm_v2.qnt`.
 
 pub mod agents;
+pub mod amend;
 pub mod approval;
 pub mod backlog;
 pub mod clean;

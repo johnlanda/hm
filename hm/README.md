@@ -250,6 +250,16 @@ What this guarantees: a session that loads these settings (one started in that f
 - The gate runs a builder's code as the person.
 - The person can remove the hook. It guards against a mistake by the agent, not against the person.
 
+### Installing the hook
+
+`hm session install [--repo <dir>]` writes `<dir>/.claude/settings.local.json` (default: the current directory): a `PreToolUse` hook that runs `hm hook pre-tool --repo <dir>` for every tool, with `onFailure` set to `block`, and a `SessionStart` hook that runs `hm queue --repo <dir>`. The `command` is the absolute, canonicalized path of the running `hm`; it prints `hook executable: <path>` and `wrote <file>`. It first runs `claude --version` (10 second limit) and refuses, writing nothing, unless Claude Code is 2.1.295 or newer. Other keys and hooks of the file are kept, but the file is rewritten with its keys sorted and new indentation. It refuses, leaving the file untouched, when the file is not a JSON object or its `hooks`, `PreToolUse` or `SessionStart` has the wrong type.
+
+An entry is ours when it is an element of the `PreToolUse` or `SessionStart` array whose `hooks` has exactly one item whose `args` are exactly the two lists above for this `<dir>`, whatever its `command`. These two argument lists are reserved for `hm`: a hook you wrote with the same `args` and another `command` is taken for an earlier installation and replaced. Running install again replaces our entries, so it leaves one copy.
+
+`hm session remove [--repo <dir>]` removes our entries, then drops a hook array that became empty, and `hooks` if it became empty (so an empty array present before install is not restored). It prints `wrote <file>`, or `nothing to remove` when there is no file. Two runs at once may lose one write.
+
+Check once by hand, in a real session: install, then rename or delete the recorded executable and start `claude` in the folder; a tool call must be refused (the hook cannot run, and `onFailure` is `block`). Build the executable before installing, and do not rebuild it to another path afterwards without installing again.
+
 ## Herdr
 
 When `hm run` or `hm resume` runs in a [Herdr](https://herdr.dev) pane (`HERDR_ENV` is exactly `1` and `HERDR_PANE_ID` is not empty), it reports the thread's progress by calling `herdr` (or the program named by `HM_HERDR`). Otherwise `hm` never runs `herdr`.

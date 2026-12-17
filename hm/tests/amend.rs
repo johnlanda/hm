@@ -772,3 +772,104 @@ fn a_second_run_replaces_the_record() {
         }
     );
 }
+
+// ---- the command line ----
+
+fn amend_cmd(fx: &Fx, c: &Claude, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["plan", "amend", "p1", "a"];
+    args.extend(extra);
+    fx.hm(&args).env("PATH", c.path()).output().unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8(b.to_vec()).unwrap()
+}
+
+#[test]
+fn the_command_prints_a_rewording() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let o = amend_cmd(&fx, &c, &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        text(&o.stdout),
+        format!("proposal {}\nreworded a: New title\n", s.key)
+    );
+    assert_eq!(amend_files(&fx).len(), 1);
+}
+
+#[test]
+fn the_command_prints_none() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[r#"{"none":"a person must decide"}"#]);
+    let o = amend_cmd(&fx, &c, &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        text(&o.stdout),
+        format!("proposal {}\nnone: a person must decide\n", s.key)
+    );
+}
+
+#[test]
+fn three_rejections_exit_1_with_did_not_run() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let bad = r#"{"none":"x","task":{}}"#;
+    let c = Claude::answering(&fx, &[bad, bad, bad]);
+    let o = amend_cmd(&fx, &c, &[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let out = text(&o.stdout);
+    assert!(
+        out.starts_with(&format!("proposal {}\ndid not run: ", s.key)),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_continued_task_is_refused_and_writes_nothing() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    fx.ok(&["continue", "p1", "a"]);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let o = amend_cmd(&fx, &c, &[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = text(&o.stderr);
+    assert!(e.contains("a is planned, not stalled"), "{e}");
+    assert!(amend_files(&fx).is_empty());
+    assert_eq!(c.calls(), 0);
+}
+
+#[test]
+fn approve_is_not_built_yet() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let o = amend_cmd(&fx, &c, &["--approve"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("hm plan amend --approve is not built yet"),
+        "{o:?}"
+    );
+    assert_eq!(c.calls(), 0);
+    assert!(amend_files(&fx).is_empty());
+}
+
+#[test]
+fn help_lists_amend() {
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .arg("help")
+        .output()
+        .unwrap();
+    let out = text(&o.stdout);
+    assert!(
+        out.contains("hm plan amend <plan id> <key> [--repo <path>]"),
+        "{out}"
+    );
+}

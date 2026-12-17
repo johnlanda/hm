@@ -35,6 +35,14 @@ pub struct Config {
     /// Model and time limits of the planner and the plan review. Never
     /// rendered, so it is not part of what an approval hashes.
     pub plan: PlanConfig,
+    /// Commands the session hook allows. Never rendered, so it is not part
+    /// of what an approval hashes.
+    pub session: SessionConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionConfig {
+    pub allow: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +288,7 @@ impl Config {
             work: WorkLimits::default(),
             publish: None,
             plan: PlanConfig::default(),
+            session: SessionConfig::default(),
         }
     }
 
@@ -376,7 +385,7 @@ impl Config {
             "",
             &doc,
             &[
-                "version", "gate", "allow", "thread", "work", "publish", "plan",
+                "version", "gate", "allow", "thread", "work", "publish", "plan", "session",
             ],
         )?;
         match top.int("version")? {
@@ -461,6 +470,38 @@ impl Config {
             plan.minutes = p.int("minutes")?.unwrap_or(plan.minutes);
             plan.review_minutes = p.int("review_minutes")?.unwrap_or(plan.review_minutes);
         }
+        let mut session = SessionConfig::default();
+        if let Some(v) = top.get("session")? {
+            let s = Table::new(source, "session", v, &["allow"])?;
+            session.allow = match s.get("allow")? {
+                None => Vec::new(),
+                Some(Value::Sequence(items)) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| match item {
+                        Value::Sequence(words) if !words.is_empty() => words
+                            .iter()
+                            .enumerate()
+                            .map(|(j, w)| match w {
+                                Value::String(s) => Ok(s.clone()),
+                                other => bail!(
+                                    "{source}: session.allow[{i}][{j}]: must be a string, not {}",
+                                    describe(other)
+                                ),
+                            })
+                            .collect::<Result<Vec<_>>>(),
+                        other => bail!(
+                            "{source}: session.allow[{i}]: must be a non-empty list of words, not {}",
+                            describe(other)
+                        ),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(other) => bail!(
+                    "{source}: session.allow: must be a list, not {}",
+                    describe(other)
+                ),
+            };
+        }
         let config = Config {
             gate,
             allow,
@@ -468,6 +509,7 @@ impl Config {
             work,
             publish,
             plan,
+            session,
         };
         config.validate().map_err(|e| anyhow!("{source}: {e}"))?;
         Ok(config)
@@ -926,6 +968,43 @@ work:
         }
         let c = parse("version: 1\ngate: g\nplan:\n  minutes: 120\n  review_minutes: 1\n").unwrap();
         assert_eq!((c.plan.minutes, c.plan.review_minutes), (120, 1));
+    }
+
+    #[test]
+    fn the_session_block_is_read_and_not_rendered() {
+        let c = parse("version: 1\ngate: g\n").unwrap();
+        assert!(c.session.allow.is_empty());
+        let with = parse(
+            "version: 1\ngate: g\nsession:\n  allow:\n    - [cargo, test]\n    - [git, status]\n    - ['']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            with.session.allow,
+            [vec!["cargo", "test"], vec!["git", "status"], vec![""]]
+        );
+        assert!(
+            parse("version: 1\ngate: g\nsession: {}\n")
+                .unwrap()
+                .session
+                .allow
+                .is_empty()
+        );
+        assert_eq!(with.render().unwrap(), c.render().unwrap());
+    }
+
+    #[test]
+    fn the_session_block_refuses_bad_values() {
+        for (bad, key) in [
+            ("session: 1", "session"),
+            ("session:\n  bogus: 1", "session.bogus"),
+            ("session:\n  allow: x", "session.allow"),
+            ("session:\n  allow: [x]", "session.allow[0]"),
+            ("session:\n  allow: [[]]", "session.allow[0]"),
+            ("session:\n  allow: [[1]]", "session.allow[0][0]"),
+        ] {
+            let e = err(&format!("version: 1\ngate: g\n{bad}\n"));
+            assert!(e.contains("cfg.yaml") && e.contains(key), "{bad}: {e}");
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod planning;
 pub mod pr;
 pub mod private;
 pub mod proc;
+pub mod proposal;
 pub mod protected;
 pub mod queue;
 pub mod ready;

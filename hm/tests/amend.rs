@@ -48,6 +48,10 @@ struct Fx {
 impl Fx {
     /// A repository with the plan `p1` stored and approved.
     fn new() -> Fx {
+        Fx::with_plan(PLAN)
+    }
+
+    fn with_plan(plan: &str) -> Fx {
         let root = TempDir::new("amend");
         let repo = root.0.join("repo");
         std::fs::create_dir_all(repo.join(".hm")).unwrap();
@@ -64,7 +68,7 @@ impl Fx {
         .unwrap();
         let fx = Fx { root, repo };
         let file = fx.root.0.join("plan.yaml");
-        std::fs::write(&file, PLAN).unwrap();
+        std::fs::write(&file, plan).unwrap();
         assert_eq!(fx.ok(&["plan", "import", file.to_str().unwrap()]), "p1\n");
         fx.ok(&["plan", "approve", "p1"]);
         fx
@@ -428,4 +432,302 @@ fn the_lock_is_taken_once_and_seen() {
     }
     assert!(d.join("amend-k.lock").exists());
     assert!(ProposalLock::take(d, "k").is_ok());
+}
+
+// ---- propose, with a scripted `claude` ----
+
+const PLAN2: &str = "version: 1\ntasks:\n  - key: a\n    title: Title of a\n    why: w\n    \
+                     change: [c]\n    limits: [l]\n    done_when: [d]\n    paths: [pa]\n  \
+                     - key: b\n    title: Title of b\n    why: w\n    change: [c]\n    \
+                     limits: [l]\n    done_when: [d]\n    paths: [pb]\n";
+
+/// A scripted `claude` that runs `body` after recording its call.
+struct Claude {
+    bin: PathBuf,
+    state: PathBuf,
+}
+
+impl Claude {
+    fn new(fx: &Fx, body: &str) -> Claude {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = fx.root.0.join("bin");
+        let state = fx.root.0.join("state");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let script = format!(
+            "#!/bin/sh\nd='{}'\nn=$(cat \"$d/n\" 2>/dev/null || echo 0)\nn=$((n+1))\n\
+             echo $n > \"$d/n\"\nprintf '%s' \"$2\" > \"$d/prompt$n\"\npwd > \"$d/cwd$n\"\n\
+             ls > \"$d/ls$n\"\n{body}",
+            state.display()
+        );
+        let claude = bin.join("claude");
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Claude { bin, state }
+    }
+
+    fn put(&self, n: usize, structured: &str) {
+        let out = format!(r#"{{"session_id":"s","result":"","structured_output":{structured}}}"#);
+        std::fs::write(self.state.join(format!("answer{n}")), out).unwrap();
+    }
+
+    /// Answers `answers[n-1]` (the structured answer) to call `n`.
+    fn answering(fx: &Fx, answers: &[&str]) -> Claude {
+        let c = Claude::new(fx, "cat \"$d/answer$n\"\n");
+        for (i, a) in answers.iter().enumerate() {
+            c.put(i + 1, a);
+        }
+        c
+    }
+
+    fn path(&self) -> std::ffi::OsString {
+        format!("{}:/usr/bin:/bin", self.bin.display()).into()
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.state.join("n"))
+            .map(|s| s.trim().parse().unwrap())
+            .unwrap_or(0)
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.state.join(name)).unwrap()
+    }
+}
+
+fn propose(fx: &Fx, c: &Claude) -> anyhow::Result<proposal::Proposed> {
+    proposal::propose(&fx.repo, "p1", "a", Some(&c.path()))
+}
+
+fn written(p: anyhow::Result<proposal::Proposed>) -> amend::Record {
+    match p.unwrap() {
+        proposal::Proposed::Written(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+const REWORD: &str = r#"{"task":{"title":"New title","why":"w2","change":["c"],"limits":["l"],"done_when":["d"],"paths":["pa"]}}"#;
+
+fn plan_dir(fx: &Fx) -> PathBuf {
+    hm::plan::stored_dir(&fx.repo, "p1").unwrap()
+}
+
+fn row(fx: &Fx) -> (String, Option<String>) {
+    fx.db()
+        .query_row(
+            "SELECT state, reason FROM tasks WHERE plan_id = 'p1' AND key = 'a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn amend_files(fx: &Fx) -> Vec<String> {
+    std::fs::read_dir(plan_dir(fx))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("amend-") && n.ends_with(".json"))
+        .collect()
+}
+
+#[test]
+fn a_valid_rewording_is_recorded_and_nothing_else_changes() {
+    let fx = Fx::with_plan(PLAN2);
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let plan_before = std::fs::read(plan_dir(&fx).join("plan.yaml")).unwrap();
+    let row_before = row(&fx);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let r = written(propose(&fx, &c));
+    assert_eq!(r.key, s.key);
+    assert_eq!(r.version, 1);
+    assert_eq!(
+        (r.approval, r.attempt, r.commit.as_str()),
+        (s.approval, 1, s.commit.as_str())
+    );
+    let amend::Outcome::Reworded { amended_plan } = &r.outcome else {
+        panic!("{r:?}")
+    };
+    let new = hm::plan::parse(amended_plan.as_bytes(), "plan.yaml", 12).unwrap();
+    let old = hm::plan::parse(&s.plan_bytes, "plan.yaml", 12).unwrap();
+    assert_eq!(new.tasks[0].title, "New title");
+    assert_eq!(new.tasks[0].key, "a");
+    assert_eq!(
+        hm::plan::task_hash(&new.tasks[1]).unwrap(),
+        hm::plan::task_hash(&old.tasks[1]).unwrap()
+    );
+    assert_eq!(amend::read_record(&plan_dir(&fx), &s.key).unwrap(), Some(r));
+    assert_eq!(
+        std::fs::read(plan_dir(&fx).join("plan.yaml")).unwrap(),
+        plan_before
+    );
+    assert_eq!(row(&fx), row_before);
+
+    let prompt = c.read("prompt1");
+    assert!(
+        prompt.contains(&hm::plan::render(&old.tasks[0])),
+        "{prompt}"
+    );
+    assert!(prompt.contains("[blocking, task] s"), "{prompt}");
+    assert!(
+        prompt.contains("### Round 2: 1 blocking task issues"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("## How to write tasks"), "{prompt}");
+    let cwd = c.read("cwd1");
+    assert!(cwd.trim_end().ends_with("/source"), "{cwd}");
+    assert!(c.read("ls1").contains("a.txt"));
+    assert_eq!(c.calls(), 1);
+}
+
+#[test]
+fn a_none_answer_is_recorded() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[r#"{"none":"a person must decide"}"#]);
+    let r = written(propose(&fx, &c));
+    assert_eq!(
+        r.outcome,
+        amend::Outcome::None {
+            reason: "a person must decide".into()
+        }
+    );
+}
+
+#[test]
+fn three_rejections_do_not_run() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let bad = r#"{"none":"x","task":{}}"#;
+    let c = Claude::answering(&fx, &[bad, bad, bad]);
+    let r = written(propose(&fx, &c));
+    let amend::Outcome::DidNotRun { reason } = &r.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(
+        reason.starts_with("the answer was rejected three times: "),
+        "{reason}"
+    );
+    assert!(!reason.contains('\n'));
+    assert_eq!(c.calls(), 3);
+}
+
+#[test]
+fn an_unsound_last_verdict_is_none_without_the_planner() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(false);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let r = written(propose(&fx, &c));
+    assert_eq!(
+        r.outcome,
+        amend::Outcome::None {
+            reason: "the reviewer judged the approach unsound".into()
+        }
+    );
+    assert_eq!(c.calls(), 0);
+}
+
+#[test]
+fn a_stall_with_no_review_goes_to_the_planner() {
+    let fx = Fx::new();
+    stall(&fx);
+    let dir = fx.runs().join("p1-a-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(dir.join("run.db")).unwrap();
+    store
+        .create_thread(
+            &ThreadConfig {
+                id: "p1-a-1".into(),
+                builder: "builder".into(),
+                reviewer: "reviewer".into(),
+                task: "t".into(),
+                deadline: 1 << 40,
+                max_rounds: 2,
+                max_gate_fails: 2,
+                max_claims: 2,
+            },
+            0,
+        )
+        .unwrap();
+    drop(store);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let r = written(propose(&fx, &c));
+    assert!(matches!(r.outcome, amend::Outcome::Reworded { .. }));
+    assert_eq!(c.calls(), 1);
+    assert!(c.read("prompt1").contains("No review round was recorded."));
+}
+
+#[test]
+fn a_missing_run_database_does_not_run() {
+    let fx = Fx::new();
+    stall(&fx);
+    let c = Claude::answering(&fx, &[REWORD]);
+    let r = written(propose(&fx, &c));
+    let amend::Outcome::DidNotRun { reason } = &r.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(
+        reason.starts_with("the review history of p1-a-1 cannot be read: "),
+        "{reason}"
+    );
+    assert_eq!(c.calls(), 0);
+}
+
+#[test]
+fn a_held_lock_refuses_the_run() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let _lock = ProposalLock::take(&plan_dir(&fx), &s.key).unwrap();
+    let c = Claude::answering(&fx, &[REWORD]);
+    let e = format!("{:#}", propose(&fx, &c).unwrap_err());
+    assert!(e.contains("already in progress"), "{e}");
+    assert_eq!(c.calls(), 0);
+}
+
+#[test]
+fn a_branch_that_moves_makes_the_proposal_stale() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let tree = git(&fx.repo, &["rev-parse", "main^{tree}"]);
+    let next = git(
+        &fx.repo,
+        &["commit-tree", &tree, "-p", &s.commit, "-m", "z"],
+    );
+    let body = format!(
+        "git -C '{}' branch -f hm/p1-a-1 {next}\ncat \"$d/answer$n\"\n",
+        fx.repo.display()
+    );
+    let c = Claude::new(&fx, &body);
+    c.put(1, REWORD);
+    match propose(&fx, &c).unwrap() {
+        proposal::Proposed::Stale { key } => assert_eq!(key, s.key),
+        other => panic!("{other:?}"),
+    }
+    assert!(amend_files(&fx).is_empty());
+}
+
+#[test]
+fn a_second_run_replaces_the_record() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[r#"{"none":"first"}"#, r#"{"none":"second"}"#]);
+    let first = written(propose(&fx, &c));
+    let second = written(propose(&fx, &c));
+    assert_eq!(first.key, second.key);
+    assert_eq!(amend_files(&fx).len(), 1);
+    let stored = amend::read_record(&plan_dir(&fx), &first.key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.outcome,
+        amend::Outcome::None {
+            reason: "second".into()
+        }
+    );
 }

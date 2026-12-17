@@ -2,17 +2,19 @@
 //! `docs/amendments.md`): whether the task is eligible, its proposal key, the
 //! review rounds of its stalled attempt, and the per-key lock.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Kind, Reason};
-use crate::{amend, approval, engine, git, plan, queue};
+use crate::planner::{self, Session, Turn};
+use crate::{amend, approval, engine, git, plan, planning, queue};
 
 /// A stalled task, with what its proposal key is made of.
 #[derive(Debug, Clone)]
@@ -216,4 +218,176 @@ pub fn in_progress(plan_dir: &Path, key: &str) -> Result<bool> {
             Err(e).with_context(|| format!("cannot lock {}", path.display()))
         }
     }
+}
+
+/// The text the planner is given for a stalled task (rule M5).
+pub fn prompt(task: &plan::Task, rounds: &[Round], writing_tasks: &str) -> String {
+    let list = |items: Vec<String>| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join(", ")
+        }
+    };
+    let mut out = String::from(
+        "A task of an approved plan stalled: its builder and reviewer did not agree in the \
+         rounds allowed. Reword this one task so the work can go on. Answer one JSON object \
+         with either `task`, the reworded task, or `none`, one line saying why no rewording \
+         is proposed.\n\n",
+    );
+    out.push_str(&format!(
+        "## The task\nKey: {}\nNeeds: {}\nBacklog: {}\n\n{}\n",
+        task.key,
+        list(task.needs.clone()),
+        list(task.backlog.iter().map(u32::to_string).collect()),
+        plan::render(task)
+    ));
+    out.push_str("## The review rounds of the stalled attempt\n");
+    if rounds.is_empty() {
+        out.push_str("No review round was recorded.\n");
+    }
+    for (n, r) in rounds.iter().enumerate() {
+        out.push_str(&format!(
+            "### Round {}: {} blocking task issues\n",
+            n + 1,
+            r.blocking
+        ));
+        for i in &r.issues {
+            out.push_str(&format!(
+                "- [{}, {}] {}\n",
+                i.severity,
+                i.scope,
+                one_line(&i.summary)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n## How to write tasks\n{writing_tasks}\n\n## Limits\n\
+         - A title is one line of at most 72 bytes.\n\
+         - A task, rendered, is at most 6144 bytes.\n\
+         - `task` has title, why, change, limits, done_when and paths only.\n"
+    ));
+    out
+}
+
+/// What `propose` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proposed {
+    /// The record was written.
+    Written(amend::Record),
+    /// The proposal was no longer current; nothing was written.
+    Stale { key: String },
+}
+
+/// Ask the planner for a rewording of the stalled task and write the record
+/// (rules M4 to M7). `path` is the `PATH` `claude` is looked up on.
+pub fn propose(repo: &Path, plan_id: &str, task: &str, path: Option<&OsStr>) -> Result<Proposed> {
+    let stall = resolve(repo, plan_id, task)?;
+    let config = crate::config::load(repo)?.ok_or_else(|| {
+        anyhow!(
+            "{}: no configuration",
+            crate::config::path_in(repo).display()
+        )
+    })?;
+    let plan_dir = plan::stored_dir(repo, plan_id)?;
+    let _lock = ProposalLock::take(&plan_dir, &stall.key)?;
+
+    let outcome =
+        run_planner(repo, &stall, &config, path).unwrap_or_else(|e| failed(format!("{e:#}")));
+
+    match resolve(repo, plan_id, task) {
+        Ok(now) if now.key == stall.key => {}
+        _ => return Ok(Proposed::Stale { key: stall.key }),
+    }
+    let made_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let record = amend::Record {
+        version: 1,
+        key: stall.key.clone(),
+        plan: String::from_utf8_lossy(&stall.plan_bytes).into_owned(),
+        approval: stall.approval,
+        task: stall.task.clone(),
+        attempt: stall.attempt,
+        commit: stall.commit.clone(),
+        made_at,
+        outcome,
+    };
+    amend::write_record(&plan_dir, &record)?;
+    Ok(Proposed::Written(record))
+}
+
+fn failed(reason: String) -> amend::Outcome {
+    amend::Outcome::DidNotRun {
+        reason: one_line(&reason),
+    }
+}
+
+/// Everything between the lock and the record: the outcome, whatever it was.
+fn run_planner(
+    repo: &Path,
+    stall: &Stall,
+    config: &crate::config::Config,
+    path: Option<&OsStr>,
+) -> Result<amend::Outcome> {
+    let rounds = match rounds(stall) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(failed(format!(
+                "the review history of {} cannot be read: {e:#}",
+                stall.thread
+            )));
+        }
+    };
+    if rounds.last().is_some_and(|r| !r.approach_sound) {
+        return Ok(amend::Outcome::None {
+            reason: "the reviewer judged the approach unsound".to_string(),
+        });
+    }
+    let stored = plan::parse(&stall.plan_bytes, "plan.yaml", config.work.max_tasks)?;
+    let task = stored
+        .tasks
+        .iter()
+        .find(|t| t.key == stall.task)
+        .ok_or_else(|| anyhow!("{} has no task {}", stall.plan_id, stall.task))?;
+    let writing = planner::writing_tasks(repo, &stall.commit)?;
+    let folder = planning::make(
+        &crate::supervisor::default_run_root(repo)?,
+        repo,
+        &stall.commit,
+    )?;
+    let prompt = prompt(task, &rounds, &writing);
+    let turn = planner::converse(
+        &Session {
+            path,
+            dir: folder.dir(),
+            model: config.plan.model.as_deref(),
+            prompt: &prompt,
+            limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
+        },
+        &amend::answer_schema(),
+        |text| {
+            Ok(
+                match amend::answer(&stall.plan_bytes, &stall.task, text, config.work.max_tasks)? {
+                    amend::Answer::Amended(b) => Turn::Done(amend::Outcome::Reworded {
+                        amended_plan: String::from_utf8(b)
+                            .map_err(|_| anyhow!("the amended plan is not UTF-8"))?,
+                    }),
+                    amend::Answer::None(reason) => Turn::Done(amend::Outcome::None { reason }),
+                    amend::Answer::Rejected(r) => Turn::Rejected(r),
+                },
+            )
+        },
+    );
+    let removed = folder.remove();
+    let turn = turn?;
+    removed?;
+    Ok(match turn {
+        Turn::Done(o) => o,
+        Turn::Rejected(r) => failed(format!(
+            "the answer was rejected three times: {}",
+            r.join("; ")
+        )),
+    })
 }

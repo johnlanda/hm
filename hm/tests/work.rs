@@ -146,11 +146,12 @@ impl Setup {
             &format!(
                 "D={d}\nt=$(basename \"$(dirname \"$PWD\")\")\nrm -f \"$D/live/$t\"\n\
                  while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
-                 c=$(git rev-parse HEAD)\nissues='[]'\n\
+                 c=$(git rev-parse HEAD)\nissues='[]'\nsound=true\n\
+                 [ -f \"$D/unsound\" ] && sound=false\necho r >> \"$D/reviews\"\n\
                  case \"$t\" in *{stall}*) issues='[{{\"id\":\"i1\",\"severity\":\"blocking\",\
                  \"scope\":\"task\",\"summary\":\"bad\"}}]';; esac\n\
-                 printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":%s}}' \
-                 \"$c\" \"$issues\" > \"$out\"\n"
+                 printf '{{\"commit\":\"%s\",\"approach_sound\":%s,\"summary\":\"s\",\"issues\":%s}}' \
+                 \"$c\" \"$sound\" \"$issues\" > \"$out\"\n"
             ),
         );
         // A `gh` that opens pull request 1 and 2 in turn and shows what the
@@ -920,6 +921,72 @@ fn a_stalled_thread_leaves_its_task_with_a_person_and_the_others_continue() {
         ("needs_person".into(), Some("stalled".into()))
     );
     assert_eq!(s.open_attempts(), 0);
+}
+
+fn queue_out(s: &Setup, json: bool) -> String {
+    let mut cmd = s.hm(&["queue", "--repo"]);
+    cmd.arg(&s.repo);
+    if json {
+        cmd.arg("--json");
+    }
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+#[test]
+fn an_unsound_verdict_sends_the_task_to_a_person() {
+    let s = Setup::new(&config(1, 3), 0, "-a-1");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    std::fs::write(s.p("unsound"), "").unwrap();
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    let reason = "reviewer found the approach unsound";
+    assert_eq!(
+        s.task(&id, "a"),
+        ("needs_person".into(), Some(reason.into()))
+    );
+    assert_eq!(s.lines("reviews").len(), 1);
+    let outcome: String = s
+        .db()
+        .query_row("SELECT outcome FROM attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outcome, "stalled");
+    let text = queue_out(&s, false);
+    assert!(
+        text.contains(&format!("a  needs_person  {reason}  blocking per round: 1")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("a of {id} needs you: {reason}")),
+        "{text}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&queue_out(&s, true)).unwrap();
+    let task = &v["plans"][0]["tasks"][0];
+    assert_eq!(task["reason"], reason);
+    assert_eq!(task["actions"], serde_json::json!(["cancel", "continue"]));
+    let entry = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == format!("needs_person:{id}:a"))
+        .unwrap();
+    assert_eq!(entry["kind"], "needs_person");
+    assert_eq!(entry["actions"], serde_json::json!(["cancel", "continue"]));
+}
+
+#[test]
+fn an_unsound_task_can_be_continued() {
+    let s = Setup::new(&config(1, 3), 0, "-a-1");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    std::fs::write(s.p("unsound"), "").unwrap();
+    assert!(s.work(&id).ok);
+    std::fs::remove_file(s.p("unsound")).unwrap();
+    let o = s.cont(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(s.task(&id, "a"), ("approved".into(), None));
 }
 
 #[test]

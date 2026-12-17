@@ -109,7 +109,8 @@ USAGE
       running. Signals no process: the engine stops on a file in the run
       folder.
   hm continue <plan id> <key> [--repo <path>]
-      Return a stalled task (needs_person, reason stalled or stopped) to
+      Return a stalled task (needs_person, reason stalled, stopped or
+      reviewer found the approach unsound) to
       planned with its commits kept; hm work then starts it. Refused when
       its starts are used up. Starts nothing itself.
 

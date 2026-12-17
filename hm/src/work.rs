@@ -137,13 +137,20 @@ fn tasks_name_new_states(conn: &Connection) -> Result<bool> {
 pub enum Outcome {
     Approved,
     Stalled,
+    /// Stalled because the reviewer found the approach unsound; stored as
+    /// `stalled`, with a reason of its own on the task.
+    Unsound,
 }
+
+/// The reason of a task whose thread stalled because the reviewer found the
+/// approach unsound.
+pub const APPROACH_UNSOUND: &str = "reviewer found the approach unsound";
 
 impl Outcome {
     fn name(self) -> &'static str {
         match self {
             Outcome::Approved => "approved",
-            Outcome::Stalled => "stalled",
+            Outcome::Stalled | Outcome::Unsound => "stalled",
         }
     }
 }
@@ -786,6 +793,7 @@ pub fn finish_attempt(
         Outcome::Approved if stopped => ("approved", Some(STOPPED_AFTER_APPROVAL)),
         Outcome::Approved => ("approved", None),
         Outcome::Stalled => ("needs_person", Some("stalled")),
+        Outcome::Unsound => ("needs_person", Some(APPROACH_UNSOUND)),
     };
     tx.execute(
         "UPDATE tasks SET state = ?3, reason = ?4 WHERE plan_id = ?1 AND key = ?2",
@@ -909,7 +917,12 @@ pub fn check_continue(
     // The caller knows `key` is a task of the plan; one with no row yet has
     // not been run, which is `planned`.
     let (state, reason) = row.unwrap_or(("planned".to_string(), None));
-    if state != "needs_person" || !matches!(reason.as_deref(), Some("stalled" | "stopped")) {
+    if state != "needs_person"
+        || !matches!(
+            reason.as_deref(),
+            Some("stalled" | "stopped" | APPROACH_UNSOUND)
+        )
+    {
         match reason {
             Some(r) => bail!("{key} is {state} ({r}), which cannot be continued"),
             None => bail!("{key} is {state}, which cannot be continued"),
@@ -2636,6 +2649,12 @@ mod tests {
         assert!(check_stop(&c, "p3", "zz").is_err());
         // Read only: nothing was requested.
         assert!(!stop_requested(&c, "p3", "a").unwrap());
+    }
+
+    #[test]
+    fn check_continue_accepts_an_unsound_stall() {
+        let (c, id) = stalled(1, "stalled", APPROACH_UNSOUND);
+        assert_eq!(check_continue(&c, "p3", "a", id, 2).unwrap(), "p3-a-1");
     }
 
     #[test]

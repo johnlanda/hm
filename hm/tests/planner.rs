@@ -206,18 +206,19 @@ fn a_planner_that_outlives_the_limit() {
 
 #[test]
 fn the_limit_is_shared_by_the_retries() {
-    // Each call takes 1s and is rejected; the limit is 1.5s, so the second
-    // call is cut short, not given a fresh limit.
-    let body = "sleep 1\ncat \"$d/answer$n\"\n";
+    // Each call takes 2s and is rejected; the limit is 3s, so the second
+    // call is cut short, not given a fresh limit. The margins are wide so a
+    // loaded machine does not cut the first call short.
+    let body = "sleep 2\ncat \"$d/answer$n\"\n";
     let s = Setup::new("shared", body);
     let bad = reply("s1", r#"{"tasks":[]}"#);
     for n in 1..=3 {
         std::fs::write(s.state().join(format!("answer{n}")), &bad).unwrap();
     }
     let started = Instant::now();
-    let err = s.run(Duration::from_millis(1500)).unwrap_err().to_string();
+    let err = s.run(Duration::from_millis(3000)).unwrap_err().to_string();
     assert!(err.contains("did not finish"), "{err}");
-    assert!(started.elapsed() < Duration::from_millis(2900));
+    assert!(started.elapsed() < Duration::from_millis(4900));
     assert_eq!(s.calls(), 2);
 }
 

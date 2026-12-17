@@ -320,6 +320,53 @@ pub struct Run<'a> {
 /// result is a plan, questions or the third rejection. A planner that fails,
 /// or that is still running when the limit passes, is an error.
 pub fn run(run: &Run) -> Result<Outcome> {
+    let session = Session {
+        path: run.path,
+        dir: run.dir,
+        model: run.model,
+        prompt: run.prompt,
+        limit: run.limit,
+    };
+    let turn = converse(&session, &answer_schema(), |text| {
+        Ok(match answer(text, run.backlog, run.commit, run.max_tasks) {
+            Outcome::Rejected(r) => Turn::Rejected(r),
+            done => Turn::Done(done),
+        })
+    })?;
+    Ok(match turn {
+        Turn::Done(o) => o,
+        Turn::Rejected(r) => Outcome::Rejected(r),
+    })
+}
+
+/// What one conversation with `claude` needs.
+pub struct Session<'a> {
+    /// The `PATH` `claude` is looked up on; `None` keeps this process's.
+    pub path: Option<&'a OsStr>,
+    /// The planning folder; `source/` and the settings file are inside it.
+    pub dir: &'a Path,
+    pub model: Option<&'a str>,
+    pub prompt: &'a str,
+    /// One limit for every call, counted from the first.
+    pub limit: Duration,
+}
+
+/// What `decide` says about an answer.
+pub enum Turn<T> {
+    Done(T),
+    /// The reasons for a rejection, each one line.
+    Rejected(Vec<String>),
+}
+
+/// Call claude as `run` does (settings, hook, tools, `--json-schema`,
+/// `--resume`, one shared limit); `decide` gets the answer text. A rejection
+/// is sent back with its reasons; the third is returned. An `Err` from
+/// `decide` ends the run.
+pub fn converse<T>(
+    run: &Session,
+    schema: &Value,
+    mut decide: impl FnMut(&str) -> Result<Turn<T>>,
+) -> Result<Turn<T>> {
     // Absolute, so Claude, started in `source/`, and the hook find the same
     // files as this process.
     let dir = fs::canonicalize(run.dir)
@@ -331,7 +378,7 @@ pub fn run(run: &Run) -> Result<Outcome> {
         &settings,
         serde_json::to_string_pretty(&agents::planner_settings(&exe, &source))?,
     )?;
-    let schema = answer_schema().to_string();
+    let schema = schema.to_string();
     let deadline = Instant::now() + run.limit;
     let mut session: Option<String> = None;
     let mut text = run.prompt.to_string();
@@ -402,11 +449,11 @@ pub fn run(run: &Run) -> Result<Outcome> {
                 .unwrap_or("")
                 .to_string(),
         };
-        match answer(&answer_text, run.backlog, run.commit, run.max_tasks) {
-            Outcome::Rejected(reasons) => {
+        match decide(&answer_text)? {
+            Turn::Rejected(reasons) => {
                 rejections += 1;
                 if rejections == MAX_REJECTIONS {
-                    return Ok(Outcome::Rejected(reasons));
+                    return Ok(Turn::Rejected(reasons));
                 }
                 text = format!(
                     "Your answer was rejected, for these reasons:\n\n{}\n\nAnswer again, as one \
@@ -420,6 +467,20 @@ pub fn run(run: &Run) -> Result<Outcome> {
             }
             done => return Ok(done),
         }
+    }
+}
+
+/// The rules for writing tasks: `hm/docs/writing-tasks.md` at `commit` when
+/// tracked there, else the built-in copy.
+pub fn writing_tasks(repo: &Path, commit: &str) -> Result<String> {
+    let files = crate::git::tracked_files(repo, commit)?;
+    match files
+        .iter()
+        .find(|(p, _)| p.as_slice() == b"hm/docs/writing-tasks.md")
+    {
+        Some((_, oid)) => String::from_utf8(crate::git::blob_bytes(repo, oid)?)
+            .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8")),
+        None => Ok(WRITING_TASKS.to_string()),
     }
 }
 
@@ -476,17 +537,7 @@ pub fn plan_goal(
         .ok_or_else(|| anyhow!("the configuration has no `publish`; `hm plan --goal` needs it"))?;
     let destination = crate::approval::resolve(repo, publish)?;
     let commit = crate::git::fetch_destination(repo, &destination.push_url, &destination.branch)?;
-    let writing = {
-        let files = crate::git::tracked_files(repo, &commit)?;
-        match files
-            .iter()
-            .find(|(p, _)| p.as_slice() == b"hm/docs/writing-tasks.md")
-        {
-            Some((_, oid)) => String::from_utf8(crate::git::blob_bytes(repo, oid)?)
-                .map_err(|_| anyhow!("hm/docs/writing-tasks.md is not UTF-8"))?,
-            None => WRITING_TASKS.to_string(),
-        }
-    };
+    let writing = writing_tasks(repo, &commit)?;
     let run_root = crate::supervisor::default_run_root(repo)?;
     let folder = crate::planning::make(&run_root, repo, &commit)?;
     let prompt = prompt(&goal.text, &items, &writing, config.work.max_tasks);

@@ -244,6 +244,40 @@ fn the_prompt_holds_what_g7_lists() {
     }
 }
 
+#[test]
+fn converse_sends_a_rejection_back_and_returns_the_accepted_answer() {
+    let s = Setup::answering(
+        "converse",
+        &[&reply("s3", r#"{"n":1}"#), &reply("s3", r#"{"n":2}"#)],
+    );
+    let path = format!("{}:/usr/bin:/bin", s.root.0.join("bin").display());
+    let session = planner::Session {
+        path: Some(OsStr::new(&path)),
+        dir: &s.dir,
+        model: None,
+        prompt: "FIRST PROMPT",
+        limit: Duration::from_secs(30),
+    };
+    let schema = serde_json::json!({"type": "object", "title": "my-own-schema"});
+    let mut seen = 0;
+    let out = planner::converse(&session, &schema, |text| {
+        seen += 1;
+        Ok(if seen == 1 {
+            planner::Turn::Rejected(vec!["n must be 2".to_string()])
+        } else {
+            planner::Turn::Done(text.to_string())
+        })
+    })
+    .unwrap();
+    assert!(matches!(out, planner::Turn::Done(ref t) if t == r#"{"n":2}"#));
+    assert_eq!(s.calls(), 2);
+    let args = s.read("args1");
+    let args: Vec<&str> = args.lines().collect();
+    let i = args.iter().position(|a| *a == "--json-schema").unwrap();
+    assert_eq!(args[i + 1], schema.to_string());
+    assert!(s.read("prompt2").contains("n must be 2"));
+}
+
 /// `hm plan --goal` through the binary, with a scripted `claude` and a local
 /// bare repository as the destination.
 mod command {

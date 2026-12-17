@@ -7,6 +7,9 @@
 // palette entries or keys: those can be run from a shell with `herdr-app do`,
 // and these steps are for a person.
 //
+// A read-only Backlog dialog lists the entries `hm backlog list --json` prints;
+// no button there changes an entry.
+//
 // The same file draws the dialogs: opened with props { dialog, ... }.
 
 import { View, div } from "gpui-kit";
@@ -114,6 +117,7 @@ export default class Hm extends View {
     this.seenDone = shared(DONE_KEY); // the last value of DONE_KEY acted on
     this.busy = false;
     this.showFinished = false;
+    this.backlogOpen = null; // the number of open backlog entries, or null
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
     this.poll(cx);
@@ -177,6 +181,15 @@ export default class Hm extends View {
       } catch (e) {
         this.data = null;
         this.error = String(e?.message ?? e);
+      }
+      try {
+        const b = await hm(["backlog", "list", "--json", "--repo", folder], folder);
+        if (folder === this.folder) {
+          const d = b.code === 0 ? JSON.parse(b.stdout) : null;
+          this.backlogOpen = d?.version === 1 && Array.isArray(d.entries) ? d.entries.length : null;
+        }
+      } catch (_e) {
+        if (folder === this.folder) this.backlogOpen = null;
       } finally {
         this.busy = false;
         cx.notify();
@@ -316,6 +329,7 @@ export default class Hm extends View {
         .when(!!this.data && (this.data.actions ?? []).includes("hold"), (el) => el.child(this.button(t, "hold", ACTION_LABEL.hold, () => this.dialogFor("hold", {}, [480, 220]))))
         .when(!!this.data && (this.data.actions ?? []).includes("release"), (el) => el.child(this.button(t, "release", ACTION_LABEL.release, () => this.dialogFor("release", {}, [480, 220]))))
         .when(!!this.data && this.data.supervisor?.scope !== "repository" && !this.data.supervisor_waiting, (el) => el.child(this.button(t, "start-supervisor", "Start supervisor", () => startSupervisor(this.folder, terminalPane(this.folder)), true)))
+        .when(!!this.folder, (el) => el.child(this.button(t, "backlog", typeof this.backlogOpen === "number" ? `Backlog (${this.backlogOpen})` : "Backlog", () => this.dialogFor("backlog", {}, [720, 560]))))
         .child(this.button(t, "refresh", "Refresh", (_e, cx) => this.refresh(cx))))
       .when(!!this.data, (el) => el.child(this.supervisorRow(t)).child(this.needsYou(t)))
       .child(body
@@ -344,12 +358,16 @@ export default class Hm extends View {
     this.result = null; // what the command said
     this.failed = false;
     this.running = false;
+    this.showClosed = false; // backlog: also list closed entries
+    this.entries = null; // backlog: the entries as hm printed them
+    this.selected = null; // backlog: the id of the entry shown in full
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
+    if (p.dialog === "backlog") return this.loadBacklog(cx);
     cx.spawn(async (cx) => {
       try {
-        if ((p.dialog === "pr" || p.dialog === "clean") && !p.run_dir) {
+        if ((p.dialog === "pr"|| p.dialog === "clean") && !p.run_dir) {
           this.result = "hm gave no run folder for this entry; nothing was run.";
           this.failed = true;
         } else if (p.dialog === "pr") {
@@ -406,6 +424,71 @@ export default class Hm extends View {
     });
   }
 
+  loadBacklog(cx) {
+    const folder = props().folder;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hm(["backlog", "list", "--json", "--repo", folder, ...(this.showClosed ? ["--all"] : [])], folder);
+        if (r.code !== 0) this.fail(r);
+        else {
+          const d = JSON.parse(r.stdout);
+          if (d?.version !== 1) {
+            this.result = NEWER_HM;
+            this.failed = true;
+          } else {
+            this.entries = d.entries;
+            this.failed = false;
+          }
+        }
+      } catch (e) {
+        this.result = String(e?.message ?? e);
+        this.failed = true;
+      }
+      cx.notify();
+    });
+  }
+
+  backlogView(t) {
+    const when = (s) => (s == null ? "none" : new Date(s * 1000).toISOString());
+    const toggle = h_flex().id("hm-backlog-switch").px(2).h(29).items_center().gap(6).text_size(12).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.showClosed = !this.showClosed;
+        this.selected = null;
+        this.entries = null;
+        this.failed = false;
+        this.loadBacklog(cx);
+        cx.notify();
+      })
+      .child(div().w(10).child(this.showClosed ? "▾" : "▸"))
+      .child(div().child("Show closed entries"));
+    const view = v_flex().child(toggle);
+    if (this.failed) return view.child(div().text_color(t.blocked).child(this.result));
+    if (!this.entries) return view.child(div().child("Reading…"));
+    if (this.entries.length === 0) view.child(div().py(4).child("No open entries."));
+    for (const e of this.entries) {
+      view.child(h_flex().id(`hm-backlog-${e.id}`).px(4).h(25).items_center().gap(10).cursor_pointer()
+        .when(e.id === this.selected, (el) => el.bg(t.hover))
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.selected = e.id;
+          cx.notify();
+        })
+        .child(div().w(40).flex_none().child(`#${e.id}`))
+        .child(div().w(60).flex_none().child(e.severity))
+        .child(div().w(80).flex_none().truncate().child(e.filed_by))
+        .child(div().flex_1().min_w(0).truncate().child(e.title))
+        .when(this.showClosed, (el) => el.child(div().w(80).flex_none().child(e.status))));
+    }
+    const e = this.entries.find((x) => x.id === this.selected);
+    if (!e) return view;
+    const lines = [e.title, `status: ${e.status}`, `severity: ${e.severity}`, `filed by: ${e.filed_by}`, `created: ${when(e.created)}`,
+      `source run: ${e.source_run ?? "none"}`, `source key: ${e.source_key ?? "none"}`, `commit: ${e.commit ?? "none"}`,
+      `closed: ${when(e.closed)}`, `note: ${e.note ?? "none"}`, "", ...String(e.detail ?? "").split("\n")];
+    return view.child(v_flex().id("hm-backlog-detail").mt(10).pt(8).gap(2).border_t_1().border_color(t.border)
+      .children(lines.map((l) => div().min_h(15).child(l))));
+  }
+
   fail(r) {
     this.result = (r.stderr.trim() || r.stdout.trim() || `exit ${r.code}`);
     this.failed = true;
@@ -413,6 +496,7 @@ export default class Hm extends View {
 
   // The one place a person-only command is run: from the dialog's button.
   confirm(cx) {
+    if (props().dialog === "backlog") return;
     if (this.running || this.failed || this.text === null) return;
     const p = props();
     const v = this.preview;
@@ -454,7 +538,7 @@ export default class Hm extends View {
   renderDialog(_cx) {
     const t = theme();
     const p = props() ?? {};
-    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}` }[p.dialog] ?? "hm";
+    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog" }[p.dialog] ?? "hm";
     const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
@@ -469,9 +553,10 @@ export default class Hm extends View {
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(16).font_semibold().child(title))
         .child(div().text_size(12).text_color(t.dim).child("Esc")))
-      .child(div().id("hm-dialog-text").flex_1().min_h(0).overflow_y_scrollbar().text_color(this.failed ? t.blocked : t.muted).child(content))
+      .child(div().id("hm-dialog-text").flex_1().min_h(0).overflow_y_scrollbar().text_color(this.failed && p.dialog !== "backlog" ? t.blocked : t.muted)
+        .child(p.dialog === "backlog" ? this.backlogView(t) : content))
       .child(h_flex().justify_end().gap(8)
         .child(this.button(t, "dialog-no", "Close", close))
-        .when(!this.failed && this.text !== null, (el) => el.child(this.button(t, "dialog-yes", this.running ? "Working…" : action, (_e, cx) => this.confirm(cx), true))));
+        .when(p.dialog !== "backlog" && !this.failed && this.text !== null, (el) => el.child(this.button(t, "dialog-yes", this.running ? "Working…" : action, (_e, cx) => this.confirm(cx), true))));
   }
 }

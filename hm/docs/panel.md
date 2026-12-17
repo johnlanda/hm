@@ -287,7 +287,7 @@ P24. `hm queue` without `--json` shows the same facts in text, so the
 - Which merged task may close a backlog entry. Today every entry a
   merged task names is closed, so an entry named by two tasks closes at
   the first merge. That is recorded in the backlog and is not changed
-  here; the panel shows nothing about backlog entries.
+  here; the panel has a read-only Backlog dialog drawn from `hm backlog list --json`.
 - Reading a stack's state from GitHub. `hm` goes on observing each pull
   request and checking ancestry.
 - Starting the supervisor at login.

@@ -95,7 +95,8 @@ G6. **What the planner may do.** It is Claude, headless, started in
 
 G7. **What it is given**, as fixed text put together by `hm`: the goal;
     the number, title and detail of each backlog entry the goal names;
-    the writing-tasks rules of G4; and the plan format with its
+    the writing-tasks rules of G4 (`hm/docs/writing-tasks.md` at the
+    commit when it has one, otherwise the built-in rules); and the plan format with its
     limits (`work.max_tasks`, 72 bytes for a title, 6144 bytes for a
     rendered task).
 

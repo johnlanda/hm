@@ -226,6 +226,18 @@ pub fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool>
     Ok(git(dir, &["merge-base", "--is-ancestor", ancestor, descendant])?.success())
 }
 
+/// Whether `head` is a local commit reachable from `tip` whose tree is the tree of `approved`.
+pub fn same_content_in(dir: &Path, head: &str, approved: &str, tip: &str) -> Result<bool> {
+    if !git(dir, &["cat-file", "-e", &format!("{head}^{{commit}}")])?.success() {
+        return Ok(false);
+    }
+    if !is_ancestor(dir, head, tip)? {
+        return Ok(false);
+    }
+    let tree = |c: &str| git_ok(dir, &["rev-parse", "--verify", &format!("{c}^{{tree}}")]);
+    Ok(tree(head)? == tree(approved)?)
+}
+
 /// The commit a local branch points at, or `None` if there is no such branch.
 pub fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
     resolve(repo, &format!("refs/heads/{branch}"))

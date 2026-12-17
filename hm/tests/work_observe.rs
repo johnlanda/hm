@@ -3310,3 +3310,111 @@ fn a_cancelled_task_with_a_pull_request_gets_a_skipped_note_and_is_not_cleaned()
     assert_eq!(e.code, Some(1), "{}", e.err);
     assert_eq!(s.clean_note("a").as_deref(), Some(want.as_str()));
 }
+
+/// A rebased head R: the tree of `tree_of` on top of main's tip (not pushed).
+fn rebased_head(s: &Setup, tree_of: &str) -> String {
+    git(
+        &s.repo,
+        &[
+            "commit-tree",
+            &format!("{tree_of}^{{tree}}"),
+            "-p",
+            "main",
+            "-m",
+            "rebased",
+        ],
+    )
+}
+
+/// Task `a` is pr_open on `main`; returns its approved commit.
+fn rebase_setup() -> (Setup, String) {
+    let s = stacked(true);
+    let a = s.approved_commit("a");
+    s.view("OPEN", "main", &a, None);
+    assert!(s.work().ok);
+    (s, a)
+}
+
+fn merge_head(s: &Setup, r: &str) -> String {
+    git(&s.repo, &["merge", "-q", "--no-ff", "-m", "merge", r]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    git(&s.repo, &["rev-parse", "HEAD"])
+}
+
+fn needs_squash_reason(s: &Setup, a: &str) {
+    let (state, reason, ..) = s.task("a");
+    assert_eq!(state, "needs_person");
+    assert_eq!(
+        reason.unwrap(),
+        format!("pull request {URL} is merged but {a} is not in main (squash or rebase?)")
+    );
+}
+
+#[test]
+fn a_rebased_head_with_the_approved_tree_in_the_destination_is_merged() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, &a);
+    let m = merge_head(&s, &r);
+    s.view("MERGED", "main", &r, Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason), ("merged", None));
+    assert_eq!(merge.as_deref(), Some(m.as_str()));
+    // A second pass leaves it as it is.
+    assert!(s.work().ok);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason), ("merged", None));
+    assert_eq!(merge.as_deref(), Some(m.as_str()));
+}
+
+#[test]
+fn a_rebased_head_with_another_tree_needs_a_person() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, "main");
+    let m = merge_head(&s, &r);
+    s.view("MERGED", "main", &r, Some(&m));
+    assert!(s.work().ok);
+    needs_squash_reason(&s, &a);
+}
+
+#[test]
+fn a_rebased_head_that_is_not_in_the_destination_needs_a_person() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, &a);
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let m = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.view("MERGED", "main", &r, Some(&m));
+    assert!(s.work().ok);
+    needs_squash_reason(&s, &a);
+}
+
+#[test]
+fn a_task_left_needs_a_person_recovers_once_the_rebased_head_is_in_the_destination() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, &a);
+    s.view("MERGED", "main", &r, Some(&r));
+    assert!(s.work().ok);
+    needs_squash_reason(&s, &a);
+    let m = merge_head(&s, &r);
+    s.view("MERGED", "main", &r, Some(&m));
+    assert!(s.work().ok);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason), ("merged", None));
+    assert_eq!(merge.as_deref(), Some(m.as_str()));
+}
+
+#[test]
+fn a_needs_a_person_task_is_unchanged_while_the_destination_is_unreachable() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, &a);
+    s.view("MERGED", "main", &r, Some(&r));
+    assert!(s.work().ok);
+    let before = s.task("a");
+    std::fs::rename(s.p("remote.git"), s.p("remote.away")).unwrap();
+    assert!(s.work().ok);
+    assert_eq!(s.task("a"), before);
+    needs_squash_reason(&s, &a);
+}

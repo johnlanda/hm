@@ -1849,7 +1849,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         let mut in_dest = false;
         let mut squashed = false;
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
-        if let (true, Some((state, base, _, merge_oid))) = (stacked, &view)
+        if let (true, Some((state, base, head, merge_oid))) = (stacked, &view)
             && in_repo
             // A cancelling task's open request is closed first, and a closed
             // one is recorded without waiting for the destination.
@@ -1859,7 +1859,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             // A task already `merged` is only rechecked for a merge into the
             // destination that does not hold its commit.
             if into_dest || t.state != "merged" {
-                let Some(tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
+                let Some(mut tip) = destination_tip(&mut tips, repo, &dest, &t.key) else {
                     continue;
                 };
                 let Ok(mut found) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
@@ -1868,10 +1868,11 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                 if !found && state == "MERGED" {
                     // GitHub reports a merge the tip fetched earlier in this
                     // pass may predate: fetch once more before deciding.
-                    let Some(tip) = refreshed_tip(&mut tips, &mut refreshed, repo, &dest, &t.key)
+                    let Some(fresh) = refreshed_tip(&mut tips, &mut refreshed, repo, &dest, &t.key)
                     else {
                         continue;
                     };
+                    tip = fresh;
                     let Ok(now) = git::is_ancestor(repo, &t.approved_commit, &tip) else {
                         continue;
                     };
@@ -1890,6 +1891,31 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     {
                         seen = Observation::Merged { commit: c.clone() };
                     }
+                } else if into_dest && *head != t.approved_commit && {
+                    // GitHub may have rebased the request onto the destination:
+                    // its head has the approved tree and another parent. The
+                    // destination fetch above brought in every commit there, so
+                    // a head missing locally is not in the destination.
+                    // A stuck `needs_person` task recovers here with no new code
+                    // and no match on its reason: `settled` never skips it and
+                    // this block runs for any state but `merged`.
+                    // A task recorded `merged` this way has the merge commit as
+                    // `merge_commit`, so it is checked again each pass with the
+                    // same result and nothing is written.
+                    match git::same_content_in(repo, head, &t.approved_commit, &tip) {
+                        Ok(same) => same,
+                        Err(e) => {
+                            eprintln!("hm work: {}: {e:#}", t.key);
+                            continue;
+                        }
+                    }
+                } {
+                    let Some(m) = merge_oid else { continue };
+                    eprintln!(
+                        "hm work: {} of {} is merged: its head {head} is in {} with the tree of {}",
+                        t.key, t.plan_id, dest.branch, t.approved_commit
+                    );
+                    seen = Observation::Merged { commit: m.clone() };
                 } else if into_dest {
                     squashed = true;
                     landed.insert((t.plan_id.clone(), t.key.clone()));

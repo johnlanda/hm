@@ -956,6 +956,25 @@ fn preview_of_a_continued_task_is_refused() {
 }
 
 #[test]
+fn other_commands_refuse_preview() {
+    let fx = Fx::new();
+    let run_dir = fx.root.0.join("no-such-run");
+    let run_dir = run_dir.to_str().unwrap();
+    for args in [
+        vec!["pr", "--run-dir", run_dir, "--preview"],
+        vec!["plan", "preview", "p1", "--preview"],
+        vec!["queue", "--preview"],
+    ] {
+        let o = fx.hm(&args).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(
+            text(&o.stderr).contains("--preview is only an option of `hm plan amend`"),
+            "{args:?}: {o:?}"
+        );
+    }
+}
+
+#[test]
 fn help_lists_amend() {
     let o = Command::new(env!("CARGO_BIN_EXE_hm"))
         .arg("help")

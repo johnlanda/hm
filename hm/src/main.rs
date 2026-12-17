@@ -385,7 +385,7 @@ fn real_main() -> Result<ExitCode> {
         let (Some(plan_id), Some(key)) = (word(), word()) else {
             bail!(AMEND_USAGE);
         };
-        let (opts, raw) = parse_os_options(rest)?;
+        let (opts, raw) = parse_os_options_for(rest, true)?;
         require_utf8(&raw, &["repo"])?;
         if let Some(name) = opts
             .keys()
@@ -805,13 +805,25 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
 /// Parse `--name value` pairs and the value-less flags. `Options` holds each
 /// value as text (lossy for bytes that are not UTF-8); `RawOptions` holds it
 /// exactly.
-fn parse_os_options(mut args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
+fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
+    parse_os_options_for(args, false)
+}
+
+/// `allow_preview` is true only for `hm plan amend`; every other command
+/// refuses `--preview` before it does anything.
+fn parse_os_options_for(
+    mut args: impl Iterator<Item = OsString>,
+    allow_preview: bool,
+) -> Result<(Options, RawOptions)> {
     let mut opts = Options::new();
     let mut raw = RawOptions::new();
     while let Some(arg) = args.next() {
         let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
             bail!("unexpected argument {arg:?}");
         };
+        if name == "preview" && !allow_preview {
+            bail!("--preview is only an option of `hm plan amend`");
+        }
         if matches!(
             name,
             "abandon"

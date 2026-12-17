@@ -118,6 +118,17 @@ fn thread_is_cancelled(repo: &Path, thread: &str) -> Result<bool> {
     )?)
 }
 
+fn not_approved(pr: &crate::store::PullRequest, id: &str, head: Option<&str>) -> String {
+    format!(
+        "the pull request {} was merged at {}, not the approved commit {}; \
+         the local branch hm/{id} was kept because the merged commit is not the approved one; \
+         nothing was changed",
+        pr.url,
+        head.unwrap_or("(no commit reported)"),
+        pr.commit
+    )
+}
+
 /// Remove what a merged thread left behind, or with `abandon`, what a thread
 /// with no pull request left locally. Prints one line per step.
 pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -> Result<()> {
@@ -177,16 +188,32 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
             _ => bail!("the pull request {} is {state}, not MERGED", pr.url),
         }
     }
-    match json["headRefOid"].as_str() {
+    let head = json["headRefOid"].as_str();
+    // The commit the remote branch is expected to be at when it is deleted.
+    let mut lease_commit = pr.commit.clone();
+    match head {
         Some(head) if head == pr.commit => {}
-        other => bail!(
-            "the pull request {} was merged at {}, not the approved commit {}; \
-             the local branch hm/{id} was kept because the merged commit is not the approved one; \
-             nothing was changed",
-            pr.url,
-            other.unwrap_or("(no commit reported)"),
-            pr.commit
-        ),
+        Some(head) if state == "MERGED" && !head.is_empty() => {
+            let Some(dest) = crate::pr::recorded_destination(cfg)? else {
+                bail!(not_approved(&pr, id, Some(head)));
+            };
+            let tip = git::fetch_destination(repo, &dest.push_url, &dest.branch).map_err(|e| {
+                anyhow!(
+                    "cannot fetch the destination to compare the merged head: {e:#}; nothing was changed"
+                )
+            })?;
+            let same = git::same_content_in(repo, head, &pr.commit, &tip)
+                .map_err(|e| anyhow!("{e:#}; nothing was changed"))?;
+            if !same {
+                bail!(not_approved(&pr, id, Some(head)));
+            }
+            println!(
+                "Pull request {} was merged at {head}, which is in {} with the tree of the approved commit {}",
+                pr.url, dest.branch, pr.commit
+            );
+            lease_commit = head.to_string();
+        }
+        other => bail!(not_approved(&pr, id, other)),
     }
     println!("Pull request {} is {state}", pr.url);
 
@@ -300,7 +327,7 @@ pub fn clean(store: &mut Store, cfg: &Value, keep_remote: bool, abandon: bool) -
                 println!("Remote branch {branch} on {shown} was already gone");
             }
             Some(0) if !listed.timed_out => {
-                let lease = format!("--force-with-lease={full_ref}:{}", pr.commit);
+                let lease = format!("--force-with-lease={full_ref}:{lease_commit}");
                 let refspec = format!(":{full_ref}");
                 let args = ["push", "--no-follow-tags", &lease, &at, &refspec];
                 let out = run(&git_prog, repo, &args)?;

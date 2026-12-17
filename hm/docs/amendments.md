@@ -1,6 +1,6 @@
 # Amendments at a stall: specification
 
-Status: draft for review, third revision. Nothing here is built yet.
+Status: draft for review, fourth revision. Nothing here is built yet.
 
 ## Summary
 
@@ -68,6 +68,14 @@ M5. **What it is given**, as fixed text put together by `hm`: the task
     run ends as `did not run`, saying so, and the planner is not called); the task-writing rules (G4 of `planner.md`); and the
     limits of a task (72 bytes for a title, 6144 bytes rendered).
 
+M5a. **An unsound approach.** Before the planner is called, `hm` reads the
+     last verdict of the stalled attempt. If it says the approach is
+     unsound, the run ends with the outcome `none` and the fixed reason
+     `the reviewer judged the approach unsound`, and the planner is not
+     called. This covers a task that stalled before that verdict had a
+     reason of its own. A stall with no verdict at all (the deadline
+     passed before a review) goes on to the planner.
+
 M6. **What it answers.** One JSON object with exactly one of:
 
     - `"task"`: an object with `title`, `why`, `change`, `limits`,
@@ -84,8 +92,8 @@ M6. **What it answers.** One JSON object with exactly one of:
     `plan.minutes` limits the run.
 
 M7. **The record.** One file per proposal key in the plan's folder,
-    written under another name and renamed. It holds the key, the four
-    things the key is made of, and one of:
+    written under another name and renamed. It holds the key, the five
+    things the key is made of (M2), and one of:
 
     | Outcome | Record holds | Exit |
     |---|---|---|
@@ -113,27 +121,41 @@ M9. `hm plan amend <plan id> <key> --approve`, which only a person runs,
     `--expect-destination`. A mismatch is refused in the form the other
     commands use, and nothing changes. It does two things, in this order:
 
-    1. In one transaction of the work database, after checking inside it
+    1. It makes a Git ref, `refs/hm/amend/<plan id>/<key>`, at the commit
+       of M2, so that commit cannot be lost if the branch moves or is
+       deleted.
+    2. In one transaction of the work database, after checking inside it
        that the proposal is current: an approval of the amended plan is
-       recorded; the task returns to `planned`, keeping its commits; an
-       amendment is recorded for the task, holding the proposal key, the
-       number of the stalled attempt, the commit of M2 and the hash of
-       the reworded task; and what `hm plan approve` does to wake a
-       supervisor is done.
-    2. It writes the amended bytes over the stored `plan.yaml`, under
+       recorded; the task returns to `planned`, keeping its commits; and
+       an amendment is recorded for the task as not yet installed,
+       holding the proposal key, the number of the stalled attempt, the
+       commit of M2, the hash of the reworded task, and the hashes of
+       the plan before and after.
+    3. It writes the amended bytes over the stored `plan.yaml`, under
        another name and renamed.
+    4. In a second transaction it marks the amendment as installed and
+       does what `hm plan approve` does to wake a supervisor. The wake
+       comes here, when the plan can run, and not in step 2.
 
-    The database serializes step 1, so of two approvals made against the
+    The database serializes step 2, so of two approvals made against the
     same plan one succeeds and the other finds its proposal stale; the
     supervisor then makes a new proposal for that task against the new
     plan.
 
-    A crash between the steps leaves an approval of bytes that are not
-    stored yet, so the plan does not verify and nothing of it starts.
-    Running the command again repairs it: when the task has a recorded
-    amendment with this proposal key and the stored `plan.yaml` is not
-    the amended bytes, the command does step 2 alone. When both are done
-    it changes nothing and says the task was already amended.
+    A crash after step 2 leaves an approval of bytes that are not stored
+    yet, so the plan does not verify and nothing of it starts. Running
+    the command again for an amendment that is recorded and not yet
+    installed repairs it, by what the stored `plan.yaml` is:
+
+    - the plan before: steps 3 and 4 are done;
+    - the plan after: step 4 is done;
+    - anything else: nothing is written and the command says the plan
+      was changed by something else.
+
+    For an amendment already marked installed the command writes nothing
+    and says the task was already amended, whatever the plan now holds.
+    A ref made in step 1 for an approval that then failed in step 2 is
+    removed.
 
 M9a. **Other approvals.** `hm plan approve` and `hm plan preview` today
      refuse a plan in which a started task differs from what any of its
@@ -158,7 +180,9 @@ M10a. **Where the next attempt starts.** The first attempt after an
       amendment starts from the commit recorded with it, as an attempt
       after `hm continue` starts from the stalled branch's tip, with the
       same start commit, stack parent and parent checks. If the branch
-      has moved since, the recorded commit is still the one used.
+      has moved since, the recorded commit is still the one used; the
+      ref of M9 keeps it. The ref is removed once that attempt's own
+      branch exists, or when the task is cancelled.
 
 M11. **The supervisor.** Between the two steps of M9 a supervisor sees a
      plan whose approval does not verify. In repository mode, while it
@@ -202,7 +226,7 @@ reason, which M1 relies on.
    and the proposal key and record (M2, M7).
 2. `hm plan amend`: the planner run (M4, M5) and `--preview` (M8).
 3. `--approve`, other approvals, starts and where the next attempt
-   starts (M9, M9a, M10, M10a).
+   starts (M5a, M9, M9a, M10, M10a).
 4. The supervisor starts runs; the queue reports them (M1, M3, M11,
    M12).
 5. The panel (M13), which a person tries in Herdr before it is merged.

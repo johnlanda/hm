@@ -263,7 +263,8 @@ pub(crate) fn clean_owed(run_dir: &Path, thread: &str, merged: bool) -> bool {
 /// The number of blocking task-scope issues in each review round of a thread,
 /// from the verdicts in its run database; `None` when they cannot be read. A
 /// round that sent feedback to the builder is a `review.feedback` message; the
-/// round that reached the cap is the verdict carried by the stall's `notice`.
+/// round that reached the cap, or found the approach unsound, is the verdict
+/// carried by the stall's `notice` (reason `review_issues` or `approach_unsound`).
 fn blocking_per_round(dir: &Path, thread: &str) -> Option<Vec<u32>> {
     let db = dir.join("run.db");
     if !db.is_file() {
@@ -273,7 +274,7 @@ fn blocking_per_round(dir: &Path, thread: &str) -> Option<Vec<u32>> {
     let mut stmt = conn
         .prepare(
             "SELECT body FROM messages WHERE thread_id = ?1
-               AND (kind = ?2 OR (kind = ?3 AND reason = ?4)) ORDER BY id",
+               AND (kind = ?2 OR (kind = ?3 AND reason IN (?4, ?5))) ORDER BY id",
         )
         .ok()?;
     let bodies = stmt
@@ -282,7 +283,8 @@ fn blocking_per_round(dir: &Path, thread: &str) -> Option<Vec<u32>> {
                 thread,
                 Kind::ReviewFeedback.as_str(),
                 Kind::Notice.as_str(),
-                crate::model::Reason::ReviewIssues.as_str()
+                crate::model::Reason::ReviewIssues.as_str(),
+                crate::model::Reason::ApproachUnsound.as_str()
             ],
             |r| r.get::<_, String>(0),
         )

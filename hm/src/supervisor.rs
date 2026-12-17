@@ -2188,7 +2188,7 @@ fn look(
 fn outcome_name(o: Outcome) -> &'static str {
     match o {
         Outcome::Approved => "approved",
-        Outcome::Stalled => "stalled",
+        Outcome::Stalled | Outcome::Unsound => "stalled",
     }
 }
 
@@ -2211,7 +2211,18 @@ fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
                 .ok_or_else(|| anyhow!("{} is approved with no commit", a.thread_id))?;
             Some((Outcome::Approved, Some(commit)))
         }
-        Phase::Stalled => Some((Outcome::Stalled, None)),
+        Phase::Stalled => {
+            let unsound = store.outstanding(&a.thread_id)?.is_some_and(|m| {
+                m.kind == crate::model::Kind::Notice
+                    && m.reason == crate::model::Reason::ApproachUnsound
+            });
+            let outcome = if unsound {
+                Outcome::Unsound
+            } else {
+                Outcome::Stalled
+            };
+            Some((outcome, None))
+        }
         Phase::Open | Phase::Gating => None,
     })
 }

@@ -83,9 +83,9 @@ USAGE
       destination, which is printed with the number of tasks.
 
   hm plan amend <plan id> <key> [--repo <path>]
-      Propose a rewording of a stalled task (one hm continue could take on):
-      the planner is shown the task and the reviewers' rounds and may reword
-      it. Writes one record in the plan's folder and changes no plan, task or
+      Propose a rewording of a stalled task (needs_person, reason
+      stalled): the planner is shown the task and the reviewers' rounds and
+      may reword it. Writes one record in the plan's folder and changes no plan, task or
       approval. Prints `proposal <proposal key>`, then `reworded <task>: <new
       title>` or `none: <reason>` and exits 0, or `did not run: <reason>` and
       exits 1. Exits 1 with a message, writing nothing, when the task is not

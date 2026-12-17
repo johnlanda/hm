@@ -841,7 +841,12 @@ fn a_continued_task_is_refused_and_writes_nothing() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = text(&o.stderr);
     assert!(e.contains("a is planned, not stalled"), "{e}");
-    assert!(amend_files(&fx).is_empty());
+    let any: Vec<String> = std::fs::read_dir(plan_dir(&fx))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("amend-"))
+        .collect();
+    assert!(any.is_empty(), "{any:?}");
     assert_eq!(c.calls(), 0);
 }
 

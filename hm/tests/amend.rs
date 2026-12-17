@@ -45,7 +45,43 @@ struct Fx {
     repo: PathBuf,
 }
 
+impl Drop for Fx {
+    fn drop(&mut self) {
+        // The planner's folders live under the run root of the repository.
+        if let Ok(root) = hm::supervisor::default_run_root(&self.repo) {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
 impl Fx {
+    /// `base` plus a file, `tip.txt`, that only the stalled tip has.
+    fn tree_with_tip_file(&self, base: &str) -> String {
+        let file = self.root.0.join("tip.txt");
+        std::fs::write(&file, "tip\n").unwrap();
+        let blob = git(&self.repo, &["hash-object", "-w", file.to_str().unwrap()]);
+        let index = self.root.0.join("tip-index");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["read-tree", base]);
+        run(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},tip.txt"),
+        ]);
+        run(&["write-tree"])
+    }
+
     /// A repository with the plan `p1` stored and approved.
     fn new() -> Fx {
         Fx::with_plan(PLAN)
@@ -130,7 +166,10 @@ impl Fx {
         assert_eq!(at.thread_id, "p1-a-1");
         work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None).unwrap();
         let tip = match branch {
-            Branch::Built => git(&self.repo, &["commit-tree", &tree, "-p", &x, "-m", "y"]),
+            Branch::Built => {
+                let tip_tree = self.tree_with_tip_file(&tree);
+                git(&self.repo, &["commit-tree", &tip_tree, "-p", &x, "-m", "y"])
+            }
             Branch::Unrelated | Branch::Missing => main,
         };
         if branch != Branch::Missing {
@@ -576,7 +615,9 @@ fn a_valid_rewording_is_recorded_and_nothing_else_changes() {
     assert!(prompt.contains("## How to write tasks"), "{prompt}");
     let cwd = c.read("cwd1");
     assert!(cwd.trim_end().ends_with("/source"), "{cwd}");
-    assert!(c.read("ls1").contains("a.txt"));
+    // `tip.txt` is only in the stalled tip, not in `main` or the start commit.
+    let ls = c.read("ls1");
+    assert!(ls.contains("a.txt") && ls.contains("tip.txt"), "{ls}");
     assert_eq!(c.calls(), 1);
 }
 

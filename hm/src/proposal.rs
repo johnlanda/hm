@@ -230,8 +230,8 @@ pub fn prompt(task: &plan::Task, rounds: &[Round], writing_tasks: &str) -> Strin
         }
     };
     let mut out = String::from(
-        "A task of an approved plan stalled: its builder and reviewer did not agree in the \
-         rounds allowed. Reword this one task so the work can go on. Answer one JSON object \
+        "A task of an approved plan stalled. Reword this one task so the work can go on. \
+         Answer one JSON object \
          with either `task`, the reworded task, or `none`, one line saying why no rewording \
          is proposed.\n\n",
     );

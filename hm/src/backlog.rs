@@ -141,6 +141,30 @@ pub struct Entry {
     pub note: Option<String>,
 }
 
+/// The entries as one JSON object, for `hm backlog list --json`.
+pub fn to_json(entries: &[Entry]) -> serde_json::Value {
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id,
+                "title": e.title,
+                "detail": e.detail,
+                "status": e.status.as_str(),
+                "severity": e.severity.as_str(),
+                "filed_by": e.filed_by.as_str(),
+                "created": e.created,
+                "source_run": e.source_run,
+                "source_key": e.source_key,
+                "commit": e.commit,
+                "closed": e.closed,
+                "note": e.note,
+            })
+        })
+        .collect();
+    serde_json::json!({"version": 1, "entries": rows})
+}
+
 pub struct Backlog {
     conn: Connection,
     path: PathBuf,

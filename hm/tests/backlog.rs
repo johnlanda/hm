@@ -164,6 +164,101 @@ fn close_records_status_time_and_note_and_errors_twice() {
     assert!(b.get(999).unwrap().is_none());
 }
 
+fn hm_backlog(repo: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_hm"))
+        .arg("backlog")
+        .args(args)
+        .arg("--repo")
+        .arg(repo)
+        .output()
+        .unwrap()
+}
+
+fn one_json_line(out: &std::process::Output) -> serde_json::Value {
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The directory, the repository, and the id filed for the serious entry.
+fn json_fixture(name: &str) -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new(name);
+    let r = repo(&dir);
+    let mut b = Backlog::open(&r).unwrap();
+    let mut minor = entry("minor", Severity::Minor, 1_797_000_000);
+    minor.filed_by = Filer::Person;
+    b.file(&minor).unwrap();
+    let mut serious = entry("serious", Severity::Serious, 1_797_000_005);
+    serious.detail = "why".into();
+    serious.source_run = Some("run".into());
+    serious.source_key = Some("key".into());
+    serious.commit = Some("abc".into());
+    let serious_id = b.file(&serious).unwrap();
+    let old = b
+        .file(&entry("old", Severity::Minor, 1_796_000_000))
+        .unwrap();
+    b.close(old, Closing::Dismissed, Some("nope"), 1_797_000_100)
+        .unwrap();
+    (dir, r, serious_id)
+}
+
+#[test]
+fn list_json_prints_open_entries_in_order() {
+    let (_d, r, serious_id) = json_fixture("backlog-json");
+    let v = one_json_line(&hm_backlog(&r, &["list", "--json"]));
+    assert_eq!(v["version"], 1);
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0],
+        serde_json::json!({"id": serious_id, "title": "serious", "detail": "why",
+            "status": "open", "severity": "serious", "filed_by": "reviewer",
+            "created": 1_797_000_005_i64, "source_run": "run", "source_key": "key",
+            "commit": "abc", "closed": null, "note": null})
+    );
+    assert_eq!(entries[1]["title"], "minor");
+    assert_eq!(entries[1]["filed_by"], "person");
+    assert!(entries[1]["source_run"].is_null());
+}
+
+#[test]
+fn list_all_json_includes_closed_entries() {
+    let (_d, r, _) = json_fixture("backlog-json-all");
+    let v = one_json_line(&hm_backlog(&r, &["list", "--all", "--json"]));
+    let want = Backlog::open(&r).unwrap().list(Filter::All).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    let got: Vec<i64> = entries.iter().map(|e| e["id"].as_i64().unwrap()).collect();
+    let want_ids: Vec<i64> = want.iter().map(|e| e.id).collect();
+    assert_eq!(got, want_ids);
+    let titles: Vec<&str> = entries
+        .iter()
+        .map(|e| e["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["serious", "old", "minor"]);
+    let closed = entries.iter().find(|e| e["title"] == "old").unwrap();
+    assert_eq!(closed["status"], "dismissed");
+    assert_eq!(closed["closed"], 1_797_000_100_i64);
+    assert_eq!(closed["note"], "nope");
+}
+
+#[test]
+fn list_json_on_an_empty_backlog() {
+    let dir = TempDir::new("backlog-json-empty");
+    let v = one_json_line(&hm_backlog(&repo(&dir), &["list", "--json"]));
+    assert_eq!(v, serde_json::json!({"version": 1, "entries": []}));
+}
+
+#[test]
+fn show_json_is_still_refused() {
+    let (_d, r, _) = json_fixture("backlog-show-json");
+    assert!(
+        !hm_backlog(&r, &["show", "--id", "1", "--json"])
+            .status
+            .success()
+    );
+}
+
 #[test]
 fn a_path_outside_a_repository_is_an_error() {
     let dir = TempDir::new("backlog-outside");

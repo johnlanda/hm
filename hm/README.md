@@ -207,7 +207,7 @@ Findings that are outside the task at hand are filed in a per-repository backlog
 
 | Command | What it does |
 | --- | --- |
-| `hm backlog list [--repo <dir>] [--all]` | One line per open entry: id, severity, who filed it, title (`--all` adds closed entries and a status column). Serious first, then oldest first. Prints "The backlog is empty." when there is nothing to show. |
+| `hm backlog list [--repo <path>] [--all] [--json]` | One line per open entry: id, severity, who filed it, title (`--all` adds closed entries and a status column). Serious first, then oldest first. Prints "The backlog is empty." when there is nothing to show. `--json` prints one JSON object with a version and every field of each entry. |
 | `hm backlog show --id <n> [--repo <dir>]` | Every field of one entry. |
 | `hm backlog add --title <text> [--detail <text>] [--severity serious\|minor] [--repo <dir>]` | File an entry as `person` (default severity `minor`); prints the new id. |
 | `hm backlog close --id <n> [--dismiss] [--note <text>] [--repo <dir>]` | Mark an entry `done`, or `dismissed` with `--dismiss`. Closing an unknown or already-closed entry is an error. |

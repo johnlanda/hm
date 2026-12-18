@@ -1569,3 +1569,100 @@ fn cancelling_an_amended_task_removes_the_ref() {
     assert_eq!(out, "Cancelled a of p1 (it was planned).\n");
     assert_eq!(refs(&fx), "");
 }
+
+// ---- check_in, state, stalled_keys ----
+
+fn check(fx: &Fx) -> proposal::Check {
+    proposal::check_in(&fx.db(), &fx.repo, "p1", "a").unwrap()
+}
+
+#[test]
+fn check_in_tells_branch_failures_from_other_reasons() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Missing);
+    match check(&fx) {
+        proposal::Check::Branch(l) => assert_eq!(l, "branch hm/p1-a-1 does not exist"),
+        c => panic!("{c:?}"),
+    }
+    let fx = Fx::new();
+    let (x, tip) = fx.stalled_attempt(Branch::Unrelated);
+    match check(&fx) {
+        proposal::Check::Branch(l) => {
+            assert_eq!(
+                l,
+                format!("hm/p1-a-1 is at {tip}, which is not built on {x}")
+            )
+        }
+        c => panic!("{c:?}"),
+    }
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Built);
+    let want = proposal::resolve(&fx.repo, "p1", "a").unwrap();
+    match check(&fx) {
+        proposal::Check::Eligible(s) => assert_eq!(s.key, want.key),
+        c => panic!("{c:?}"),
+    }
+    fx.db()
+        .execute("UPDATE tasks SET state = 'planned', reason = NULL", [])
+        .unwrap();
+    match check(&fx) {
+        proposal::Check::No(l) => assert_eq!(l, "a is planned, not stalled"),
+        c => panic!("{c:?}"),
+    }
+}
+
+#[test]
+fn state_follows_the_lock_and_the_record() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    assert_eq!(
+        proposal::state(&fx.repo, &s).unwrap(),
+        proposal::State::None
+    );
+    let lock = ProposalLock::take(&plan_dir(&fx), &s.key).unwrap();
+    assert_eq!(
+        proposal::state(&fx.repo, &s).unwrap(),
+        proposal::State::Running
+    );
+    drop(lock);
+    let wait = std::time::Instant::now();
+    while proposal::in_progress(&plan_dir(&fx), &s.key).unwrap() {
+        assert!(wait.elapsed().as_secs() < 10, "the lock was not released");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let amended_plan = amended_plan();
+    put_record(&fx, &s, amend::Outcome::Reworded { amended_plan });
+    assert_eq!(
+        proposal::state(&fx.repo, &s).unwrap(),
+        proposal::State::Ready {
+            key: s.key.clone(),
+            title: "Better title".into()
+        }
+    );
+    let reason = "r1".to_string();
+    put_record(&fx, &s, amend::Outcome::None { reason });
+    assert_eq!(
+        proposal::state(&fx.repo, &s).unwrap(),
+        proposal::State::Declined {
+            reason: "r1".into()
+        }
+    );
+    let reason = "r2".to_string();
+    put_record(&fx, &s, amend::Outcome::DidNotRun { reason });
+    assert_eq!(
+        proposal::state(&fx.repo, &s).unwrap(),
+        proposal::State::DidNotRun {
+            reason: "r2".into()
+        }
+    );
+}
+
+#[test]
+fn stalled_keys_lists_stalled_tasks() {
+    let fx = Fx::new();
+    assert!(proposal::stalled_keys(&fx.db(), "p1").unwrap().is_empty());
+    fx.stalled_attempt(Branch::Built);
+    assert_eq!(proposal::stalled_keys(&fx.db(), "p1").unwrap(), vec!["a"]);
+    hm::queue::cancel(&fx.repo, "p1", "a", &work::Expect::default()).unwrap();
+    assert!(proposal::stalled_keys(&fx.db(), "p1").unwrap().is_empty());
+}

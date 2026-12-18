@@ -49,7 +49,6 @@ pub fn resolve(repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
     resolve_in(&queue::open_read_only(&db)?, repo, plan_id, task)
 }
 
-/// `resolve`, reading the work database through `conn`.
 pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
     let (stored, plan_bytes) = plan::load_stored_bytes(plan_id, repo)?;
     if !stored.tasks.iter().any(|t| t.key == task) {

@@ -10,7 +10,6 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::engine::system_clock;
 use crate::{amendment, approval, git, plan, proposal, queue, work};
 
-/// What a confirmation expects; `None` is not checked.
 #[derive(Debug, Default, Clone)]
 pub struct Expected {
     pub proposal: Option<String>,
@@ -25,7 +24,6 @@ pub struct Done {
     pub approval: i64,
 }
 
-/// Approve the rewording of `task` (rule M9 steps 1 to 4).
 pub fn approve(repo: &Path, plan_id: &str, task: &str, e: &Expected) -> Result<Done> {
     let db = approval::db_path(repo)?;
     if db.is_file() && amendment::get(&queue::open_read_only(&db)?, plan_id, task)?.is_some() {
@@ -66,7 +64,6 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
             .find(|t| t.key == task)
             .ok_or_else(|| anyhow!("{plan_id} has no task {task}"))?,
     )?;
-
     let mut conn = approval::open(repo)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = proposal::resolve_in(&tx, repo, plan_id, task)?;
@@ -118,7 +115,6 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
     })
 }
 
-/// Delete the ref of the task, only when it has no amendment row.
 pub fn drop_unowned_ref(
     conn: &mut Connection,
     repo: &Path,

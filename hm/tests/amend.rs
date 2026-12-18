@@ -1103,7 +1103,6 @@ fn refs(fx: &Fx) -> String {
     git(&fx.repo, &["for-each-ref", "refs/hm/amend"])
 }
 
-/// The plan, approvals, task row, amendment table and refs, as text.
 fn snap(fx: &Fx) -> String {
     let sql = "SELECT COUNT(*), MAX(id) FROM approvals";
     let n: (i64, i64) = fx
@@ -1135,6 +1134,7 @@ fn a_full_approval_installs_the_rewording() {
         new.as_bytes()
     );
     let a = approval::latest(&fx.repo, "p1").unwrap().unwrap();
+    assert_eq!(a.id, done.approval);
     assert_eq!(
         a.plan_hash,
         hm::git::hash_bytes(&fx.repo, new.as_bytes()).unwrap()
@@ -1160,6 +1160,11 @@ fn a_full_approval_installs_the_rewording() {
     assert_eq!(m, want);
     assert_eq!(refat(&fx), s.commit);
     assert_eq!(wakes(&fx), w + 1);
+    let e = aa::approve(&fx.repo, "p1", "a", &none()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "a of p1 was already amended; nothing was written"
+    );
 }
 
 #[test]
@@ -1167,6 +1172,7 @@ fn a_wrong_expectation_is_refused_and_changes_nothing() {
     let fx = Fx::new();
     let (s, _) = reworded(&fx);
     let before = snap(&fx);
+    let w = wakes(&fx);
     let p = proposal::preview(&fx.repo, "p1", "a").unwrap();
     let bad = "0".repeat(40);
     let names = ["proposal", "plan", "config", "destination"];
@@ -1188,6 +1194,7 @@ fn a_wrong_expectation_is_refused_and_changes_nothing() {
             )
         );
         assert_eq!(snap(&fx), before);
+        assert_eq!(wakes(&fx), w);
     }
 }
 
@@ -1234,6 +1241,7 @@ fn no_record_and_a_none_record_are_refused() {
         format!("the proposal {} has no rewording: none: why", s.key)
     );
     assert_eq!(refs(&fx), "");
+    assert_eq!(hm::amendment::get(&fx.db(), "p1", "a").unwrap(), None);
 }
 
 #[test]

@@ -354,7 +354,6 @@ pub(crate) fn insert(
     Ok(())
 }
 
-/// Insert the row of `approval`, setting its id. The wake is not raised.
 pub(crate) fn insert_row(conn: &Connection, approval: &mut Approval) -> Result<()> {
     conn.execute(
         "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)

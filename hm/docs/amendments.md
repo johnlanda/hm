@@ -226,7 +226,10 @@ M12. `hm queue --json` adds to an eligible task a member `proposal` with
      `ready` (with the proposal key and the new title), `declined` (with
      the planner's reason) or `did not run` (with why). The task's
      `actions` gain `amend` only for `ready`. The text form adds one line
-     under the task saying the same.
+     under the task saying the same. The task's `needs_you` entry carries
+     the same `proposal`, lists `amend` first when it is `ready`, and has
+     the text `<key> of <plan> needs you: stalled; a rewording is ready`
+     or `...; a rewording is being written` when it is `ready` or `running`.
 
 M13. The panel shows that line under the task. For `amend` it shows a
      button "Reword…" beside Continue and Cancel. Its dialog draws what

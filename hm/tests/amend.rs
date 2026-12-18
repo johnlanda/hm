@@ -574,16 +574,14 @@ fn the_queue_shows_the_proposal_of_a_stalled_task() {
     assert_eq!(actions.last().map(String::as_str), Some("amend"));
     let text = fx.ok(&["queue"]);
     assert_eq!(line_after_task_a(&text), "    proposal: ready  New title");
-    // `amend` is the task's action only; the `needs_you` entry keeps its own.
-    let o = fx.hm(&["queue", "--json"]).output().unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let entry = v["needs_you"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|n| n["kind"] == "needs_person" && n["key"] == "a")
-        .unwrap();
-    assert_eq!(entry["actions"], json!(["cancel", "continue"]));
+    let entry = needs_entry(&fx);
+    assert_eq!(entry["actions"], json!(["amend", "cancel", "continue"]));
+    assert_eq!(
+        entry["text"],
+        "a of p1 needs you: stalled; a rewording is ready"
+    );
+    assert_eq!(entry["proposal"], p);
+    assert!(text.contains("  a of p1 needs you: stalled; a rewording is ready"));
 
     record_for(
         &fx,
@@ -597,6 +595,9 @@ fn the_queue_shows_the_proposal_of_a_stalled_task() {
         json!({"state": "declined", "reason": "nothing to change"})
     );
     assert!(!actions.contains(&"amend".to_string()));
+    let entry = needs_entry(&fx);
+    assert_eq!(entry["text"], "a of p1 needs you: stalled");
+    assert!(!entry["actions"].to_string().contains("amend"));
 
     record_for(
         &fx,
@@ -617,6 +618,25 @@ fn the_queue_shows_a_running_proposal() {
     let (p, actions) = queued(&fx);
     assert_eq!(p, json!({"state": "running"}));
     assert!(!actions.contains(&"amend".to_string()));
+    let entry = needs_entry(&fx);
+    assert_eq!(
+        entry["text"],
+        "a of p1 needs you: stalled; a rewording is being written"
+    );
+    assert!(!entry["actions"].to_string().contains("amend"));
+}
+
+/// The `needs_you` entry of task `a`, from `hm queue --json`.
+fn needs_entry(fx: &Fx) -> serde_json::Value {
+    let o = fx.hm(&["queue", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "needs_person" && n["key"] == "a")
+        .unwrap()
+        .clone()
 }
 
 #[test]

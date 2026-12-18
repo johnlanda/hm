@@ -601,11 +601,11 @@ impl Reviewer for CodexReviewer {
             .arg("--json")
             .arg(prompt)
             .current_dir(input.worktree);
-        let done = proc::run_watched(cmd, input.limit)?;
+        let events = out_file.with_extension("events.jsonl");
+        let done = proc::run_watched_to(cmd, input.limit, &events)?;
         if done.stopped {
             return Err(Stopped.into());
         }
-        let _ = fs::write(out_file.with_extension("events.jsonl"), &done.stdout);
         if done.timed_out {
             bail!(
                 "the reviewer did not finish within {}s",

@@ -562,6 +562,48 @@ fn hm_pr_and_hm_clean_between_runs_are_observed_and_a_cleaned_thread_stays_merge
 }
 
 #[test]
+fn the_reviewers_events_reach_its_log_file_while_codex_runs() {
+    let s = Setup::with_plan(&[("a", "")]);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/codex-exec-events.jsonl"
+    );
+    script(
+        &s.p("bin").join("codex"),
+        &format!(
+            "while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+             head -n 4 {fixture}\ntouch \"{d}/first4\"\nsleep 2\ntail -n +5 {fixture}\n\
+             printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}}' \
+             \"$(git rev-parse HEAD)\" > \"$out\"\n",
+            d = s.root.0.display()
+        ),
+    );
+    let mut w = s.spawn_work();
+    s.wait_until("codex did not print", || s.p("first4").exists());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let events = || {
+        let logs = s.run_dir("a").join("logs");
+        std::fs::read_dir(logs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".events.jsonl"))
+    };
+    let path = events().expect("no events file during the review");
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("verdict-round-1-")
+    );
+    let whole = std::fs::read_to_string(fixture).unwrap();
+    let first4: String = whole.split_inclusive('\n').take(4).collect();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first4);
+    assert!(w.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), whole);
+    assert_eq!(s.state("a"), "approved");
+}
+
+#[test]
 fn a_merge_seen_while_an_unrelated_thread_runs_starts_the_dependent_at_the_next_poll() {
     let s = Setup::with_plan(&[("a", ""), ("b", "a"), ("c", "")]);
     std::fs::write(s.p("hold-c"), "").unwrap();

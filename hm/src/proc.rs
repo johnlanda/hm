@@ -3,7 +3,8 @@
 //! A headless agent turn or a gate must never outlive the thread's deadline,
 //! so every child is killed when its limit passes.
 
-use std::io::{ErrorKind, Read};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,10 +61,19 @@ pub fn run_watched(cmd: Command, limit: Duration) -> Result<Finished> {
     run_stoppable(cmd, limit, stop.as_deref())
 }
 
+/// `run_watched`, also writing the child's stdout to `stdout_file` as it
+/// arrives. The file is created or truncated first; if that fails, no file is
+/// written. A failed write stops the writing only. Stderr is not written.
+pub fn run_watched_to(cmd: Command, limit: Duration, stdout_file: &Path) -> Result<Finished> {
+    let stop = stop_file();
+    let file = File::create(stdout_file).ok();
+    run_inner(cmd, limit, stop.as_deref(), false, file)
+}
+
 /// `run`, also killing the child when `stop` exists. The file is looked for
 /// every 50 ms.
 pub fn run_stoppable(cmd: Command, limit: Duration, stop: Option<&Path>) -> Result<Finished> {
-    run_inner(cmd, limit, stop, false)
+    run_inner(cmd, limit, stop, false, None)
 }
 
 /// `run`, with the child in its own process group; at the limit the whole
@@ -71,7 +81,7 @@ pub fn run_stoppable(cmd: Command, limit: Duration, stop: Option<&Path>) -> Resu
 /// process the child started does not outlive the call. A process that leaves
 /// the group on purpose is not chased.
 pub fn run_group(cmd: Command, limit: Duration) -> Result<Finished> {
-    run_inner(cmd, limit, None, true)
+    run_inner(cmd, limit, None, true, None)
 }
 
 fn run_inner(
@@ -79,6 +89,7 @@ fn run_inner(
     limit: Duration,
     stop: Option<&Path>,
     group: bool,
+    out_file: Option<File>,
 ) -> Result<Finished> {
     if group {
         cmd.process_group(0);
@@ -94,8 +105,8 @@ fn run_inner(
     // Drain both pipes on their own threads so a chatty child cannot block.
     let out = child.stdout.take().expect("stdout was piped");
     let err = child.stderr.take().expect("stderr was piped");
-    let out_reader = Reader::spawn(out);
-    let err_reader = Reader::spawn(err);
+    let out_reader = Reader::spawn(out, out_file);
+    let err_reader = Reader::spawn(err, None);
 
     let started = Instant::now();
     let mut timed_out = false;
@@ -144,7 +155,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn spawn<R: Read + Send + 'static>(mut pipe: R) -> Reader {
+    fn spawn<R: Read + Send + 'static>(mut pipe: R, mut file: Option<File>) -> Reader {
         let buf = Arc::new(Mutex::new(Some(Vec::new())));
         let (tx, done) = mpsc::channel();
         let shared = Arc::clone(&buf);
@@ -162,6 +173,13 @@ impl Reader {
                             shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                         {
                             bytes.extend_from_slice(&chunk[..n]);
+                            // Written under the same lock, so the file never
+                            // holds bytes the buffer does not.
+                            if let Some(f) = file.as_mut()
+                                && f.write_all(&chunk[..n]).is_err()
+                            {
+                                file = None;
+                            }
                         }
                     }
                 }
@@ -305,6 +323,33 @@ mod tests {
             let _ = Command::new("kill").args(["-KILL", &pid]).status();
         }
         assert!(gone, "pid {pid} still exists");
+    }
+
+    #[test]
+    fn run_watched_to_writes_output_as_it_arrives() {
+        let dir = std::env::temp_dir().join(format!("hm-proc-to-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.jsonl");
+        let seen = file.clone();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            std::fs::read_to_string(seen).unwrap()
+        });
+        let cmd = sh("echo a; sleep 2; echo b");
+        let done = run_watched_to(cmd, Duration::from_secs(10), &file).unwrap();
+        assert_eq!(reader.join().unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+        assert_eq!(done.stdout, "a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_watched_to_runs_the_child_when_the_file_cannot_be_created() {
+        let file = Path::new("/nonexistent-hm-dir/out.jsonl");
+        let done = run_watched_to(sh("echo hi"), Duration::from_secs(10), file).unwrap();
+        assert!(done.success());
+        assert_eq!(done.stdout, "hi\n");
+        assert!(!file.exists());
     }
 
     #[test]

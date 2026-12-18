@@ -1792,3 +1792,49 @@ fn stalled_keys_lists_stalled_tasks() {
     hm::queue::cancel(&fx.repo, "p1", "a", &work::Expect::default()).unwrap();
     assert!(proposal::stalled_keys(&fx.db(), "p1").unwrap().is_empty());
 }
+
+// ---- the queue says a supervisor is needed ----
+
+fn supervisor_needed(fx: &Fx) -> bool {
+    let v: serde_json::Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    v["supervisor_needed"].as_bool().unwrap()
+}
+
+#[test]
+fn an_eligible_task_without_a_record_needs_a_supervisor() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    assert!(supervisor_needed(&fx));
+
+    let record = amend::Record {
+        version: 1,
+        key: s.key.clone(),
+        plan: "p1".into(),
+        approval: s.approval,
+        task: "a".into(),
+        attempt: s.attempt,
+        commit: s.commit.clone(),
+        made_at: 0,
+        outcome: amend::Outcome::None {
+            reason: "a person must decide".into(),
+        },
+    };
+    amend::write_record(&plan_dir(&fx), &record).unwrap();
+    assert!(!supervisor_needed(&fx));
+
+    // The branch moves to a new commit built on the start commit: a new key.
+    let tree = git(&fx.repo, &["rev-parse", "main^{tree}"]);
+    let next = git(
+        &fx.repo,
+        &["commit-tree", &tree, "-p", &s.start_commit, "-m", "z"],
+    );
+    git(&fx.repo, &["branch", "-f", "hm/p1-a-1", &next]);
+    assert!(supervisor_needed(&fx));
+}
+
+#[test]
+fn a_task_whose_branch_is_missing_needs_no_supervisor() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Missing);
+    assert!(!supervisor_needed(&fx));
+}

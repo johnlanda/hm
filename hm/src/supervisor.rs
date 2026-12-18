@@ -1400,8 +1400,22 @@ impl Supervisor {
     /// something stays up, and so does what `needs::work_remains` finds for
     /// the served plans that are not halted.
     fn stays_up(&self) -> Result<bool> {
-        if self.one.is_some() {
-            return self.pr_may_merge();
+        if let Some(id) = &self.one {
+            if self.pr_may_merge()? {
+                return Ok(true);
+            }
+            let served: Vec<(String, plan::Plan)> = plan::load_stored(id, &self.repo)
+                .ok()
+                .filter(|_| !self.is_halted(id))
+                .map(|p| (id.clone(), p))
+                .into_iter()
+                .collect();
+            return Ok(needs::proposal_owed(
+                &self.conn,
+                &self.repo,
+                &served,
+                &BTreeSet::new(),
+            ));
         }
         if self.started {
             return Ok(true);
@@ -1417,7 +1431,8 @@ impl Supervisor {
         let owed = needs::owed_cleans(&self.conn, &served, &crate::queue::clean_owed)?;
         // Only looked at when a task's readiness is asked for.
         let stack = config::load(&self.repo).map(|c| c.is_some_and(|c| c.work.stack));
-        needs::work_remains(&self.conn, &served, &stack, &owed)
+        let skip = BTreeSet::new();
+        needs::work_remains(&self.conn, &self.repo, &served, &stack, &owed, &skip)
     }
 
     /// Whether a task of a served plan is `approved`, `pushing`, `pr_open` or

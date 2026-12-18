@@ -67,13 +67,13 @@ pub fn run_watched(cmd: Command, limit: Duration) -> Result<Finished> {
 pub fn run_watched_to(cmd: Command, limit: Duration, stdout_file: &Path) -> Result<Finished> {
     let stop = stop_file();
     let file = File::create(stdout_file).ok();
-    run_inner(cmd, limit, stop.as_deref(), false, file)
+    run_inner_to(cmd, limit, stop.as_deref(), false, file)
 }
 
 /// `run`, also killing the child when `stop` exists. The file is looked for
 /// every 50 ms.
 pub fn run_stoppable(cmd: Command, limit: Duration, stop: Option<&Path>) -> Result<Finished> {
-    run_inner(cmd, limit, stop, false, None)
+    run_inner(cmd, limit, stop, false)
 }
 
 /// `run`, with the child in its own process group; at the limit the whole
@@ -81,10 +81,14 @@ pub fn run_stoppable(cmd: Command, limit: Duration, stop: Option<&Path>) -> Resu
 /// process the child started does not outlive the call. A process that leaves
 /// the group on purpose is not chased.
 pub fn run_group(cmd: Command, limit: Duration) -> Result<Finished> {
-    run_inner(cmd, limit, None, true, None)
+    run_inner(cmd, limit, None, true)
 }
 
-fn run_inner(
+fn run_inner(cmd: Command, limit: Duration, stop: Option<&Path>, group: bool) -> Result<Finished> {
+    run_inner_to(cmd, limit, stop, group, None)
+}
+
+fn run_inner_to(
     mut cmd: Command,
     limit: Duration,
     stop: Option<&Path>,

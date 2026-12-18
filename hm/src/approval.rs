@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Publish};
 use crate::engine::system_clock;
-use crate::{backlog, git, plan, work};
+use crate::{amendment, backlog, git, plan, work};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS approvals (
@@ -128,7 +128,7 @@ pub fn db_path(repo: &Path) -> Result<PathBuf> {
 
 /// The work database with every table in it: approvals, tasks and attempts.
 pub fn open(repo: &Path) -> Result<Connection> {
-    let schema = format!("{SCHEMA}{}", work::SCHEMA);
+    let schema = format!("{SCHEMA}{}{}", work::SCHEMA, amendment::SCHEMA);
     let mut conn = backlog::open_database(&db_path(repo)?, Duration::from_secs(10), &schema)?;
     work::migrate(&mut conn)?;
     Ok(conn)

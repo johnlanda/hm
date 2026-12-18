@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod amend;
+pub mod amendment;
 pub mod approval;
 pub mod backlog;
 pub mod clean;

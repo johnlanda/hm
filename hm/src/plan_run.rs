@@ -1,0 +1,393 @@
+//! The folder that records one planner run: its goal, a log, a lock held
+//! while it runs, and its outcome.
+//!
+//! ```text
+//! <run root>/plan-runs/<id>/
+//!   goal.md  log  lock  run.json  outcome.json  dismissed
+//! ```
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Stored { plan: String },
+    Questions(Vec<String>),
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Running,
+    Ended(Ended),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub goal_first_line: String,
+    pub goal: String,
+    pub started_at: i64,
+    pub state: State,
+    pub dismissed: bool,
+}
+
+/// A run in progress. The lock is held for as long as this exists.
+#[derive(Debug)]
+pub struct PlanRun {
+    id: String,
+    dir: PathBuf,
+    _lock: File,
+}
+
+/// Whether `s` has the form of an id that `create` makes:
+/// `run-<digits>-<digits>`. Every id from a command line is checked with this.
+pub fn is_run_id(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    s.strip_prefix("run-")
+        .and_then(|r| r.split_once('-'))
+        .is_some_and(|(a, b)| digits(a) && digits(b))
+}
+
+fn runs_dir(run_root: &Path) -> PathBuf {
+    run_root.join("plan-runs")
+}
+
+fn run_dir(run_root: &Path, id: &str) -> Result<PathBuf> {
+    if !is_run_id(id) {
+        bail!("{id} is not a planner run id");
+    }
+    Ok(runs_dir(run_root).join(id))
+}
+
+pub fn create(run_root: &Path, goal: &[u8]) -> Result<String> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let id = format!("run-{secs}-{}", std::process::id());
+    let runs = runs_dir(run_root);
+    fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
+    let dir = runs.join(&id);
+    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    fs::write(dir.join("goal.md"), goal).context("cannot write goal.md")?;
+    File::create_new(dir.join("log")).context("cannot create the log")?;
+    Ok(id)
+}
+
+/// Write `name` in `dir` under a temporary name and rename it into place.
+fn write_atomic(dir: &Path, name: &str, value: &Value) -> Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    f.write_all(value.to_string().as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(name)).with_context(|| format!("cannot write {name}"))
+}
+
+/// Whether the lock of a run folder is held by a process.
+fn locked(dir: &Path) -> Result<bool> {
+    let path = dir.join("lock");
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+pub fn begin(run_root: &Path, id: &str) -> Result<PlanRun> {
+    let dir = run_dir(run_root, id)?;
+    if !dir.is_dir() {
+        bail!("no planner run {id}");
+    }
+    let path = dir.join("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => bail!("the planner run {id} is already running"),
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("cannot lock {}", path.display()));
+        }
+    }
+    if dir.join("run.json").exists() {
+        bail!("the planner run {id} has already begun");
+    }
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    write_atomic(
+        &dir,
+        "run.json",
+        &json!({"version": 1, "id": id, "started_at": secs}),
+    )?;
+    Ok(PlanRun {
+        id: id.to_string(),
+        dir,
+        _lock: lock,
+    })
+}
+
+impl PlanRun {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.dir.join("log")
+    }
+
+    pub fn finish(&self, ended: &Ended) -> Result<()> {
+        let value = match ended {
+            Ended::Stored { plan } => json!({"version": 1, "state": "stored", "plan": plan}),
+            Ended::Questions(q) => json!({"version": 1, "state": "questions", "questions": q}),
+            Ended::Failed { reason } => json!({"version": 1, "state": "failed", "reason": reason}),
+        };
+        write_atomic(&self.dir, "outcome.json", &value)
+    }
+}
+
+fn read_outcome(dir: &Path) -> Ended {
+    let failed = |reason: &str| Ended::Failed {
+        reason: reason.to_string(),
+    };
+    let bytes = match fs::read(dir.join("outcome.json")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return failed("the run ended without an outcome");
+        }
+        Err(_) => return failed("the outcome cannot be read"),
+    };
+    parse_outcome(&bytes).unwrap_or_else(|| failed("the outcome cannot be read"))
+}
+
+fn parse_outcome(bytes: &[u8]) -> Option<Ended> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let text = |k: &str| v.get(k)?.as_str().map(str::to_string);
+    match v.get("state")?.as_str()? {
+        "stored" => Some(Ended::Stored {
+            plan: text("plan")?,
+        }),
+        "failed" => Some(Ended::Failed {
+            reason: text("reason")?,
+        }),
+        "questions" => v
+            .get("questions")?
+            .as_array()?
+            .iter()
+            .map(|q| q.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .map(Ended::Questions),
+        _ => None,
+    }
+}
+
+fn read_started_at(dir: &Path) -> Option<i64> {
+    let v: Value = serde_json::from_slice(&fs::read(dir.join("run.json")).ok()?).ok()?;
+    v.get("started_at")?.as_i64()
+}
+
+pub fn list(run_root: &Path) -> Result<Vec<Listed>> {
+    let runs = runs_dir(run_root);
+    let entries = match fs::read_dir(&runs) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", runs.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let dir = entry.path();
+        if !is_run_id(&id) {
+            continue;
+        }
+        let Some(started_at) = read_started_at(&dir) else {
+            continue;
+        };
+        let goal = String::from_utf8_lossy(&fs::read(dir.join("goal.md")).unwrap_or_default())
+            .into_owned();
+        let first = goal.split('\n').next().unwrap_or("");
+        let goal_first_line = first.strip_suffix('\r').unwrap_or(first).to_string();
+        let state = if locked(&dir)? {
+            State::Running
+        } else {
+            State::Ended(read_outcome(&dir))
+        };
+        out.push(Listed {
+            dismissed: dir.join("dismissed").exists(),
+            id,
+            goal_first_line,
+            goal,
+            started_at,
+            state,
+        });
+    }
+    out.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    Ok(out)
+}
+
+pub fn dismiss(run_root: &Path, id: &str) -> Result<()> {
+    let dir = run_dir(run_root, id)?;
+    if !dir.join("run.json").is_file() {
+        bail!("no planner run {id}");
+    }
+    if locked(&dir)? {
+        bail!("the planner run {id} is still running");
+    }
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("dismissed"))
+        .context("cannot write dismissed")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hm-run-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn id_form() {
+        assert!(is_run_id("run-1-2"));
+        for bad in [
+            "",
+            "run-",
+            "run-1-",
+            "run--2",
+            "run-1-2-3",
+            "../run-1-2",
+            "run-1/2",
+            "..",
+        ] {
+            assert!(!is_run_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn begin_lists_running_then_failed() {
+        let r = root("begin");
+        let id = create(&r, b"goal").unwrap();
+        assert!(is_run_id(&id));
+        let run = begin(&r, &id).unwrap();
+        assert_eq!(run.id(), id);
+        let json = fs::read_to_string(r.join("plan-runs").join(&id).join("run.json")).unwrap();
+        assert!(json.contains(&id));
+        assert!(begin(&r, &id).is_err());
+        assert_eq!(list(&r).unwrap()[0].state, State::Running);
+        assert_eq!(fs::read(run.log_path()).unwrap(), b"");
+        drop(run);
+        assert_eq!(
+            list(&r).unwrap()[0].state,
+            State::Ended(Ended::Failed {
+                reason: "the run ended without an outcome".into()
+            })
+        );
+        assert!(begin(&r, &id).is_err());
+    }
+
+    #[test]
+    fn create_twice_in_a_second_is_refused() {
+        let r = root("twice");
+        create(&r, b"a").unwrap();
+        assert!(create(&r, b"b").is_err());
+    }
+
+    #[test]
+    fn outcomes_round_trip() {
+        for ended in [
+            Ended::Stored { plan: "p3".into() },
+            Ended::Questions(vec!["why?".into(), "when?".into()]),
+            Ended::Failed {
+                reason: "no".into(),
+            },
+        ] {
+            let r = root("outcome");
+            let id = create(&r, b"g").unwrap();
+            let run = begin(&r, &id).unwrap();
+            run.finish(&ended).unwrap();
+            drop(run);
+            assert_eq!(list(&r).unwrap()[0].state, State::Ended(ended));
+        }
+    }
+
+    #[test]
+    fn unreadable_outcome_and_unlisted_folders() {
+        let r = root("unlisted");
+        assert!(list(&r).unwrap().is_empty());
+        let id = create(&r, b"g").unwrap();
+        assert!(list(&r).unwrap().is_empty());
+        let run = begin(&r, &id).unwrap();
+        fs::write(r.join("plan-runs").join(&id).join("outcome.json"), b"{").unwrap();
+        drop(run);
+        assert_eq!(
+            list(&r).unwrap()[0].state,
+            State::Ended(Ended::Failed {
+                reason: "the outcome cannot be read".into()
+            })
+        );
+        let bad = r.join("plan-runs").join("run-1-1");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("run.json"), b"nope").unwrap();
+        assert_eq!(list(&r).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn goal_first_line_drops_carriage_return() {
+        let r = root("goal");
+        let id = create(&r, b"a\r\nb").unwrap();
+        drop(begin(&r, &id).unwrap());
+        let l = &list(&r).unwrap()[0];
+        assert_eq!(l.goal_first_line, "a");
+        assert_eq!(l.goal, "a\r\nb");
+    }
+
+    #[test]
+    fn dismiss_rules() {
+        let r = root("dismiss");
+        let id = create(&r, b"g").unwrap();
+        let e = dismiss(&r, &id).unwrap_err().to_string();
+        assert!(e.contains("no planner run"));
+        let run = begin(&r, &id).unwrap();
+        let e = dismiss(&r, &id).unwrap_err().to_string();
+        assert!(e.contains("still running"));
+        drop(run);
+        dismiss(&r, &id).unwrap();
+        dismiss(&r, &id).unwrap();
+        assert!(list(&r).unwrap()[0].dismissed);
+        let e = dismiss(&r, "../x").unwrap_err().to_string();
+        assert_eq!(e, "../x is not a planner run id");
+    }
+
+    #[test]
+    fn bad_ids_create_nothing() {
+        let r = root("bad");
+        fs::create_dir_all(r.join("plan-runs")).unwrap();
+        for id in ["x/../../outer", "..", "/abs", "run-1-2/.."] {
+            assert!(begin(&r, id).is_err(), "{id}");
+        }
+        assert_eq!(fs::read_dir(r.join("plan-runs")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&r).unwrap().count(), 1);
+    }
+}

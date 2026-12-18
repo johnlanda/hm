@@ -271,6 +271,7 @@ G20. `hm hook pre-tool --repo <dir>` is run by Claude Code before every
      | `hm queue --repo <repo>`, optionally `--json` |
      | `hm work --repo <repo>`, optionally `--watch` |
      | `hm status --run-dir <run>` |
+     | `hm peek --run-dir <run>` |
      | `hm notice --run-dir <run>` |
      | `hm pr --run-dir <run> --dry-run`, optionally `--json` |
      | `hm backlog list --repo <repo>` |

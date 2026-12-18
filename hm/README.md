@@ -262,6 +262,7 @@ Run state lives in `~/.hm-runs/<id>` unless `--run-dir` says otherwise: `run.db`
 | `hm queue --repo <repo>`, optionally `--json` last |
 | `hm work --repo <repo>`, optionally `--watch` last |
 | `hm status --run-dir <run>` |
+| `hm peek --run-dir <run>` |
 | `hm notice --run-dir <run>` |
 | `hm pr --run-dir <run> --dry-run`, optionally `--json` last |
 | `hm backlog list --repo <repo>` |

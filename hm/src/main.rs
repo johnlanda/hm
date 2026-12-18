@@ -46,8 +46,12 @@ USAGE
       ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
       replace a different panel unless --force is given.
 
-  hm plan --goal <file> [--repo <path>]
-  hm plan --goal-text <text> [--repo <path>]
+  hm plan --goal <file> [--repo <path>] [--wait]
+  hm plan --goal-text <text> [--repo <path>] [--wait]
+      The run is detached by default: the command starts it, prints the run
+      id at once and exits 0. The outcome is recorded under plan-runs/ in
+      the run root. With --wait the command waits and behaves as follows:
+      prints and exits as before (0 stored, 2 questions, 1 failure).
       Give one goal (at most 8192 bytes of UTF-8 Markdown, with at most one
       `Backlog: 21, 24` line naming open backlog entries) to the planner. It
       fetches the `publish` branch, reads that one commit and stores the plan
@@ -60,6 +64,7 @@ USAGE
       Questions are printed one per line and exit 2; a refusal, a failure,
       a timeout or three rejected answers print a reason and exit 1, and
       store nothing. Nothing is approved and nothing starts.
+      `hm plan run <id>` is started by `hm plan` itself and is not for people.
 
   hm plan check  <file> [--repo <path>]
   hm plan import <file> [--repo <path>]
@@ -467,18 +472,45 @@ fn real_main() -> Result<ExitCode> {
             }
         });
     }
+    if command == "plan" && args.peek().is_some_and(|a| a == "run") {
+        const RUN_USAGE: &str = "usage: hm plan run <id> [--repo <path>]";
+        args.next();
+        let id = args
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .ok_or_else(|| anyhow!(RUN_USAGE))?;
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm plan run`; {RUN_USAGE}");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let run_root = hm::supervisor::default_run_root(&repo)?;
+        let run = hm::plan_run::begin(&run_root, &id)?;
+        let goal_path = run_root.join("plan-runs").join(&id).join("goal.md");
+        let bytes = fs::read(&goal_path).with_context(|| format!("cannot read {goal_path:?}"))?;
+        let code = hm::goal_run::execute(
+            &repo,
+            &run,
+            &bytes,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            None,
+        );
+        return Ok(ExitCode::from(code));
+    }
     if command == "plan"
         && args
             .peek()
             .is_some_and(|a| a.to_string_lossy().starts_with("--"))
     {
-        const GOAL_USAGE: &str = "usage: hm plan --goal <file> [--repo <path>] or \
-             hm plan --goal-text <text> [--repo <path>]";
+        const GOAL_USAGE: &str = "usage: hm plan --goal <file> [--repo <path>] [--wait] or \
+             hm plan --goal-text <text> [--repo <path>] [--wait]";
         let (opts, raw) = parse_os_options(args)?;
         require_utf8(&raw, &["repo", "goal"])?;
         if let Some(name) = opts
             .keys()
-            .find(|n| !matches!(n.as_str(), "goal" | "goal-text" | "repo"))
+            .find(|n| !matches!(n.as_str(), "goal" | "goal-text" | "repo" | "wait"))
         {
             bail!("--{name} is not an option of `hm plan`; {GOAL_USAGE}");
         }
@@ -491,6 +523,9 @@ fn real_main() -> Result<ExitCode> {
         hm::goal::read(&bytes).map_err(|e| anyhow!(e))?;
         let run_root = hm::supervisor::default_run_root(&repo)?;
         let id = hm::plan_run::create(&run_root, &bytes)?;
+        if !opts.contains_key("wait") {
+            return detach_plan_run(&repo, &run_root, &id);
+        }
         let run = hm::plan_run::begin(&run_root, &id)?;
         let log = || {
             fs::OpenOptions::new()
@@ -835,6 +870,41 @@ fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, Ra
     parse_os_options_for(args, false)
 }
 
+/// Start `hm plan run <id>` as a detached child and return once its run.json
+/// exists, printing the id. A child that exits first, or takes over 10 s,
+/// leaves its folder in place.
+fn detach_plan_run(repo: &Path, run_root: &Path, id: &str) -> Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    let dir = run_root.join("plan-runs").join(id);
+    let log = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("log"))
+        .context("cannot open the run's log")?;
+    let exe = std::env::current_exe().context("cannot find the hm executable")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["plan", "run", id]).arg("--repo").arg(repo);
+    hm::git::clear_repo_env(&mut cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("cannot start {}", exe.display()))?;
+    for _ in 0..400 {
+        if dir.join("run.json").exists() {
+            println!("{id}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    eprintln!("hm: the planner run {id} did not start");
+    Ok(ExitCode::FAILURE)
+}
+
 /// `allow_amend` is true only for `hm plan amend`; every other command
 /// refuses `--preview` and `--approve` before it does anything.
 fn parse_os_options_for(
@@ -862,6 +932,7 @@ fn parse_os_options_for(
                 | "json"
                 | "keep-remote"
                 | "preview"
+                | "wait"
                 | "watch"
         ) {
             opts.insert(name.to_string(), "true".to_string());
@@ -904,6 +975,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "json"
                 | "keep-remote"
                 | "preview"
+                | "wait"
                 | "watch"
         ) {
             i += 1;

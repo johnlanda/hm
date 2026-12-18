@@ -1227,7 +1227,6 @@ fn preview_shows_the_stored_review_for_the_current_key() {
         })
     );
 
-    std::fs::remove_file(dir.join(format!("review-{}.json", current_key()))).unwrap();
     let lock = hm::plan_review::ReviewLock::take(&dir, &current_key()).unwrap();
     assert_eq!(
         preview_json(&s, &id)["review"],

@@ -217,7 +217,8 @@ G18. **Preview.** `hm plan preview <id>` adds three members to its JSON.
        read), `open` (true, false or null) and `tasks` (the keys of the
        tasks that name it, possibly none; a hand-written plan may name one
        entry in two tasks).
-     - `review`: `{"state": "none"}` when no record has the current key;
+     - `review`: `{"state": "none"}` when neither a record nor the file
+       `review-<key>.lock` exists for the current key;
        `{"state": "running"}` while a review holds `review-<key>.lock`;
        `{"state": "did not run", "reason": ...}` for such a record, when
        the record with that key or the lock cannot be read, or, with the

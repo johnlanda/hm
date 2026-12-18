@@ -262,15 +262,16 @@ export default class Hm extends View {
   }
 
   planBlock(t, plan) {
+    const status = `${plan.halted ?? "approved"}${plan.review === "running" ? " · review running" : ""}`;
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(12).text_color(plan.halted ? t.blocked : t.muted)
-        .child(`${plan.halted ?? "approved"}${plan.review === "running" ? " · review running" : ""}`));
+        .child(status));
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
       return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
         .child(div().child(plan.id))
-        .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
+        .child(div().text_color(plan.halted ? t.blocked : t.dim).child(status))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
     if ((plan.actions ?? []).includes("approve")) {

@@ -21,7 +21,9 @@ use crate::model::Kind;
 use crate::needs;
 use crate::notes::task_issues;
 use crate::plan;
+use crate::plan_run;
 use crate::proposal;
+use crate::supervisor;
 use crate::work::{self, TaskRow};
 use crate::{approval, git};
 
@@ -172,6 +174,50 @@ pub struct Queue {
     pub supervisor_waiting: bool,
     pub supervisor_needed: bool,
     pub plans: Vec<QueuedPlan>,
+    /// Planner runs in progress, or ended with questions or a failure and not
+    /// dismissed, read from the default run root.
+    pub planning: Vec<plan_run::Listed>,
+}
+
+/// The planner runs `hm queue` shows; none when the default run root cannot be
+/// found or the list fails.
+fn planning(repo: &Path) -> Vec<plan_run::Listed> {
+    let Ok(root) = supervisor::default_run_root(repo) else {
+        return Vec::new();
+    };
+    let mut runs = plan_run::list(&root).unwrap_or_default();
+    runs.retain(|r| match &r.state {
+        plan_run::State::Running => true,
+        plan_run::State::Ended(plan_run::Ended::Stored { .. }) => false,
+        plan_run::State::Ended(_) => !r.dismissed,
+    });
+    runs
+}
+
+fn planning_json(r: &plan_run::Listed) -> Value {
+    let mut v = json!({
+        "id": r.id,
+        "goal": r.goal_first_line,
+        "goal_text": r.goal,
+        "started_at": r.started_at,
+        "actions": [],
+    });
+    match &r.state {
+        plan_run::State::Running => v["state"] = json!("running"),
+        plan_run::State::Ended(plan_run::Ended::Questions(q)) => {
+            v["state"] = json!("questions");
+            v["questions"] = json!(q);
+            v["actions"] = json!(["dismiss"]);
+        }
+        plan_run::State::Ended(plan_run::Ended::Failed { reason }) => {
+            v["state"] = json!("failed");
+            v["reason"] = json!(reason);
+            v["actions"] = json!(["dismiss"]);
+        }
+        // Stored runs are not listed.
+        plan_run::State::Ended(plan_run::Ended::Stored { .. }) => v["state"] = json!("stored"),
+    }
+    v
 }
 
 /// A database opened without writing to it. SQLite may create `-wal` and
@@ -585,6 +631,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
         supervisor,
         supervisor_waiting,
         plans,
+        planning: planning(repo),
     })
 }
 
@@ -1208,6 +1255,7 @@ pub fn to_json(q: &Queue) -> Value {
             }
             v
         }).collect::<Vec<_>>(),
+        "planning": q.planning.iter().map(planning_json).collect::<Vec<_>>(),
         "plans": q.plans.iter().map(|p| json!({
             "id": p.id,
             "actions": p.actions,
@@ -1290,6 +1338,30 @@ pub fn to_text(q: &Queue) -> String {
         Some(_) => out.push_str("supervisor: repository\n"),
         None if q.supervisor_needed => out.push_str("supervisor needed: run hm work --watch\n"),
         None => {}
+    }
+    if !q.planning.is_empty() {
+        let one = crate::notes::one_line;
+        out.push_str("Planning:\n");
+        for r in &q.planning {
+            let (state, details) = match &r.state {
+                plan_run::State::Running => ("running", Vec::new()),
+                plan_run::State::Ended(plan_run::Ended::Questions(q)) => {
+                    ("questions", q.iter().map(|s| one(s)).collect())
+                }
+                plan_run::State::Ended(plan_run::Ended::Failed { reason }) => {
+                    ("failed", vec![one(reason)])
+                }
+                plan_run::State::Ended(plan_run::Ended::Stored { .. }) => ("stored", Vec::new()),
+            };
+            out.push_str(&format!(
+                "  {}  {state}  {}\n",
+                r.id,
+                one(&r.goal_first_line)
+            ));
+            for d in details {
+                out.push_str(&format!("    {d}\n"));
+            }
+        }
     }
     if q.plans.is_empty() {
         out.push_str("No plans.\n");
@@ -1541,7 +1613,112 @@ mod tests {
             to_json(&q),
             json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
                    "supervisor_waiting": false, "supervisor_needed": false,
-                   "needs_you": [], "ready": [], "plans": []})
+                   "needs_you": [], "ready": [], "planning": [], "plans": []})
         );
+    }
+
+    fn listed(id: &str, state: plan_run::State) -> plan_run::Listed {
+        plan_run::Listed {
+            id: id.into(),
+            goal_first_line: format!("goal {id}"),
+            goal: format!("goal {id}\nmore"),
+            started_at: 7,
+            state,
+            dismissed: false,
+        }
+    }
+
+    #[test]
+    fn planning_section_in_json_and_text() {
+        use plan_run::{Ended, State};
+        let q = Queue {
+            planning: vec![
+                listed("run-1-1", State::Running),
+                listed(
+                    "run-2-2",
+                    State::Ended(Ended::Questions(vec!["a\nb".into()])),
+                ),
+                listed(
+                    "run-3-3",
+                    State::Ended(Ended::Failed {
+                        reason: "x\ny".into(),
+                    }),
+                ),
+            ],
+            ..Queue::default()
+        };
+        assert_eq!(
+            to_json(&q)["planning"],
+            json!([
+                {"id": "run-1-1", "goal": "goal run-1-1", "goal_text": "goal run-1-1\nmore",
+                 "started_at": 7, "state": "running", "actions": []},
+                {"id": "run-2-2", "goal": "goal run-2-2", "goal_text": "goal run-2-2\nmore",
+                 "started_at": 7, "state": "questions", "questions": ["a\nb"],
+                 "actions": ["dismiss"]},
+                {"id": "run-3-3", "goal": "goal run-3-3", "goal_text": "goal run-3-3\nmore",
+                 "started_at": 7, "state": "failed", "reason": "x\ny", "actions": ["dismiss"]},
+            ])
+        );
+        let one = crate::notes::one_line;
+        assert_eq!(
+            to_text(&q),
+            format!(
+                "Planning:\n  run-1-1  running  goal run-1-1\n  run-2-2  questions  goal run-2-2\n    {}\n  run-3-3  failed  goal run-3-3\n    {}\nNo plans.\n",
+                one("a\nb"),
+                one("x\ny")
+            )
+        );
+        assert!(!to_text(&Queue::default()).contains("Planning:"));
+    }
+
+    #[test]
+    fn gather_lists_planner_runs_from_the_default_run_root() {
+        use plan_run::{Ended, State};
+        let base = std::env::temp_dir().join(format!("hm-queue-planning-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        // SAFETY: no other unit test reads or writes HOME.
+        unsafe { std::env::set_var("HOME", base.join("home")) };
+        let root = supervisor::default_run_root(&repo).unwrap();
+        let states = || -> Vec<State> {
+            gather(&repo, None)
+                .unwrap()
+                .planning
+                .into_iter()
+                .map(|r| r.state)
+                .collect()
+        };
+        let id = plan_run::create(&root, b"goal").unwrap();
+        let run = plan_run::begin(&root, &id).unwrap();
+        assert_eq!(states(), [State::Running]);
+        run.finish(&Ended::Questions(vec!["q".into()])).unwrap();
+        let dir = root.join("plan-runs").join(&id);
+        drop(run);
+        for _ in 0..500 {
+            if states() != [State::Running] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(states(), [State::Ended(Ended::Questions(vec!["q".into()]))]);
+        plan_run::dismiss(&root, &id).unwrap();
+        assert!(states().is_empty());
+        // A run that stored a plan is not listed.
+        fs::remove_dir_all(&dir).unwrap();
+        let id = plan_run::create(&root, b"goal").unwrap();
+        let run = plan_run::begin(&root, &id).unwrap();
+        run.finish(&Ended::Stored { plan: "p1".into() }).unwrap();
+        drop(run);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(states().is_empty());
+        fs::remove_dir_all(&base).unwrap();
     }
 }

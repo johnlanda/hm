@@ -328,6 +328,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
             "actions",
             "held",
             "needs_you",
+            "planning",
             "plans",
             "ready",
             "supervisor",
@@ -498,7 +499,7 @@ fn queue_with_no_work_database_says_so_and_creates_nothing() {
         v,
         json!({"version": 2, "held": false, "actions": ["hold"], "supervisor": null,
                "supervisor_waiting": false,
-               "supervisor_needed": false, "needs_you": [], "ready": [], "plans": []})
+               "supervisor_needed": false, "needs_you": [], "ready": [], "planning": [], "plans": []})
     );
 }
 

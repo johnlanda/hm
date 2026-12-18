@@ -3130,7 +3130,18 @@ fn without_publish_auto_an_approved_task_ends_the_watch_with_status_one_at_once(
 fn a_task_that_needs_a_person_ends_the_watch_with_status_one() {
     let s = Setup::with_plan(&[("a", "")]);
     std::fs::write(s.p("stall-a"), "").unwrap();
-    let e = s.repo_work("w", &["--watch"]);
+    let mut w = s.spawn_repo("w", &["--watch"], "1");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    // The stalled task is eligible for a proposal that no one has made, which
+    // keeps the watch up.
+    assert!(
+        w.try_wait().unwrap().is_none(),
+        "exited with a proposal owed"
+    );
+    // Without its branch the task is not eligible, and the watch ends.
+    let branch = format!("refs/heads/hm/{}", s.thread("a"));
+    git(&s.repo, &["update-ref", "-d", &branch]);
+    let e = s.exit_of(w, "w", 30);
     assert_eq!(e.code, Some(1), "{}", e.err);
     assert_eq!(s.state("a"), "needs_person");
 }

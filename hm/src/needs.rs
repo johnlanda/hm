@@ -14,6 +14,7 @@ use rusqlite::Connection;
 
 use crate::config::Config;
 use crate::plan::{self, Plan};
+use crate::proposal::{self, Check, State};
 use crate::{approval, queue, work};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +149,41 @@ pub fn owed_cleans(
     Ok(out)
 }
 
+/// Whether a task of a `served` plan is eligible for a proposal, is not in
+/// `skip` (by stall key) and has no record or run: work a supervisor must do.
+/// A proposal in progress is not owed, and an error counts as not owed.
+pub fn proposal_owed(
+    conn: &Connection,
+    repo: &Path,
+    served: &[(String, Plan)],
+    skip: &BTreeSet<String>,
+) -> bool {
+    served
+        .iter()
+        .any(|(id, plan)| plan_owes_proposal(conn, repo, id, plan, skip))
+}
+
+fn plan_owes_proposal(
+    conn: &Connection,
+    repo: &Path,
+    plan_id: &str,
+    plan: &Plan,
+    skip: &BTreeSet<String>,
+) -> bool {
+    let Ok(keys) = proposal::stalled_keys(conn, plan_id) else {
+        return false;
+    };
+    keys.iter()
+        .filter(|k| plan.tasks.iter().any(|t| &t.key == *k))
+        .any(|k| match proposal::check_in(conn, repo, plan_id, k) {
+            Ok(Check::Eligible(stall)) => {
+                !skip.contains(&stall.key)
+                    && matches!(proposal::state(repo, &stall), Ok(State::None))
+            }
+            _ => false,
+        })
+}
+
 /// Whether a repository supervisor with `--watch` has something left to do,
 /// from the work database and the loaded plans alone: a task `running`,
 /// `cancelling` or `pr_open`, or `pushing` under `publish.auto`, of any plan;
@@ -163,9 +199,11 @@ pub fn owed_cleans(
 /// asked for.
 pub fn work_remains(
     conn: &Connection,
+    repo: &Path,
     served: &[(String, Plan)],
     stack: &Result<bool>,
     owed: &BTreeSet<String>,
+    skip: &BTreeSet<String>,
 ) -> Result<bool> {
     let any_state: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE state IN ('running', 'cancelling', 'pr_open'))",
@@ -202,6 +240,10 @@ pub fn work_remains(
             [plan_id],
             |r| r.get(0),
         )?;
+        // A hold on starts does not affect a proposal that is owed.
+        if plan_owes_proposal(conn, repo, plan_id, plan, skip) {
+            return Ok(true);
+        }
         if held || finished {
             continue;
         }

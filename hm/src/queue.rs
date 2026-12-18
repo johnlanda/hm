@@ -5,7 +5,7 @@
 //! other source is the stored plan. It runs no `gh` command. A plan's approval
 //! is whatever `approval::verify` says.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, TryLockError};
 use std::os::unix::ffi::OsStringExt;
@@ -848,7 +848,7 @@ fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
         .collect();
     let owed = needs::owed_cleans(&conn, &served, &clean_owed)?;
     let stack = crate::config::load(repo).map(|c| c.is_some_and(|c| c.work.stack));
-    needs::work_remains(&conn, &served, &stack, &owed)
+    needs::work_remains(&conn, repo, &served, &stack, &owed, &BTreeSet::new())
 }
 
 /// The state of the review of the stored plan, as `hm plan preview` computes

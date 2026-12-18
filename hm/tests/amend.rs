@@ -1074,3 +1074,227 @@ fn install_without_a_row_fails() {
     let e = hm::amend_approve::install(&fx.repo, "p1", "a").unwrap_err();
     assert_eq!(e.to_string(), "a of p1 has no amendment");
 }
+
+// ---- approving a rewording ----
+
+use hm::amend_approve::{self as aa, Expected};
+
+/// A stalled task with a reworded record; returns the stall and the new text.
+fn reworded(fx: &Fx) -> (proposal::Stall, String) {
+    let s = stall(fx);
+    let new = amended_plan();
+    let r = amend::Record {
+        version: 1,
+        key: s.key.clone(),
+        plan: String::from_utf8(s.plan_bytes.clone()).unwrap(),
+        approval: s.approval,
+        task: "a".into(),
+        attempt: s.attempt,
+        commit: s.commit.clone(),
+        made_at: 0,
+        outcome: amend::Outcome::Reworded {
+            amended_plan: new.clone(),
+        },
+    };
+    amend::write_record(&plan_dir(fx), &r).unwrap();
+    (s, new)
+}
+
+fn refs(fx: &Fx) -> String {
+    git(&fx.repo, &["for-each-ref", "refs/hm/amend"])
+}
+
+type Snap = (
+    Vec<u8>,
+    (i64, i64),
+    (String, Option<String>),
+    String,
+    String,
+);
+
+fn snap(fx: &Fx) -> Snap {
+    let counts = fx
+        .db()
+        .query_row("SELECT COUNT(*), MAX(id) FROM approvals", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let rows = format!("{:?}", hm::amendment::get(&fx.db(), "p1", "a").unwrap());
+    let plan = std::fs::read(plan_dir(fx).join("plan.yaml")).unwrap();
+    (plan, counts, row(fx), rows, refs(fx))
+}
+
+fn none() -> Expected {
+    Expected::default()
+}
+
+#[test]
+fn a_full_approval_installs_the_rewording() {
+    let fx = Fx::new();
+    let (s, new) = reworded(&fx);
+    let w = wakes(&fx);
+    let done = aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(done.proposal, s.key);
+    assert_eq!(
+        std::fs::read(plan_dir(&fx).join("plan.yaml")).unwrap(),
+        new.as_bytes()
+    );
+    let a = approval::latest(&fx.repo, "p1").unwrap().unwrap();
+    assert_eq!(a.id, done.approval);
+    assert_eq!(
+        a.plan_hash,
+        hm::git::hash_bytes(&fx.repo, new.as_bytes()).unwrap()
+    );
+    assert_eq!(row(&fx), ("planned".to_string(), None));
+    let m = hm::amendment::get(&fx.db(), "p1", "a").unwrap().unwrap();
+    let parsed = hm::plan::parse(new.as_bytes(), "plan.yaml", 12).unwrap();
+    let want = hm::amendment::Amendment {
+        plan_id: "p1".into(),
+        key: "a".into(),
+        proposal: s.key.clone(),
+        attempt: s.attempt,
+        commit: s.commit.clone(),
+        task_hash: hm::plan::task_hash(&parsed.tasks[0]).unwrap(),
+        plan_before: hm::git::hash_bytes(&fx.repo, &s.plan_bytes).unwrap(),
+        plan_after: a.plan_hash.clone(),
+        approval: done.approval,
+        amended: new.clone().into_bytes(),
+        installed: true,
+    };
+    assert_eq!(m, want);
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "refs/hm/amend/p1/a"]),
+        s.commit
+    );
+    assert_eq!(wakes(&fx), w + 1);
+    let e = aa::approve(&fx.repo, "p1", "a", &none()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "a of p1 was already amended; nothing was written"
+    );
+}
+
+#[test]
+fn a_wrong_expectation_is_refused_and_changes_nothing() {
+    let fx = Fx::new();
+    let (s, _) = reworded(&fx);
+    let before = snap(&fx);
+    let w = wakes(&fx);
+    let bad = "0".repeat(40);
+    for name in ["proposal", "plan", "config", "destination"] {
+        let mut e = none();
+        let slot = match name {
+            "proposal" => &mut e.proposal,
+            "plan" => &mut e.plan,
+            "config" => &mut e.config,
+            _ => &mut e.destination,
+        };
+        *slot = Some(bad.clone());
+        let err = aa::approve_resolved(&fx.repo, &s, &e)
+            .unwrap_err()
+            .to_string();
+        let prefix = format!("the confirmation no longer matches: {name} is ");
+        let suffix = format!(", not {bad}; nothing was changed");
+        assert!(err.starts_with(&prefix) && err.ends_with(&suffix), "{err}");
+        assert_eq!(snap(&fx), before);
+        assert_eq!(wakes(&fx), w);
+    }
+    assert_eq!(refs(&fx), "");
+}
+
+#[test]
+fn a_stale_stall_is_no_longer_current() {
+    let fx = Fx::new();
+    let (s, _) = reworded(&fx);
+    approval::approve(&fx.repo, "p1").unwrap();
+    let before = snap(&fx);
+    let e = aa::approve_resolved(&fx.repo, &s, &none()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "the proposal {} is no longer current; nothing was changed",
+            s.key
+        )
+    );
+    assert_eq!(snap(&fx), before);
+    assert_eq!(refs(&fx), "");
+    assert_eq!(hm::amendment::get(&fx.db(), "p1", "a").unwrap(), None);
+    assert_eq!(row(&fx).0, "needs_person");
+}
+
+#[test]
+fn no_record_and_a_none_record_are_refused() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    let e = aa::approve(&fx.repo, "p1", "a", &none()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!("there is no proposal {} for a of p1", s.key)
+    );
+    let r = amend::Record {
+        version: 1,
+        key: s.key.clone(),
+        plan: String::new(),
+        approval: s.approval,
+        task: "a".into(),
+        attempt: 1,
+        commit: s.commit.clone(),
+        made_at: 0,
+        outcome: amend::Outcome::None {
+            reason: "why".into(),
+        },
+    };
+    amend::write_record(&plan_dir(&fx), &r).unwrap();
+    let e = aa::approve(&fx.repo, "p1", "a", &none()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!("the proposal {} has no rewording: none: why", s.key)
+    );
+    assert_eq!(refs(&fx), "");
+    assert_eq!(hm::amendment::get(&fx.db(), "p1", "a").unwrap(), None);
+}
+
+#[test]
+fn another_commit_after_an_approval_changes_nothing() {
+    let fx = Fx::new();
+    let (s, _) = reworded(&fx);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    let before = snap(&fx);
+    let mut other = s.clone();
+    other.commit = git(&fx.repo, &["rev-parse", "main"]);
+    assert!(aa::approve_resolved(&fx.repo, &other, &none()).is_err());
+    assert_eq!(snap(&fx), before);
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "refs/hm/amend/p1/a"]),
+        s.commit
+    );
+}
+
+#[test]
+fn only_the_resolved_commit_is_used() {
+    let fx = Fx::new();
+    let (s, _) = reworded(&fx);
+    let mut forged = s.clone();
+    forged.commit = git(&fx.repo, &["rev-parse", "main"]);
+    aa::approve_resolved(&fx.repo, &forged, &none()).unwrap();
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "refs/hm/amend/p1/a"]),
+        s.commit
+    );
+    let m = hm::amendment::get(&fx.db(), "p1", "a").unwrap().unwrap();
+    assert_eq!(m.commit, s.commit);
+}
+
+#[test]
+fn drop_unowned_ref_keeps_a_ref_that_has_a_row() {
+    let fx = Fx::new();
+    let (s, _) = reworded(&fx);
+    let name = "refs/hm/amend/p1/a";
+    hm::git::update_ref(&fx.repo, name, &s.commit).unwrap();
+    aa::drop_unowned_ref(&mut fx.db(), &fx.repo, "p1", "a").unwrap();
+    assert_eq!(refs(&fx), "");
+    hm::git::update_ref(&fx.repo, name, &s.commit).unwrap();
+    amendment_row(&fx, amended_plan().as_bytes());
+    aa::drop_unowned_ref(&mut fx.db(), &fx.repo, "p1", "a").unwrap();
+    assert_eq!(git(&fx.repo, &["rev-parse", name]), s.commit);
+}

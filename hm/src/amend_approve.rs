@@ -4,10 +4,134 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, bail};
-use rusqlite::TransactionBehavior;
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::{amendment, approval, git, plan, work};
+use crate::engine::system_clock;
+use crate::{amendment, approval, git, plan, proposal, queue, work};
+
+/// What a confirmation expects; `None` is not checked.
+#[derive(Debug, Default, Clone)]
+pub struct Expected {
+    pub proposal: Option<String>,
+    pub plan: Option<String>,
+    pub config: Option<String>,
+    pub destination: Option<String>,
+}
+
+/// What an approval made.
+#[derive(Debug)]
+pub struct Done {
+    pub proposal: String,
+    pub approval: i64,
+}
+
+/// Approve the rewording of `task` (rule M9 steps 1 to 4).
+pub fn approve(repo: &Path, plan_id: &str, task: &str, e: &Expected) -> Result<Done> {
+    let db = approval::db_path(repo)?;
+    if db.is_file() && amendment::get(&queue::open_read_only(&db)?, plan_id, task)?.is_some() {
+        bail!("{task} of {plan_id} was already amended; nothing was written");
+    }
+    approve_resolved(repo, &proposal::resolve(repo, plan_id, task)?, e)
+}
+
+/// `approve` for a stall already resolved; its key must still be current,
+/// and only what `resolve_in` returns under the lock is used.
+pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> Result<Done> {
+    let (plan_id, task) = (stall.plan_id.as_str(), stall.task.as_str());
+    let amended = proposal::reworded(repo, stall)?;
+    let (cfg, publish) = approval::publishing_config(repo)?;
+    let destination = approval::resolve(repo, &publish)?;
+    let plan_hash = git::hash_bytes(repo, amended.as_bytes())?;
+    let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
+    let destination_hash = approval::destination_hash(repo, &destination)?;
+    for (name, now, want) in [
+        ("proposal", &stall.key, &e.proposal),
+        ("plan", &plan_hash, &e.plan),
+        ("config", &config_hash, &e.config),
+        ("destination", &destination_hash, &e.destination),
+    ] {
+        if let Some(want) = want
+            && want != now
+        {
+            bail!(
+                "the confirmation no longer matches: {name} is {now}, not {want}; nothing was changed"
+            );
+        }
+    }
+    let amended_plan = plan::parse(amended.as_bytes(), "plan.yaml", cfg.work.max_tasks)?;
+    let task_hash = plan::task_hash(
+        amended_plan
+            .tasks
+            .iter()
+            .find(|t| t.key == task)
+            .ok_or_else(|| anyhow!("{plan_id} has no task {task}"))?,
+    )?;
+
+    let mut conn = approval::open(repo)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = proposal::resolve_in(&tx, repo, plan_id, task)?;
+    if now.key != stall.key {
+        bail!(
+            "the proposal {} is no longer current; nothing was changed",
+            stall.key
+        );
+    }
+    let mut approved = approval::Approval {
+        id: 0,
+        plan_id: plan_id.to_string(),
+        plan_hash: plan_hash.clone(),
+        config_hash,
+        destination,
+        approved_at: system_clock(),
+    };
+    approval::insert_row(&tx, &mut approved)?;
+    amendment::insert(
+        &tx,
+        &amendment::Amendment {
+            plan_id: plan_id.to_string(),
+            key: task.to_string(),
+            proposal: now.key.clone(),
+            attempt: now.attempt,
+            commit: now.commit.clone(),
+            task_hash,
+            plan_before: git::hash_bytes(repo, &now.plan_bytes)?,
+            plan_after: plan_hash,
+            approval: approved.id,
+            amended: amended.into_bytes(),
+            installed: false,
+        },
+    )?;
+    work::check_attempts_unchanged(&tx, plan_id, &amended_plan)?;
+    tx.execute(
+        "UPDATE tasks SET state = 'planned', reason = NULL WHERE plan_id = ?1 AND key = ?2",
+        params![plan_id, task],
+    )?;
+    git::update_ref(repo, &amendment::ref_name(plan_id, task), &now.commit)?;
+    if let Err(e) = tx.commit() {
+        let _ = drop_unowned_ref(&mut conn, repo, plan_id, task);
+        return Err(e.into());
+    }
+    install(repo, plan_id, task)?;
+    Ok(Done {
+        proposal: now.key,
+        approval: approved.id,
+    })
+}
+
+/// Delete the ref of the task, only when it has no amendment row.
+pub fn drop_unowned_ref(
+    conn: &mut Connection,
+    repo: &Path,
+    plan_id: &str,
+    task: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if amendment::get(&tx, plan_id, task)?.is_none() {
+        git::delete_ref(repo, &amendment::ref_name(plan_id, task))?;
+    }
+    Ok(tx.commit()?)
+}
 
 /// Install the amendment of `task` of `plan_id`; false when it already was.
 ///

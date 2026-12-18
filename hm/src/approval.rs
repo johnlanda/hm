@@ -348,7 +348,15 @@ pub(crate) fn insert(
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;
-    tx.execute(
+    insert_row(&tx, approval)?;
+    work::raise_wake(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Insert the row of `approval`, setting its id. The wake is not raised.
+pub(crate) fn insert_row(conn: &Connection, approval: &mut Approval) -> Result<()> {
+    conn.execute(
         "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -359,9 +367,7 @@ pub(crate) fn insert(
             approval.approved_at
         ],
     )?;
-    approval.id = tx.last_insert_rowid();
-    work::raise_wake(&tx)?;
-    tx.commit()?;
+    approval.id = conn.last_insert_rowid();
     Ok(())
 }
 

@@ -17,6 +17,7 @@ pub mod engine;
 pub mod filing;
 pub mod git;
 pub mod goal;
+pub mod goal_run;
 pub mod herdr;
 pub mod invariants;
 pub mod lock;

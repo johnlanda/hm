@@ -488,46 +488,20 @@ fn real_main() -> Result<ExitCode> {
             (None, Some(text)) => text.as_encoded_bytes().to_vec(),
             _ => bail!(GOAL_USAGE),
         };
-        let planned = hm::planner::plan_goal(&bytes, &repo, None, |id| {
-            use std::io::Write;
-            println!("{id}");
-            let _ = std::io::stdout().flush();
-        })?;
-        return Ok(match planned {
-            hm::planner::Planned::Stored {
-                id,
-                summary,
-                unnamed,
-            } => {
-                print!("{summary}");
-                if !unnamed.is_empty() {
-                    let list: Vec<String> = unnamed.iter().map(u32::to_string).collect();
-                    println!("backlog entries no task names: {}", list.join(", "));
-                }
-                // The review is advisory: whatever it does, the exit is 0.
-                match hm::plan_review::review(&repo, &id, None) {
-                    Ok(record) => print!("{}", hm::plan_review::describe(&record)),
-                    Err(e) => {
-                        let e = format!("{e:#}");
-                        let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
-                        println!("review: failed: {e}");
-                    }
-                }
-                ExitCode::SUCCESS
-            }
-            hm::planner::Planned::Questions(questions) => {
-                for q in questions {
-                    println!("{q}");
-                }
-                ExitCode::from(2)
-            }
-            hm::planner::Planned::Rejected(reasons) => {
-                for r in reasons {
-                    eprintln!("hm: {r}");
-                }
-                ExitCode::from(1)
-            }
-        });
+        hm::goal::read(&bytes).map_err(|e| anyhow!(e))?;
+        let run_root = hm::supervisor::default_run_root(&repo)?;
+        let id = hm::plan_run::create(&run_root, &bytes)?;
+        let run = hm::plan_run::begin(&run_root, &id)?;
+        let log = || {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(run.log_path())
+                .context("cannot open the run's log")
+        };
+        let mut out = Tee(std::io::stdout(), log()?);
+        let mut err = Tee(std::io::stderr(), log()?);
+        let code = hm::goal_run::execute(&repo, &run, &bytes, &mut out, &mut err, None);
+        return Ok(ExitCode::from(code));
     }
     if command == "plan" {
         const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review <id>, \
@@ -826,6 +800,21 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         other => bail!("unknown command {other:?}; try `hm help`"),
+    }
+}
+
+/// Writes to a stream and to the run's log.
+struct Tee<W: std::io::Write>(W, fs::File);
+
+impl<W: std::io::Write> std::io::Write for Tee<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.1.write_all(buf)?;
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 

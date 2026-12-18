@@ -576,6 +576,93 @@ mod command {
         assert!(env.left_in_planning().is_empty());
     }
 
+    /// The recorded runs under the run roots of HOME, with their log text.
+    fn recorded(env: &Env) -> Vec<(hm::plan_run::Listed, String)> {
+        let mut all = Vec::new();
+        let roots = env.root.0.join("home/.hm-runs");
+        for root in std::fs::read_dir(&roots).into_iter().flatten() {
+            let root = root.unwrap().path();
+            for run in hm::plan_run::list(&root).unwrap() {
+                let log = root.join("plan-runs").join(&run.id).join("log");
+                all.push((run, std::fs::read_to_string(log).unwrap()));
+            }
+        }
+        all
+    }
+
+    fn ended(run: &hm::plan_run::Listed) -> &hm::plan_run::Ended {
+        match &run.state {
+            hm::plan_run::State::Ended(e) => e,
+            s => panic!("{s:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stored_plan_is_recorded() {
+        let env = Env::new("cmd-rec-stored", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert!(o.status.success(), "{o:?}");
+        let runs = recorded(&env);
+        assert_eq!(runs.len(), 1);
+        let (run, log) = &runs[0];
+        assert_eq!(run.goal, "Goal.");
+        assert_eq!(
+            ended(run),
+            &hm::plan_run::Ended::Stored { plan: "p1".into() }
+        );
+        assert!(log.contains("p1"), "{log}");
+        assert!(log.contains("a  T a"), "{log}");
+        assert!(log.contains("review:"), "{log}");
+        assert_eq!(log, &out(&o));
+    }
+
+    #[test]
+    fn questions_are_recorded() {
+        let q = reply("s1", r#"{"questions":["Which file?","Why now?"]}"#);
+        let env = Env::new("cmd-rec-questions", true, &[q]);
+        env.plan(&["--goal-text", "Vague."]);
+        let runs = recorded(&env);
+        assert_eq!(
+            ended(&runs[0].0),
+            &hm::plan_run::Ended::Questions(vec!["Which file?".into(), "Why now?".into()])
+        );
+    }
+
+    #[test]
+    fn rejections_and_failures_are_recorded() {
+        let bad = reply("s1", r#"{"questions":[]}"#);
+        let env = Env::new("cmd-rec-rejected", true, &[bad.clone(), bad.clone(), bad]);
+        env.plan(&["--goal-text", "Goal."]);
+        let runs = recorded(&env);
+        match ended(&runs[0].0) {
+            hm::plan_run::Ended::Failed { reason } => {
+                assert!(reason.contains("questions must not be empty"), "{reason}")
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(runs[0].1.contains("questions must not be empty"));
+
+        let env = Env::new("cmd-rec-fail", true, &[]);
+        env.plan(&["--goal-text", "Goal."]);
+        let runs = recorded(&env);
+        assert!(matches!(
+            ended(&runs[0].0),
+            hm::plan_run::Ended::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_refused_goal_makes_no_folder() {
+        let env = Env::new("cmd-rec-long", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", &"x".repeat(8193)]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let any = std::fs::read_dir(env.root.0.join("home/.hm-runs"))
+            .into_iter()
+            .flatten()
+            .any(|r| r.unwrap().path().join("plan-runs").exists());
+        assert!(!any);
+    }
+
     #[test]
     fn a_closed_entry_is_refused_before_claude_runs() {
         let env = Env::new("cmd-closed", true, &[tasks(&[task("a", "")])]);

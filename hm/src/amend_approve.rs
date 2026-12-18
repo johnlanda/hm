@@ -121,8 +121,7 @@ fn confirm(e: &Expected, now: [&String; 4]) -> Result<()> {
     Ok(())
 }
 
-/// Finish an amendment recorded by an approval that stopped before step 4.
-/// Only the row is read: not the proposal record, not the ref.
+/// Finish an approval that stopped early, from the row alone (no record, no ref).
 fn repair(
     repo: &Path,
     plan_id: &str,
@@ -138,15 +137,8 @@ fn repair(
     let destination = approval::resolve(repo, &publish)?;
     let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
     let destination_hash = approval::destination_hash(repo, &destination)?;
-    confirm(
-        e,
-        [
-            &row.proposal,
-            &row.plan_after,
-            &config_hash,
-            &destination_hash,
-        ],
-    )?;
+    let (prop, after) = (&row.proposal, &row.plan_after);
+    confirm(e, [prop, after, &config_hash, &destination_hash])?;
     if !install(repo, plan_id, task)? {
         return Err(already());
     }

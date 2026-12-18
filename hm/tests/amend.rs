@@ -1283,7 +1283,6 @@ fn drop_unowned_ref_keeps_a_ref_that_has_a_row() {
     assert_eq!(git(&fx.repo, &["rev-parse", name]), s.commit);
 }
 
-/// A full approval, then `installed` cleared and, if `old`, the old plan back.
 fn broken(fx: &Fx, old: bool) -> (proposal::Stall, aa::Done, PathBuf) {
     let (s, _) = reworded(fx);
     let done = aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
@@ -1314,15 +1313,13 @@ fn refused(fx: &Fx, e: &Expected, msg: &str) {
 #[test]
 fn a_repair_writes_the_old_plan_back_to_the_amended_one() {
     let fx = Fx::new();
-    let (_, _, file) = broken(&fx, true);
-    repaired(&fx, &file);
+    repaired(&fx, &broken(&fx, true).2);
 }
 
 #[test]
 fn a_repair_with_the_amended_plan_only_marks_it() {
     let fx = Fx::new();
-    let (_, _, file) = broken(&fx, false);
-    repaired(&fx, &file);
+    repaired(&fx, &broken(&fx, false).2);
 }
 
 #[test]

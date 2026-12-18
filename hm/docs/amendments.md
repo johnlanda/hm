@@ -119,43 +119,56 @@ M9. `hm plan amend <plan id> <key> --approve`, which only a person runs,
     takes `--expect-repo`, `--expect-proposal` (the key), `--expect-plan`
     (the amended plan's hash), `--expect-config` and
     `--expect-destination`. A mismatch is refused in the form the other
-    commands use, and nothing changes. It does two things, in this order:
+    commands use, and nothing changes. It does two things, each inside
+    one transaction of the work database:
 
-    1. It makes a Git ref, `refs/hm/amend/<plan id>/<key>`, at the commit
-       of M2, so that commit cannot be lost if the branch moves or is
-       deleted.
-    2. In one transaction of the work database, after checking inside it
-       that the proposal is current: an approval of the amended plan is
-       recorded; the task returns to `planned`, keeping its commits; and
+    1. **Record.** After checking inside the transaction that the
+       proposal is current: an approval of the amended plan is recorded;
        an amendment is recorded for the task as not yet installed,
        holding the proposal key, the number of the stalled attempt, the
-       commit of M2, the hash of the reworded task, and the hashes of
-       the plan before and after.
-    3. It writes the amended bytes over the stored `plan.yaml`, under
-       another name and renamed.
-    4. In a second transaction it marks the amendment as installed and
-       does what `hm plan approve` does to wake a supervisor. The wake
-       comes here, when the plan can run, and not in step 2.
+       commit of M2, the hash of the reworded task, the hashes of the
+       plan before and after, the id of that approval and the amended
+       plan's bytes; the task returns to `planned`, keeping its commits;
+       and, as the last act before the transaction commits, a Git ref,
+       `refs/hm/amend/<plan id>/<key>`, is made at the commit of M2, so
+       that commit cannot be lost if the branch moves or is deleted.
+    2. **Install.** If the stored `plan.yaml` is the plan before, the
+       amended bytes from the amendment are written under another name
+       and renamed over it. The amendment is marked installed and what
+       `hm plan approve` does to wake a supervisor is done. The wake
+       comes here, when the plan can run, and not in step 1.
 
-    The database serializes step 2, so of two approvals made against the
-    same plan one succeeds and the other finds its proposal stale; the
-    supervisor then makes a new proposal for that task against the new
-    plan.
+    The database serializes both steps. Of two approvals made against
+    the same plan one succeeds and the other finds its proposal stale or
+    the task already amended, and only the one that succeeds touches the
+    ref; the supervisor then makes a new proposal for the other task
+    against the new plan. Two runs cannot both install.
 
-    A crash after step 2 leaves an approval of bytes that are not stored
+    A crash after step 1 leaves an approval of bytes that are not stored
     yet, so the plan does not verify and nothing of it starts. Running
     the command again for an amendment that is recorded and not yet
-    installed repairs it, by what the stored `plan.yaml` is:
+    installed repairs it by doing step 2, by what the stored `plan.yaml`
+    is:
 
-    - the plan before: steps 3 and 4 are done;
-    - the plan after: step 4 is done;
+    - the plan before: it is replaced and the amendment marked installed;
+    - the plan after: the amendment is marked installed;
     - anything else: nothing is written and the command says the plan
       was changed by something else.
 
+    The repair takes the amended bytes and the approval's number from
+    the amendment, not from the proposal record, which may have been
+    replaced since.
+
     For an amendment already marked installed the command writes nothing
     and says the task was already amended, whatever the plan now holds.
-    A ref made in step 1 for an approval that then failed in step 2 is
-    removed.
+    A ref whose transaction then fails to commit is removed, unless
+    another approval has recorded an amendment for the task meanwhile. A
+    crash between making the ref and the commit leaves a ref with no
+    amendment; nothing reads it, and the next approval sets it again.
+
+    Limit: the database does not exclude a writer that does not use it.
+    An editor saving `plan.yaml` in the instant between the check of its
+    bytes and the rename can be overwritten.
 
 M9a. **Other approvals.** `hm plan approve` and `hm plan preview` today
      refuse a plan in which a started task differs from what any of its
@@ -181,8 +194,11 @@ M10a. **Where the next attempt starts.** The first attempt after an
       after `hm continue` starts from the stalled branch's tip, with the
       same start commit, stack parent and parent checks. If the branch
       has moved since, the recorded commit is still the one used; the
-      ref of M9 keeps it. The ref is removed once that attempt's own
-      branch exists, or when the task is cancelled.
+      ref of M9 keeps it. The supervisor removes the ref on its first
+      poll after that attempt's own branch exists, while the attempt is
+      still running, and `hm cancel` removes it when the task is
+      cancelled. A ref that outlives its use is ignored once any attempt
+      made after the amendment has a branch.
 
 M11. **The supervisor.** Between the two steps of M9 a supervisor sees a
      plan whose approval does not verify. In repository mode, while it

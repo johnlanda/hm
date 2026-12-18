@@ -396,7 +396,18 @@ mod command {
             cmd.output().unwrap()
         }
 
+        /// `hm plan` with `--wait` added to every goal call.
         fn plan(&self, extra: &[&str]) -> Output {
+            if extra.is_empty() {
+                return self.hm(&["plan"], extra);
+            }
+            let mut all = vec!["--wait"];
+            all.extend_from_slice(extra);
+            self.hm(&["plan"], &all)
+        }
+
+        /// `hm plan` as it is without `--wait`.
+        fn plan_detached(&self, extra: &[&str]) -> Output {
             self.hm(&["plan"], extra)
         }
 
@@ -655,6 +666,66 @@ mod command {
     fn a_refused_goal_makes_no_folder() {
         let env = Env::new("cmd-rec-long", true, &[tasks(&[task("a", "")])]);
         let o = env.plan(&["--goal-text", &"x".repeat(8193)]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let any = std::fs::read_dir(env.root.0.join("home/.hm-runs"))
+            .into_iter()
+            .flatten()
+            .any(|r| r.unwrap().path().join("plan-runs").exists());
+        assert!(!any);
+    }
+
+    /// Wait up to 30 s for the one recorded run to end.
+    fn wait_for_end(env: &Env) -> hm::plan_run::Listed {
+        let start = std::time::Instant::now();
+        loop {
+            let runs = recorded(env);
+            if let Some((run, _)) = runs
+                .into_iter()
+                .find(|(r, _)| matches!(r.state, hm::plan_run::State::Ended(_)))
+            {
+                return run;
+            }
+            assert!(start.elapsed().as_secs() < 30, "the run did not end");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_detached_run_prints_its_id_and_ends_stored() {
+        let env = Env::new("cmd-detach-stored", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan_detached(&["--goal-text", "Goal."]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        let text = out(&o);
+        let id = text.strip_suffix('\n').expect("one newline");
+        assert!(hm::plan_run::is_run_id(id), "{text:?}");
+        assert!(!id.contains('\n'), "{text:?}");
+        let run = wait_for_end(&env);
+        assert_eq!(run.id, id);
+        assert_eq!(
+            ended(&run),
+            &hm::plan_run::Ended::Stored { plan: "p1".into() }
+        );
+        assert_eq!(env.stored(), ["p1"]);
+    }
+
+    #[test]
+    fn a_detached_run_with_questions_exits_0_and_ends_questions() {
+        let q = reply("s1", r#"{"questions":["Which file?"]}"#);
+        let env = Env::new("cmd-detach-questions", true, &[q]);
+        let o = env.plan_detached(&["--goal-text", "Vague."]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        let run = wait_for_end(&env);
+        assert_eq!(
+            ended(&run),
+            &hm::plan_run::Ended::Questions(vec!["Which file?".into()])
+        );
+        assert!(env.stored().is_empty());
+    }
+
+    #[test]
+    fn a_detached_refused_goal_makes_no_folder() {
+        let env = Env::new("cmd-detach-long", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan_detached(&["--goal-text", &"x".repeat(8193)]);
         assert_eq!(o.status.code(), Some(1), "{o:?}");
         let any = std::fs::read_dir(env.root.0.join("home/.hm-runs"))
             .into_iter()

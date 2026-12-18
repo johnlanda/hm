@@ -243,6 +243,16 @@ pub fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
     resolve(repo, &format!("refs/heads/{branch}"))
 }
 
+pub fn update_ref(repo: &Path, name: &str, commit: &str) -> Result<()> {
+    git_ok(repo, &["update-ref", name, commit])?;
+    Ok(())
+}
+
+pub fn delete_ref(repo: &Path, name: &str) -> Result<()> {
+    git_ok(repo, &["update-ref", "-d", name])?;
+    Ok(())
+}
+
 /// The local branch a worktree has checked out, or `None` when its HEAD is
 /// detached or Git cannot read it.
 pub fn worktree_branch(worktree: &Path) -> Result<Option<String>> {

@@ -38,35 +38,36 @@ fn one_line(s: &str) -> String {
 /// Decide whether the task of the stored plan is eligible for a proposal, and
 /// give its key. The work database is only read.
 pub fn resolve(repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
+    let db = approval::db_path(repo)?;
+    if !db.is_file() {
+        let (stored, _) = plan::load_stored_bytes(plan_id, repo)?;
+        if !stored.tasks.iter().any(|t| t.key == task) {
+            bail!("{plan_id} has no task {task}");
+        }
+        bail!("{task} is planned, not stalled");
+    }
+    resolve_in(&queue::open_read_only(&db)?, repo, plan_id, task)
+}
+
+pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
     let (stored, plan_bytes) = plan::load_stored_bytes(plan_id, repo)?;
     if !stored.tasks.iter().any(|t| t.key == task) {
         bail!("{plan_id} has no task {task}");
     }
-    let db = approval::db_path(repo)?;
-    // With no work database nothing has started: the task is planned.
-    let conn = if db.is_file() {
-        Some(queue::open_read_only(&db)?)
-    } else {
-        None
-    };
-    let row: Option<(String, Option<String>)> = match &conn {
-        Some(c) => c
-            .query_row(
-                "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
-                params![plan_id, task],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?,
-        None => None,
-    };
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![plan_id, task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     let (state, reason) = row.unwrap_or_else(|| ("planned".to_string(), None));
-    let conn = match (&conn, state.as_str(), reason.as_deref()) {
-        (Some(c), "needs_person", Some("stalled")) => c,
-        _ => match reason {
+    if (state.as_str(), reason.as_deref()) != ("needs_person", Some("stalled")) {
+        match reason {
             Some(r) => bail!("{task} is {state} ({r}), not stalled"),
             None => bail!("{task} is {state}, not stalled"),
-        },
-    };
+        }
+    }
 
     let approval = approval::verify_in(conn, repo, plan_id)
         .map_err(|e| {
@@ -318,26 +319,32 @@ pub fn propose(repo: &Path, plan_id: &str, task: &str, path: Option<&OsStr>) -> 
     Ok(Proposed::Written(record))
 }
 
-/// What an approval of the proposal would install (rule M8). Writes nothing.
-pub fn preview(repo: &Path, plan_id: &str, task: &str) -> Result<serde_json::Value> {
-    let stall = resolve(repo, plan_id, task)?;
+/// The amended plan text of the proposal of `stall`.
+pub(crate) fn reworded(repo: &Path, stall: &Stall) -> Result<String> {
+    let (plan_id, task, key) = (&stall.plan_id, &stall.task, &stall.key);
     let plan_dir = plan::stored_dir(repo, plan_id)?;
-    let key = &stall.key;
     let Some(record) = amend::read_record(&plan_dir, key)? else {
         bail!("there is no proposal {key} for {task} of {plan_id}");
     };
     if record.key != *key {
         bail!("the record amend-{key}.json holds the key {}", record.key);
     }
-    let amended = match &record.outcome {
-        amend::Outcome::Reworded { amended_plan } => amended_plan,
+    match record.outcome {
+        amend::Outcome::Reworded { amended_plan } => Ok(amended_plan),
         amend::Outcome::None { reason } => {
             bail!("the proposal {key} has no rewording: none: {reason}")
         }
         amend::Outcome::DidNotRun { reason } => {
             bail!("the proposal {key} has no rewording: did not run: {reason}")
         }
-    };
+    }
+}
+
+/// What an approval of the proposal would install (rule M8). Writes nothing.
+pub fn preview(repo: &Path, plan_id: &str, task: &str) -> Result<serde_json::Value> {
+    let stall = resolve(repo, plan_id, task)?;
+    let key = &stall.key;
+    let amended = &reworded(repo, &stall)?;
     let text_of = |bytes: &[u8]| -> Result<String> {
         let p = plan::parse(bytes, "plan.yaml", i64::MAX)?;
         let t = p

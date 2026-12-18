@@ -271,7 +271,7 @@ export default class Hm extends View {
   // A dialog for cancel, stop or continue. Everything it will run with is
   // taken from the snapshot now shown.
   taskDialog(kind, plan, k) {
-    this.dialogFor(kind, { plan: plan.id, key: k.key, title: k.title ?? null, state: k.state, attempt: k.attempt ?? 0, approval: plan.approval_id == null ? "none" : String(plan.approval_id) }, [520, 320]);
+    this.dialogFor(kind, { plan: plan.id, key: k.key, title: k.title ?? null, state: k.state, attempt: k.attempt ?? 0, approval: plan.approval_id == null ? "none" : String(plan.approval_id), proposal: k.proposal?.state ?? null }, [520, 320]);
   }
 
   button(t, id, label, onClick, strong) {
@@ -376,6 +376,8 @@ export default class Hm extends View {
       const plan = this.data.plans.find((p) => p.id === n.plan);
       const k = plan?.tasks.find((x) => x.key === n.key);
       const buttons = k ? ["cancel", "stop", "continue"].filter((a) => (n.actions ?? []).includes(a)).map((a) => this.button(t, `${a}-need-${n.id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k))) : [];
+      if (k && (n.actions ?? []).includes("amend"))
+        buttons.unshift(this.button(t, `amend-need-${n.id}`, ACTION_LABEL.amend, () => this.dialogFor("amend", { plan: plan.id, key: k.key }, [680, 560])));
       if ((n.actions ?? []).includes("publish"))
         buttons.push(this.button(t, `publish-need-${n.id}`, "Publish…", () => this.dialogFor("pr", { key: n.key, run_dir: n.run_dir ?? null }, [720, 520]), true));
       if ((n.actions ?? []).includes("clean"))
@@ -511,7 +513,8 @@ export default class Hm extends View {
             + (p.dialog === "hold" ? "No new task will start until you release." : "Tasks may start again.");
         } else {
           const verb = { cancel: "Cancel", stop: "Stop", continue: "Continue" }[p.dialog];
-          this.text = `${verb} this task?\n\nRepository: ${p.folder}\nPlan: ${p.plan}\nTask: ${p.key}${p.title ? `  ${p.title}` : ""}\nState: ${stateLabel(p.state)}\nAttempt: ${p.attempt}\nApproval: ${p.approval}`
+          const discard = p.dialog === "continue" && (p.proposal === "ready" || p.proposal === "running") ? "Continuing discards the rewording and runs the task as it is written now.\n\n" : "";
+          this.text = `${discard}${verb} this task?\n\nRepository: ${p.folder}\nPlan: ${p.plan}\nTask: ${p.key}${p.title ? `  ${p.title}` : ""}\nState: ${stateLabel(p.state)}\nAttempt: ${p.attempt}\nApproval: ${p.approval}`
             + (p.dialog === "cancel" ? "\n\nPlanned tasks that need it will then need you. This cannot be undone." : "");
         }
       } catch (e) {

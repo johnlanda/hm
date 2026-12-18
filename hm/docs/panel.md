@@ -119,7 +119,8 @@ P10. **Needs you.** A list at the top of everything waiting on the person,
      and nothing else. `hm` builds the list; the panel draws it. One line
      each, most urgent first:
 
-     1. a task that is `needs_person`, with its reason;
+     1. a task that is `needs_person`, with its reason; for a stalled
+        task the line says when a rewording is ready or being written;
      2. a task that is `approved` and will not be published without the
         person: it has a reason (a publish that failed, a scan that
         refused, an approval held after a stop), or automatic publishing
@@ -210,7 +211,10 @@ P15. Actions that change what will happen open a dialog that shows exactly
 
      The Reword dialog shows the stalled attempt and the text of the task
      before, above the text after, as `--preview` reports them. The
-     button is in the task's own row only, never in "Needs you".
+     button is in the task's row, and also first in a "Needs you" line
+     whose actions include `amend`. When a rewording is ready or being
+     written, the first line of the Continue dialog says that continuing
+     discards the rewording and runs the task as it is written now.
 
      Publish is offered only for a line of kind 2 in P10, and Clean up
      only for a line of kind 6, and then only when `hm clean` would

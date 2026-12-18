@@ -22,12 +22,15 @@ pub struct Expected {
 pub struct Done {
     pub proposal: String,
     pub approval: i64,
+    pub repaired: bool,
 }
 
 pub fn approve(repo: &Path, plan_id: &str, task: &str, e: &Expected) -> Result<Done> {
     let db = approval::db_path(repo)?;
-    if db.is_file() && amendment::get(&queue::open_read_only(&db)?, plan_id, task)?.is_some() {
-        bail!("{task} of {plan_id} was already amended; nothing was written");
+    if db.is_file()
+        && let Some(row) = amendment::get(&queue::open_read_only(&db)?, plan_id, task)?
+    {
+        return repair(repo, plan_id, task, e, &row);
     }
     approve_resolved(repo, &proposal::resolve(repo, plan_id, task)?, e)
 }
@@ -42,20 +45,7 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
     let plan_hash = git::hash_bytes(repo, amended.as_bytes())?;
     let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
     let destination_hash = approval::destination_hash(repo, &destination)?;
-    for (name, now, want) in [
-        ("proposal", &stall.key, &e.proposal),
-        ("plan", &plan_hash, &e.plan),
-        ("config", &config_hash, &e.config),
-        ("destination", &destination_hash, &e.destination),
-    ] {
-        if let Some(want) = want
-            && want != now
-        {
-            bail!(
-                "the confirmation no longer matches: {name} is {now}, not {want}; nothing was changed"
-            );
-        }
-    }
+    confirm(e, [&stall.key, &plan_hash, &config_hash, &destination_hash])?;
     let amended_plan = plan::parse(amended.as_bytes(), "plan.yaml", cfg.work.max_tasks)?;
     let task_hash = plan::task_hash(
         amended_plan
@@ -112,6 +102,58 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
     Ok(Done {
         proposal: now.key,
         approval: approved.id,
+        repaired: false,
+    })
+}
+
+fn confirm(e: &Expected, now: [&String; 4]) -> Result<()> {
+    let want = [&e.proposal, &e.plan, &e.config, &e.destination];
+    let names = ["proposal", "plan", "config", "destination"];
+    for ((name, now), want) in names.into_iter().zip(now).zip(want) {
+        if let Some(want) = want
+            && want != now
+        {
+            bail!(
+                "the confirmation no longer matches: {name} is {now}, not {want}; nothing was changed"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Finish an amendment recorded by an approval that stopped before step 4.
+/// Only the row is read: not the proposal record, not the ref.
+fn repair(
+    repo: &Path,
+    plan_id: &str,
+    task: &str,
+    e: &Expected,
+    row: &amendment::Amendment,
+) -> Result<Done> {
+    let already = || anyhow!("{task} of {plan_id} was already amended; nothing was written");
+    if row.installed {
+        return Err(already());
+    }
+    let (cfg, publish) = approval::publishing_config(repo)?;
+    let destination = approval::resolve(repo, &publish)?;
+    let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
+    let destination_hash = approval::destination_hash(repo, &destination)?;
+    confirm(
+        e,
+        [
+            &row.proposal,
+            &row.plan_after,
+            &config_hash,
+            &destination_hash,
+        ],
+    )?;
+    if !install(repo, plan_id, task)? {
+        return Err(already());
+    }
+    Ok(Done {
+        proposal: row.proposal.clone(),
+        approval: row.approval,
+        repaired: true,
     })
 }
 

@@ -986,3 +986,91 @@ fn help_lists_amend() {
         "{out}"
     );
 }
+
+// ---- installing an amended plan ----
+
+fn amendment_row(fx: &Fx, amended: &[u8]) -> PathBuf {
+    let file = plan_dir(fx).join("plan.yaml");
+    let h = |b: &[u8]| hm::git::hash_bytes(&fx.repo, b).unwrap();
+    let a = hm::amendment::Amendment {
+        plan_id: "p1".into(),
+        key: "a".into(),
+        proposal: "prop".into(),
+        attempt: 1,
+        commit: "c0ffee".into(),
+        task_hash: "th".into(),
+        plan_before: h(&std::fs::read(&file).unwrap()),
+        plan_after: h(amended),
+        approval: 1,
+        amended: amended.to_vec(),
+        installed: false,
+    };
+    hm::amendment::insert(&fx.db(), &a).unwrap();
+    file
+}
+
+fn installed(fx: &Fx) -> bool {
+    hm::amendment::get(&fx.db(), "p1", "a")
+        .unwrap()
+        .unwrap()
+        .installed
+}
+
+fn wakes(fx: &Fx) -> i64 {
+    work::wake_count(&fx.db()).unwrap()
+}
+
+fn amended_plan() -> String {
+    PLAN.replace("Title of a", "Better title")
+}
+
+#[test]
+fn install_replaces_the_plan_once() {
+    let fx = Fx::new();
+    let new = amended_plan();
+    let file = amendment_row(&fx, new.as_bytes());
+    let w = wakes(&fx);
+    assert!(hm::amend_approve::install(&fx.repo, "p1", "a").unwrap());
+    assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
+    assert!(installed(&fx));
+    assert_eq!(wakes(&fx), w + 1);
+    assert!(!hm::amend_approve::install(&fx.repo, "p1", "a").unwrap());
+    assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
+    assert_eq!(wakes(&fx), w + 1);
+}
+
+#[test]
+fn install_finishes_when_the_plan_is_already_amended() {
+    let fx = Fx::new();
+    let new = amended_plan();
+    let file = amendment_row(&fx, new.as_bytes());
+    std::fs::write(&file, &new).unwrap();
+    let w = wakes(&fx);
+    assert!(hm::amend_approve::install(&fx.repo, "p1", "a").unwrap());
+    assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
+    assert!(installed(&fx));
+    assert_eq!(wakes(&fx), w + 1);
+}
+
+#[test]
+fn install_refuses_a_plan_changed_by_something_else() {
+    let fx = Fx::new();
+    let file = amendment_row(&fx, amended_plan().as_bytes());
+    std::fs::write(&file, "other\n").unwrap();
+    let w = wakes(&fx);
+    let e = hm::amend_approve::install(&fx.repo, "p1", "a").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "the plan p1 was changed by something else; nothing was written"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"other\n");
+    assert!(!installed(&fx));
+    assert_eq!(wakes(&fx), w);
+}
+
+#[test]
+fn install_without_a_row_fails() {
+    let fx = Fx::new();
+    let e = hm::amend_approve::install(&fx.repo, "p1", "a").unwrap_err();
+    assert_eq!(e.to_string(), "a of p1 has no amendment");
+}

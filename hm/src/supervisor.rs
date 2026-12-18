@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
+use crate::amendment;
 use crate::approval::{self, Destination};
 use crate::backlog::{Backlog, Closing, Status};
 use crate::config::{self, Config};
@@ -545,6 +546,7 @@ impl Supervisor {
                 }
             }
             work::finish_attempt(&mut self.conn, thread, outcome, commit.as_deref())?;
+            self.drop_amend_ref(&attempt);
             eprintln!("hm work: {thread} is {}", outcome_name(outcome));
             self.slots.remove(thread);
             return Ok(());
@@ -1171,14 +1173,14 @@ impl Supervisor {
             && let Some(e) = &earlier
             && e.starts_used < snap.config.work.max_starts
         {
-            let branch = format!("hm/{}", e.newest_thread);
-            let kept = match git::branch_tip(&self.repo, &branch)? {
-                None => Err(format!("branch {branch} does not exist")),
-                Some(tip) if git::is_ancestor(&self.repo, &start, &tip)? => Ok(tip),
-                Some(tip) => Err(format!(
-                    "{branch} is at {tip}, which is not built on {start}"
-                )),
-            };
+            let kept = amendment::continue_from(
+                &self.conn,
+                &self.repo,
+                plan_id,
+                &task.key,
+                &e.newest_thread,
+                &start,
+            )?;
             match kept {
                 Ok(tip) => from_commit = Some(tip),
                 Err(why) => {
@@ -1565,6 +1567,28 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Remove the ref of an amendment once the attempt has its branch.
+    fn drop_amend_ref(&self, a: &Attempt) {
+        let done = amendment::drop_ref_if_started(
+            &self.conn,
+            &self.repo,
+            &a.plan_id,
+            &a.key,
+            a.number,
+            &a.thread_id,
+        );
+        if let Err(e) = done {
+            eprintln!("hm work: {}: {e:#}", a.thread_id);
+        }
+    }
+
+    /// Do that for every slot, whether or not its child is running.
+    fn drop_amend_refs(&mut self) {
+        for slot in self.slots.values() {
+            self.drop_amend_ref(&slot.attempt);
+        }
+    }
+
     /// Block until a child exits, or until the poll interval has passed and
     /// some attempt is waited on by its run lock; then settle what changed.
     fn wait(&mut self) -> Result<()> {
@@ -1587,6 +1611,7 @@ impl Supervisor {
             }
             if self.last_poll.elapsed() >= self.poll {
                 self.last_poll = Instant::now();
+                self.drop_amend_refs();
                 let waited: Vec<String> = self
                     .slots
                     .iter()

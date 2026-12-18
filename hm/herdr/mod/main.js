@@ -144,6 +144,15 @@ function stateLabel(state) {
   return { pr_open: "pull request open", needs_person: "needs you" }[state] ?? state;
 }
 
+// Time since a start given in seconds since the epoch: 5s, 4m, 1h 5m.
+function elapsedText(startedAt) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - Number(startedAt)));
+  if (!Number.isFinite(s)) return "";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
 export default class Hm extends View {
   init(_props, cx) {
     this.dialog = props()?.dialog ?? null;
@@ -324,6 +333,22 @@ export default class Hm extends View {
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
 
+  // The Planning section: one row per planner run, above the plans.
+  planningSection(t) {
+    const rows = this.data.planning.map((r) => {
+      const right = r.state === "running" ? elapsedText(r.started_at) : r.state;
+      const goal = String(r.goal ?? "").split("\n")[0];
+      return h_flex().id(`planning-${r.id}`).px(10).py(4).items_center().gap(8)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(goal))
+        .child(div().flex_none().text_size(12).text_color(r.state === "failed" ? t.blocked : r.state === "running" ? t.working : t.muted).child(right))
+        .when((r.actions ?? []).includes("dismiss"), (el) => el.child(this.button(t, `planning-details-${r.id}`, "Details…",
+          () => this.dialogFor("planning", { run: r.id, state: r.state, questions: r.questions ?? [], reason: r.reason ?? null, goal_text: r.goal_text ?? "" }, [620, 460]))));
+    });
+    return v_flex().id("hm-planning").flex_none().max_h(160).border_t_1().border_color(t.border)
+      .child(div().px(10).h(25).flex().items_center().font_semibold().child("Planning"))
+      .child(v_flex().id("hm-planning-rows").min_h(0).overflow_y_scrollbar().children(rows));
+  }
+
   supervisorRow(t) {
     const d = this.data;
     const parts = [];
@@ -386,6 +411,7 @@ export default class Hm extends View {
         .when(!!this.folder, (el) => el.child(this.button(t, "backlog", typeof this.backlogOpen === "number" ? `Backlog (${this.backlogOpen})` : "Backlog", () => this.dialogFor("backlog", {}, [720, 560]))))
         .child(this.button(t, "refresh", "Refresh", (_e, cx) => this.refresh(cx))))
       .when(!!this.data, (el) => el.child(this.supervisorRow(t)).child(this.needsYou(t)))
+      .when(!!this.data && Array.isArray(this.data.planning) && this.data.planning.length > 0, (el) => el.child(this.planningSection(t)))
       .child(body
         ? div().px(10).py(8).text_color(this.error ? t.blocked : t.muted).child(body)
         : v_flex().id("hm-plans").flex_1().min_h(0).overflow_y_scrollbar().children(active.map((p) => this.planBlock(t, p)))
@@ -473,6 +499,9 @@ export default class Hm extends View {
               ? `This attempt has no pull request, so hm clean will run with --abandon. It removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\nNothing is removed on the remote.`
               : `hm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree ${p.run_dir}/worktree\n  the local branch hm/${p.thread}\n  the same branch on the remote`)
             + "\n\nThe run folder and its records are kept.";
+        } else if (p.dialog === "planning") {
+          const what = p.state === "questions" ? (p.questions ?? []).map(String) : [String(p.reason ?? "")];
+          this.text = [...what, "", "Goal:", String(p.goal_text ?? "")].join("\n");
         } else if (p.dialog === "hold" || p.dialog === "release") {
           this.text = `${p.dialog === "hold" ? "Hold" : "Release"} starts in the repository ${p.folder}?\n\n`
             + (p.dialog === "hold" ? "No new task will start until you release." : "Tasks may start again.");
@@ -570,6 +599,7 @@ export default class Hm extends View {
       : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder, "--expect-repo", p.folder, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
       : p.dialog === "amend" ? ["plan", "amend", p.plan, p.key, "--approve", "--repo", p.folder, "--expect-repo", p.folder, "--expect-proposal", v.proposal, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
       : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir, "--expect-repo", p.folder, ...(p.abandon ? ["--abandon"] : [])]
+      : p.dialog === "planning" ? ["plan", "dismiss", p.run, "--repo", p.folder]
       : p.dialog === "hold" || p.dialog === "release" ? [p.dialog, "--repo", p.folder, "--expect-repo", p.folder]
       : [p.dialog, p.plan, p.key, "--repo", p.folder, "--expect-repo", p.folder, "--expect-approval", p.approval, "--expect-attempt", String(p.attempt)];
     this.running = true;
@@ -604,8 +634,8 @@ export default class Hm extends View {
   renderDialog(_cx) {
     const t = theme();
     const p = props() ?? {};
-    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, amend: `Reword ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog" }[p.dialog] ?? "hm";
-    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", amend: "Approve rewording", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
+    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, amend: `Reword ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog", planning: `Planner run ${p.run}` }[p.dialog] ?? "hm";
+    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", amend: "Approve rewording", hold: "Hold", release: "Release", clean: "Clean up", planning: "Dismiss" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
     const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(15).child(line)));

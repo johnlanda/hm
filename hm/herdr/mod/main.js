@@ -98,6 +98,33 @@ function approveContext(d) {
   return lines;
 }
 
+// The review of a plan as the text form of `hm queue` words it; empty when
+// there is none or its state is not known.
+function reviewText(r) {
+  if (r?.state === "running") return "review running";
+  if (r?.state === "none") return "not reviewed";
+  if (r?.state === "did not run") return "review did not run";
+  if (r?.state !== "done") return "";
+  const n = r.findings;
+  if (r.blocking > 0) return `review: ${r.blocking} blocking of ${n}`;
+  if (n === 0) return "review: no findings";
+  return n === 1 ? "review: 1 finding, none blocking" : `review: ${n} findings, none blocking`;
+}
+
+// Whether approving goes past a review that blocks or is missing.
+function needsAnyway(r) {
+  return r?.state === "none" || r?.state === "did not run" || (r?.state === "done" && r.blocking > 0);
+}
+
+// The first line of the approve dialog, from the preview's own review.
+function approveReason(r) {
+  if (r?.state === "none") return "The plan has not been reviewed.";
+  if (r?.state === "did not run") return `The plan review did not run: ${r.reason}`;
+  if (r?.state !== "done") return null;
+  const n = r.blocking ?? (Array.isArray(r.findings) ? r.findings.filter((f) => f.severity === "blocking").length : 0);
+  return n > 0 ? `The plan review found ${n} blocking ${n === 1 ? "finding" : "findings"}; approving does not resolve them.` : null;
+}
+
 function stateColor(t, state) {
   return { running: t.working, approved: t.accent, pr_open: t.accent, merged: t.done, needs_person: t.blocked }[state] ?? t.dim;
 }
@@ -262,7 +289,8 @@ export default class Hm extends View {
   }
 
   planBlock(t, plan) {
-    const status = `${plan.halted ?? "approved"}${plan.review?.state === "running" ? " · review running" : ""}`;
+    const review = reviewText(plan.review);
+    const status = `${plan.halted ?? "approved"}${review ? ` · ${review}` : ""}`;
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(12).text_color(plan.halted ? t.blocked : t.muted)
@@ -276,7 +304,7 @@ export default class Hm extends View {
     }
     if ((plan.actions ?? []).includes("approve")) {
       if (plan.review?.state === "running") head.child(this.disabledButton(t, `approve-${plan.id}`, "Review running"));
-      else head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
+      else head.child(this.button(t, `approve-${plan.id}`, needsAnyway(plan.review) ? "Approve anyway…" : "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
     }
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
@@ -402,6 +430,8 @@ export default class Hm extends View {
             this.preview = d;
             const lines = [];
             const context = approveContext(d);
+            const reason = approveReason(d.review);
+            if (reason) lines.push(reason, "");
             if (context.length) lines.push("Context (not part of what you approve):", ...context, "");
             lines.push("Tasks:");
             for (const k of d.tasks) {

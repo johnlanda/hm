@@ -230,6 +230,8 @@ USAGE
                                --abandon, for a thread with no pull request,
                                removes its worktree and local branch only.
   hm log    --run-dir <path>   Print the event log as JSON lines.
+  hm peek   --run-dir <path>   Print the builder and reviewer turns of the
+                               thread as a transcript, once. Writes nothing.
   hm check  --run-dir <path>   Check the stored state against the invariants.
 
   hm backlog list  [--repo <path>] [--all] [--json]
@@ -826,6 +828,14 @@ fn real_main() -> Result<ExitCode> {
         "notice" => notice(&opts),
         "pr" => pr(&opts, &raw),
         "clean" => clean(&opts, &raw),
+        "peek" => {
+            if let Some(name) = opts.keys().find(|n| n.as_str() != "run-dir") {
+                bail!("--{name} is not an option of `hm peek`");
+            }
+            let run_dir = Path::new(required(&opts, "run-dir")?);
+            print!("{}", hm::peek::transcript(run_dir)?);
+            Ok(ExitCode::SUCCESS)
+        }
         "log" => {
             let (store, cfg) = open_run(&opts)?;
             print!("{}", store.export_jsonl(str_field(&cfg, "id")?)?);

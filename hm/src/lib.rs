@@ -25,6 +25,7 @@ pub mod model;
 pub mod needs;
 pub mod notes;
 pub mod osc7501;
+pub mod peek;
 pub mod plan;
 pub mod plan_review;
 pub mod plan_run;

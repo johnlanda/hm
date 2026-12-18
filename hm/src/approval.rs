@@ -135,7 +135,7 @@ pub fn open(repo: &Path) -> Result<Connection> {
 }
 
 /// The configuration, which must exist and have `publish`.
-fn publishing_config(repo: &Path) -> Result<(config::Config, Publish)> {
+pub(crate) fn publishing_config(repo: &Path) -> Result<(config::Config, Publish)> {
     let cfg = config::load(repo)?.ok_or_else(|| {
         anyhow!(
             "{} does not exist; a plan is approved against a configuration",

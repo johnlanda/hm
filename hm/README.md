@@ -177,6 +177,8 @@ If the task's proposal key (plan, approval, attempt and tip) has changed by the 
 
 **The lock.** Only one run per proposal key at a time: the command takes the file `amend-<proposal key>.lock` in the plan's folder without waiting, and a second run beside it is refused. The file is never deleted. A second run for the same proposal key after the first finished replaces the record; if the stalled branch tip has changed, the key differs and the run takes its own lock and writes its own record.
 
+**Previewing.** `hm plan amend <plan id> <key> --preview` shows what an approval would install and writes nothing: no record, lock file, planning folder or database row, and it runs no planner. It resolves the task as above, reads the record for the task's current proposal key, and prints one JSON line with `version`, `plan`, `task`, `proposal`, `attempt`, `commit`, `before` and `after` (the task rendered from the stored and from the amended plan), `plan_hash` (of the amended plan's bytes), `config_hash`, `destination` and `destination_hash`, the last three as `hm plan preview` computes them. It exits 0, or 1 with the refusal of the task, `there is no proposal <proposal key> for <task> of <plan id>` (a tip that moved gives a new key, so an older record is never named), `the record amend-<proposal key>.json holds the key <other>`, or `the proposal <proposal key> has no rewording: <none or did not run>: <reason>`.
+
 **Approving.** Applying a proposal is not built yet; `hm plan amend <plan id> <key> --approve` fails with `hm plan amend --approve is not built yet` and exit 1 before anything else happens, and `claude` is not run.
 
 ## Stopping a running task

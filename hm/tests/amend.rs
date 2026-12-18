@@ -866,6 +866,114 @@ fn approve_is_not_built_yet() {
     assert!(amend_files(&fx).is_empty());
 }
 
+fn preview_cmd(fx: &Fx) -> std::process::Output {
+    fx.hm(&["plan", "amend", "p1", "a", "--preview"])
+        .output()
+        .unwrap()
+}
+
+fn plan_folder(fx: &Fx) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(plan_dir(fx))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn preview_prints_what_an_approval_would_install() {
+    let fx = Fx::new();
+    let s = stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[REWORD]);
+    assert!(amend_cmd(&fx, &c, &[]).status.success());
+    let files = plan_folder(&fx);
+    let o = preview_cmd(&fx);
+    assert!(o.status.success(), "{o:?}");
+    let out = text(&o.stdout);
+    assert_eq!(out.trim_end().lines().count(), 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["plan"], "p1");
+    assert_eq!(v["task"], "a");
+    assert_eq!(v["proposal"], s.key.as_str());
+    assert_eq!(v["attempt"], 1);
+    assert_eq!(v["commit"], s.commit.as_str());
+    assert_ne!(v["before"], v["after"]);
+    assert!(v["after"].as_str().unwrap().contains("New title"));
+    for k in ["config_hash", "destination_hash"] {
+        assert_eq!(v[k].as_str().unwrap().len(), 40, "{v}");
+    }
+    assert!(v["destination"].is_object());
+    let record = amend::read_record(&plan_dir(&fx), &s.key).unwrap().unwrap();
+    let amend::Outcome::Reworded { amended_plan } = record.outcome else {
+        panic!()
+    };
+    let f = fx.root.0.join("amended.yaml");
+    std::fs::write(&f, &amended_plan).unwrap();
+    let h = git(&fx.repo, &["hash-object", f.to_str().unwrap()]);
+    assert_eq!(v["plan_hash"], h.trim());
+    assert_eq!(plan_folder(&fx), files);
+}
+
+#[test]
+fn preview_without_a_record_fails() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let files = plan_folder(&fx);
+    let o = preview_cmd(&fx);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("there is no proposal"), "{o:?}");
+    assert_eq!(plan_folder(&fx), files);
+}
+
+#[test]
+fn preview_of_a_none_record_fails() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[r#"{"none":"a person must decide"}"#]);
+    assert!(amend_cmd(&fx, &c, &[]).status.success());
+    let o = preview_cmd(&fx);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("has no rewording"), "{o:?}");
+}
+
+#[test]
+fn preview_of_a_continued_task_is_refused() {
+    let fx = Fx::new();
+    stall(&fx);
+    fx.reviewed_thread(true);
+    fx.ok(&["continue", "p1", "a"]);
+    let o = preview_cmd(&fx);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("a is planned, not stalled"),
+        "{o:?}"
+    );
+}
+
+#[test]
+fn other_commands_refuse_preview() {
+    let fx = Fx::new();
+    let run_dir = fx.root.0.join("no-such-run");
+    let run_dir = run_dir.to_str().unwrap();
+    for args in [
+        vec!["pr", "--run-dir", run_dir, "--preview"],
+        vec!["plan", "preview", "p1", "--preview"],
+        vec!["queue", "--preview"],
+    ] {
+        let o = fx.hm(&args).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(
+            text(&o.stderr).contains("--preview is only an option of `hm plan amend`"),
+            "{args:?}: {o:?}"
+        );
+    }
+}
+
 #[test]
 fn help_lists_amend() {
     let o = Command::new(env!("CARGO_BIN_EXE_hm"))

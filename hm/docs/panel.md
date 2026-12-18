@@ -162,6 +162,17 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      whitespace collapsed); with no proposal, or one in an unknown
      state, it shows none.
 
+     **Planning.** When `hm queue --json` lists planner runs in
+     `planning`, a section headed `Planning` sits above the plans, also
+     when there are no plans. Each run is one row: the goal on one line,
+     and on the right the time since it started (`<s>s`, `<m>m` or
+     `<h>h <m>m`) while it runs, else `questions` or `failed`. The time
+     changes only when the panel redraws or refreshes. A run that may be
+     dismissed has a `Details…` button; its dialog shows the questions or
+     the reason and the goal text, and its `Dismiss` button runs
+     `hm plan dismiss <id>`. There is no log view, stop button or button
+     that starts the planner.
+
 P13. **Notifications.** Each line of the "Needs you" list has an identity
      that is stable across snapshots (repository, kind, and the plan,
      task, attempt or group it is about). The panel notifies when an

@@ -806,4 +806,53 @@ mod command {
         assert_eq!(env.calls(), 0);
         assert!(env.stored().is_empty());
     }
+
+    /// The run root `hm` picks for the repository under this env's HOME.
+    fn run_root(env: &Env) -> PathBuf {
+        let common = hm::git::common_dir(&env.repo).unwrap();
+        let hash = hm::git::hash_bytes(&env.repo, common.as_os_str().as_encoded_bytes()).unwrap();
+        env.root.0.join("home/.hm-runs").join(&hash[..12])
+    }
+
+    fn queued_ids(env: &Env) -> Vec<String> {
+        let o = env.hm(&["queue", "--json"], &[]);
+        assert!(o.status.success(), "{o:?}");
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let ids = v["planning"].as_array().unwrap().iter();
+        ids.map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn dismiss_removes_an_ended_run_from_the_queue() {
+        let env = Env::new("cmd-dismiss", true, &[]);
+        let root = run_root(&env);
+        let id = hm::plan_run::create(&root, b"Goal.").unwrap();
+        let run = hm::plan_run::begin(&root, &id).unwrap();
+        run.finish(&hm::plan_run::Ended::Failed {
+            reason: "no".into(),
+        })
+        .unwrap();
+        drop(run);
+        assert_eq!(queued_ids(&env), std::slice::from_ref(&id));
+        for _ in 0..2 {
+            let o = env.hm(&["plan", "dismiss", &id], &[]);
+            assert_eq!(o.status.code(), Some(0), "{o:?}");
+            assert_eq!(out(&o), format!("dismissed {id}\n"));
+            assert!(queued_ids(&env).is_empty());
+        }
+    }
+
+    #[test]
+    fn dismiss_refuses_a_run_in_progress_and_a_bad_id() {
+        let env = Env::new("cmd-dismiss-refuse", true, &[]);
+        let root = run_root(&env);
+        let id = hm::plan_run::create(&root, b"Goal.").unwrap();
+        let _held = hm::plan_run::begin(&root, &id).unwrap();
+        let o = env.hm(&["plan", "dismiss", &id], &[]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("still running"), "{}", err(&o));
+        assert_eq!(queued_ids(&env), [id]);
+        let o = env.hm(&["plan", "dismiss", "nonsense"], &[]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+    }
 }

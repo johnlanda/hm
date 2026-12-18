@@ -19,7 +19,6 @@ pub struct Expected {
     pub destination: Option<String>,
 }
 
-/// What an approval made.
 #[derive(Debug)]
 pub struct Done {
     pub proposal: String,
@@ -35,8 +34,8 @@ pub fn approve(repo: &Path, plan_id: &str, task: &str, e: &Expected) -> Result<D
     approve_resolved(repo, &proposal::resolve(repo, plan_id, task)?, e)
 }
 
-/// `approve` for a stall already resolved; its key must still be current,
-/// and only what `resolve_in` returns under the lock is used.
+/// `approve` for a stall already resolved; only what `resolve_in` returns
+/// under the lock is used.
 pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> Result<Done> {
     let (plan_id, task) = (stall.plan_id.as_str(), stall.task.as_str());
     let amended = proposal::reworded(repo, stall)?;

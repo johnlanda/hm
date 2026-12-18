@@ -243,13 +243,11 @@ pub fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
     resolve(repo, &format!("refs/heads/{branch}"))
 }
 
-/// Point the ref `name` at `commit`, making it if needed.
 pub fn update_ref(repo: &Path, name: &str, commit: &str) -> Result<()> {
     git_ok(repo, &["update-ref", name, commit])?;
     Ok(())
 }
 
-/// Delete the ref `name`.
 pub fn delete_ref(repo: &Path, name: &str) -> Result<()> {
     git_ok(repo, &["update-ref", "-d", name])?;
     Ok(())

@@ -40,7 +40,6 @@ fn one_line(s: &str) -> String {
 pub fn resolve(repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
     let db = approval::db_path(repo)?;
     if !db.is_file() {
-        // With no work database nothing has started: the task is planned.
         let (stored, _) = plan::load_stored_bytes(plan_id, repo)?;
         if !stored.tasks.iter().any(|t| t.key == task) {
             bail!("{plan_id} has no task {task}");
@@ -321,8 +320,7 @@ pub fn propose(repo: &Path, plan_id: &str, task: &str, path: Option<&OsStr>) -> 
     Ok(Proposed::Written(record))
 }
 
-/// The rewording of the proposal of `stall`: the amended plan text. Fails as
-/// `preview` does when there is no record or it holds no rewording.
+/// The amended plan text of the proposal of `stall`.
 pub(crate) fn reworded(repo: &Path, stall: &Stall) -> Result<String> {
     let (plan_id, task, key) = (&stall.plan_id, &stall.task, &stall.key);
     let plan_dir = plan::stored_dir(repo, plan_id)?;

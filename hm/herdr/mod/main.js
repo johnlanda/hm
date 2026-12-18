@@ -294,6 +294,8 @@ export default class Hm extends View {
     const buttons = [];
     if (k.state === "running" && k.run_dir)
       buttons.push(this.button(t, `log-${id}`, "Log", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`] })));
+    if (k.run_dir)
+      buttons.push(this.button(t, `peek-${id}`, "Peek", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", k.run_dir, "--follow"] })));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
     for (const a of ["cancel", "stop", "continue"])
       if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));

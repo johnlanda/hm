@@ -66,7 +66,7 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
 
     let first_line = task.lines().next().unwrap_or("");
     let title = first_line.strip_prefix("# ").unwrap_or(first_line);
-    let mut out = format!("thread {id}: {title}\n\n");
+    let mut out = format!("thread {}: {}\n\n", esc(id), esc(title));
 
     let mut passed = 0i64;
     let mut prev = first_prev.to_string();
@@ -111,8 +111,8 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
                     let _ = writeln!(
                         out,
                         "  noted: [{}] {}: {}",
-                        f.severity,
-                        f.key,
+                        esc(&f.severity),
+                        esc(&f.key),
                         one_line(&f.summary)
                     );
                 }
@@ -131,9 +131,9 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
                             let _ = writeln!(
                                 out,
                                 "  - [{}, {}] {}: {}",
-                                i.severity,
-                                i.scope,
-                                i.id,
+                                esc(&i.severity),
+                                esc(&i.scope),
+                                esc(&i.id),
                                 one_line(&i.summary)
                             );
                         }
@@ -257,7 +257,7 @@ fn files(repo: &str, prev: &str, commit: &str) -> String {
             if names.is_empty() {
                 "none".to_string()
             } else {
-                names.join(", ")
+                names.iter().map(|n| esc(n)).collect::<Vec<_>>().join(", ")
             }
         }
         _ => "(not recorded)".to_string(),
@@ -269,13 +269,29 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
+/// Control characters (escape sequences, tabs, stray carriage returns) shown
+/// as `\u{..}`, so that recorded text cannot reach the terminal as commands.
+fn esc(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The text on one line: each line break (`\r\n`, `\n` or `\r`) becomes one
+/// space, and everything else, adjacent spaces included, is kept.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    esc(&text.replace("\r\n", " ").replace(['\n', '\r'], " "))
 }
 
 fn indent(out: &mut String, text: &str) {
     for line in text.trim_end().lines() {
-        let _ = writeln!(out, "  {line}");
+        let _ = writeln!(out, "  {}", esc(line));
     }
 }
 
@@ -303,7 +319,14 @@ fn format_time(secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_time;
+    use super::{esc, format_time, one_line};
+
+    #[test]
+    fn line_breaks_become_spaces_and_controls_are_escaped() {
+        assert_eq!(one_line("a  b\nc\r\nd\re"), "a  b c d e");
+        assert_eq!(one_line("x\u{1b}[31my"), "x\\u{1b}[31my");
+        assert_eq!(esc("a\tb"), "a\\u{9}b");
+    }
 
     #[test]
     fn civil_dates() {

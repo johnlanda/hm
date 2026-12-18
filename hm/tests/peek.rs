@@ -269,7 +269,7 @@ fn an_empty_builder_body_is_read_from_the_log() {
     let g = h.claim(task);
     let finding = NewFinding {
         key: "f1".into(),
-        summary: "Left\nalone.".into(),
+        summary: "Left\nalone: a  b.".into(),
         severity: "minor".into(),
         filed_by: "builder".into(),
     };
@@ -306,7 +306,7 @@ thread t1: Implement the thing.
   From the log.
   Second line.
   files: (not recorded)
-  noted: [minor] f1: Left alone.
+  noted: [minor] f1: Left alone: a  b.
 
 [1970-01-01 01:00:01Z] gate, round 1: passed on c1
 

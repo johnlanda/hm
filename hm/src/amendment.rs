@@ -1,10 +1,13 @@
 //! The record of an amendment (rule M9 step 2): one row per task, kept in the
 //! work database. The primary key is what keeps a task to one amendment.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::engine::system_clock;
+use crate::git;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS amendments (
@@ -111,6 +114,77 @@ pub fn starts_used(conn: &Connection, plan_id: &str, key: &str) -> Result<i64> {
         params![plan_id, key, after],
         |r| r.get(0),
     )?)
+}
+
+/// The commit the next attempt of a task continues from (rule M10a): the
+/// amendment's recorded commit, kept by its ref, while no attempt after the
+/// amendment has a branch; else the tip of the newest attempt's branch. The
+/// inner `Err` is the reason it cannot be continued.
+pub fn continue_from(
+    conn: &Connection,
+    repo: &Path,
+    plan_id: &str,
+    key: &str,
+    newest_thread: &str,
+    start: &str,
+) -> Result<std::result::Result<String, String>> {
+    if let Some(a) = get(conn, plan_id, key)? {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id FROM attempts WHERE plan_id = ?1 AND key = ?2 AND number > ?3",
+        )?;
+        let threads = stmt
+            .query_map(params![plan_id, key, a.attempt], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut started = false;
+        for t in &threads {
+            started |= git::branch_tip(repo, &format!("hm/{t}"))?.is_some();
+        }
+        let name = ref_name(plan_id, key);
+        if !started && let Some(at) = git::resolve(repo, &name)? {
+            return Ok(if at != a.commit {
+                Err(format!(
+                    "{name} is at {at}, not at the recorded commit {}",
+                    a.commit
+                ))
+            } else if git::is_ancestor(repo, start, &at)? {
+                Ok(at)
+            } else {
+                Err(format!("{name} is at {at}, which is not built on {start}"))
+            });
+        }
+    }
+    let branch = format!("hm/{newest_thread}");
+    Ok(match git::branch_tip(repo, &branch)? {
+        None => Err(format!("branch {branch} does not exist")),
+        Some(tip) if git::is_ancestor(repo, start, &tip)? => Ok(tip),
+        Some(tip) => Err(format!(
+            "{branch} is at {tip}, which is not built on {start}"
+        )),
+    })
+}
+
+/// Remove the amendment's ref once attempt `number` of the task, made after
+/// the amendment, has its branch. True when the ref was removed.
+pub fn drop_ref_if_started(
+    conn: &Connection,
+    repo: &Path,
+    plan_id: &str,
+    key: &str,
+    number: i64,
+    thread: &str,
+) -> Result<bool> {
+    let Some(a) = get(conn, plan_id, key)? else {
+        return Ok(false);
+    };
+    let name = ref_name(plan_id, key);
+    if a.attempt >= number
+        || git::branch_tip(repo, &format!("hm/{thread}"))?.is_none()
+        || git::resolve(repo, &name)?.is_none()
+    {
+        return Ok(false);
+    }
+    git::delete_ref(repo, &name)?;
+    Ok(true)
 }
 
 pub fn mark_installed(conn: &Connection, plan_id: &str, key: &str) -> Result<()> {

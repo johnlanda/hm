@@ -1453,3 +1453,119 @@ fn a_repair_does_not_need_the_proposal_record() {
     std::fs::remove_file(plan_dir(&fx).join(format!("amend-{}.json", s.key))).unwrap();
     repaired(&fx, &file);
 }
+
+const REF: &str = "refs/hm/amend/p1/a";
+
+/// A task with a stalled attempt 1 whose branch is at the recorded commit,
+/// and an amendment of it with its ref. Returns `(start, recorded commit)`.
+fn amended_at_tip(fx: &Fx) -> (String, String) {
+    let (x, tip) = fx.stalled_attempt(Branch::Built);
+    let a = hm::amendment::Amendment {
+        plan_id: "p1".into(),
+        key: "a".into(),
+        proposal: "pr".into(),
+        attempt: 1,
+        commit: tip.clone(),
+        task_hash: "h".into(),
+        plan_before: "b".into(),
+        plan_after: "a".into(),
+        approval: 1,
+        amended: vec![],
+        installed: true,
+    };
+    hm::amendment::insert(&fx.db(), &a).unwrap();
+    git(&fx.repo, &["update-ref", REF, &tip]);
+    (x, tip)
+}
+
+/// A later attempt `n` of task `a`, with a branch at `commit` unless `None`.
+fn later(fx: &Fx, n: i64, commit: Option<&str>) {
+    fx.db()
+        .execute(
+            "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit, \
+             task_text, config_text, publish_json, approval_id, created_at) \
+             VALUES ('p1', 'a', ?1, ?2, x'', '', '', '', '', 1, 0)",
+            rusqlite::params![n, format!("p1-a-{n}")],
+        )
+        .unwrap();
+    if let Some(c) = commit {
+        git(&fx.repo, &["branch", &format!("hm/p1-a-{n}"), c]);
+    }
+}
+
+fn next(fx: &Fx, newest: &str, start: &str) -> Result<String, String> {
+    hm::amendment::continue_from(&fx.db(), &fx.repo, "p1", "a", newest, start).unwrap()
+}
+
+fn child_of(fx: &Fx, c: &str) -> String {
+    let tree = git(&fx.repo, &["rev-parse", &format!("{c}^{{tree}}")]);
+    git(&fx.repo, &["commit-tree", &tree, "-p", c, "-m", "z"])
+}
+
+#[test]
+fn the_ref_decides_while_no_later_attempt_has_a_branch() {
+    let fx = Fx::new();
+    let (x, tip) = amended_at_tip(&fx);
+    assert_eq!(next(&fx, "p1-a-1", &x), Ok(tip.clone()));
+    let newer = child_of(&fx, &tip);
+    git(&fx.repo, &["branch", "-f", "hm/p1-a-1", &newer]);
+    assert_eq!(next(&fx, "p1-a-1", &x), Ok(tip.clone()));
+    git(&fx.repo, &["branch", "-D", "hm/p1-a-1"]);
+    assert_eq!(next(&fx, "p1-a-1", &x), Ok(tip.clone()));
+    git(&fx.repo, &["update-ref", REF, &x]);
+    assert!(next(&fx, "p1-a-1", &x).unwrap_err().contains(REF));
+}
+
+#[test]
+fn without_the_ref_the_branch_tip_is_used() {
+    let fx = Fx::new();
+    let (x, tip) = amended_at_tip(&fx);
+    let newer = child_of(&fx, &tip);
+    git(&fx.repo, &["branch", "-f", "hm/p1-a-1", &newer]);
+    git(&fx.repo, &["update-ref", "-d", REF]);
+    assert_eq!(next(&fx, "p1-a-1", &x), Ok(newer));
+}
+
+#[test]
+fn a_later_attempt_with_a_branch_ends_the_use_of_the_ref() {
+    let fx = Fx::new();
+    let (x, tip) = amended_at_tip(&fx);
+    let t2 = child_of(&fx, &tip);
+    later(&fx, 2, Some(&t2));
+    assert_eq!(next(&fx, "p1-a-2", &x), Ok(t2));
+    later(&fx, 3, None);
+    let why = next(&fx, "p1-a-3", &x).unwrap_err();
+    assert_eq!(why, "branch hm/p1-a-3 does not exist");
+}
+
+#[test]
+fn the_ref_is_dropped_only_for_a_later_attempt_with_a_branch() {
+    let fx = Fx::new();
+    let (_, tip) = amended_at_tip(&fx);
+    let drop = |n: i64| {
+        let t = format!("p1-a-{n}");
+        hm::amendment::drop_ref_if_started(&fx.db(), &fx.repo, "p1", "a", n, &t).unwrap()
+    };
+    // At or before the amendment, though its branch exists.
+    assert!(!drop(1));
+    later(&fx, 2, None);
+    assert!(!drop(2));
+    assert_eq!(refat(&fx), tip);
+    // Open, no outcome, with a branch.
+    git(&fx.repo, &["branch", "hm/p1-a-2", &tip]);
+    assert!(drop(2));
+    assert_eq!(refs(&fx), "");
+    assert!(!drop(2));
+}
+
+#[test]
+fn cancelling_an_amended_task_removes_the_ref() {
+    let fx = Fx::new();
+    reworded(&fx);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(row(&fx).0, "planned");
+    assert_ne!(refs(&fx), "");
+    let out = hm::queue::cancel(&fx.repo, "p1", "a", &work::Expect::default()).unwrap();
+    assert_eq!(out, "Cancelled a of p1 (it was planned).\n");
+    assert_eq!(refs(&fx), "");
+}

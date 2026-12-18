@@ -21,6 +21,7 @@ use crate::model::Kind;
 use crate::needs;
 use crate::notes::task_issues;
 use crate::plan;
+use crate::proposal;
 use crate::work::{self, TaskRow};
 use crate::{approval, git};
 
@@ -69,9 +70,13 @@ pub struct QueuedTask {
     /// The attempts of a merged or cancelled task whose thread is not
     /// recorded as cleaned, newest first.
     pub cleanup: Vec<Uncleaned>,
-    /// `cancel`, `stop` and `continue`, in that order, as far as the
-    /// commands would accept them now.
+    /// `cancel`, `stop`, `continue` and `amend`, in that order, as far as the
+    /// commands would accept them now; `amend` only when the proposal is
+    /// `Ready`.
     pub actions: Vec<&'static str>,
+    /// For a stalled task of an approved plan that is eligible for a
+    /// proposal: the state of its proposal; `None` otherwise.
+    pub proposal: Option<proposal::State>,
 }
 
 /// An attempt of a merged or cancelled task whose thread is not recorded as
@@ -1053,6 +1058,20 @@ fn plans(
                 {
                     actions.push("continue");
                 }
+                // A stalled task of an approved plan: whether it has a
+                // proposal. Any failure shows none; the queue does not fail.
+                let proposal = (in_plan
+                    && approval == Approval::Approved
+                    && row.state == "needs_person"
+                    && row.reason.as_deref() == Some("stalled"))
+                .then(|| match proposal::check_in(checked, repo, &id, &row.key) {
+                    Ok(proposal::Check::Eligible(stall)) => proposal::state(repo, &stall).ok(),
+                    _ => None,
+                })
+                .flatten();
+                if matches!(proposal, Some(proposal::State::Ready { .. })) {
+                    actions.push("amend");
+                }
                 // Rule M10: only the attempts after the amendment count.
                 let after = amendment::get(checked, &id, &row.key)
                     .ok()
@@ -1061,6 +1080,7 @@ fn plans(
                 let starts_used = all.iter().filter(|a| a.number > after).count() as i64;
                 QueuedTask {
                     actions,
+                    proposal,
                     key: row.key,
                     title,
                     state: row.state,
@@ -1193,6 +1213,19 @@ fn task_json(t: &QueuedTask) -> Value {
         "starts_used": t.starts_used,
         "starts_allowed": t.starts_allowed,
         "actions": t.actions,
+        "proposal": t.proposal.as_ref().map(|p| match p {
+            proposal::State::None => json!({"state": "none"}),
+            proposal::State::Running => json!({"state": "running"}),
+            proposal::State::Ready { key, title } => {
+                json!({"state": "ready", "key": key, "title": title})
+            }
+            proposal::State::Declined { reason } => {
+                json!({"state": "declined", "reason": reason})
+            }
+            proposal::State::DidNotRun { reason } => {
+                json!({"state": "did not run", "reason": reason})
+            }
+        }),
         "cleanup": t.cleanup.iter().map(|c| json!({
             "thread": c.thread,
             "run_dir": c.run_dir,
@@ -1266,6 +1299,22 @@ pub fn to_text(q: &Queue) -> String {
                 None => {}
             }
             out.push('\n');
+            if let Some(p) = &t.proposal {
+                let one = crate::notes::one_line;
+                out.push_str(&match p {
+                    proposal::State::None => "    proposal: none\n".to_string(),
+                    proposal::State::Running => "    proposal: running\n".to_string(),
+                    proposal::State::Ready { title, .. } => {
+                        format!("    proposal: ready  {}\n", one(title))
+                    }
+                    proposal::State::Declined { reason } => {
+                        format!("    proposal: declined  {}\n", one(reason))
+                    }
+                    proposal::State::DidNotRun { reason } => {
+                        format!("    proposal: did not run  {}\n", one(reason))
+                    }
+                });
+            }
             for c in &t.cleanup {
                 out.push_str(&format!("    not cleaned  {}", c.thread));
                 if let Some(note) = &c.note {

@@ -375,6 +375,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                     "key",
                     "parent",
                     "pr_url",
+                    "proposal",
                     "reason",
                     "run_dir",
                     "starts_allowed",
@@ -401,7 +402,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                "waits_on": "stalled", "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
                "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
-               "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"]})
+               "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"], "proposal": null})
     );
     assert_eq!(
         tasks[0],
@@ -410,7 +411,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
                "reason": null, "parent": null, "attempt": null, "starts_used": 0,
-               "starts_allowed": 2, "cleanup": [], "actions": []})
+               "starts_allowed": 2, "cleanup": [], "actions": [], "proposal": null})
     );
     // Only an approved plan has a limit of starts to report.
     assert_eq!(plans[1]["tasks"][0]["starts_allowed"], Value::Null);

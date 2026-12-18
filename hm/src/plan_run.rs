@@ -9,6 +9,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -68,6 +69,10 @@ fn run_dir(run_root: &Path, id: &str) -> Result<PathBuf> {
 
 pub fn create(run_root: &Path, goal: &[u8]) -> Result<String> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    create_at(run_root, goal, secs)
+}
+
+fn create_at(run_root: &Path, goal: &[u8], secs: u64) -> Result<String> {
     let id = format!("run-{secs}-{}", std::process::id());
     let runs = runs_dir(run_root);
     fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
@@ -80,7 +85,9 @@ pub fn create(run_root: &Path, goal: &[u8]) -> Result<String> {
 
 /// Write `name` in `dir` under a temporary name and rename it into place.
 fn write_atomic(dir: &Path, name: &str, value: &Value) -> Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
     let mut f = File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
     f.write_all(value.to_string().as_bytes())?;
     f.sync_all()?;
@@ -261,6 +268,21 @@ pub fn dismiss(run_root: &Path, id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Drop the run and wait until its lock is seen released. A child process
+    /// forked by a concurrent test can hold a copy of the lock's descriptor
+    /// until it execs, which keeps the lock held for a moment after the drop.
+    fn release(run: PlanRun) {
+        let dir = run.dir.clone();
+        drop(run);
+        for _ in 0..500 {
+            if !locked(&dir).unwrap() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the lock of {} was not released", dir.display());
+    }
+
     fn root(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("hm-run-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -297,7 +319,7 @@ mod tests {
         assert!(begin(&r, &id).is_err());
         assert_eq!(list(&r).unwrap()[0].state, State::Running);
         assert_eq!(fs::read(run.log_path()).unwrap(), b"");
-        drop(run);
+        release(run);
         assert_eq!(
             list(&r).unwrap()[0].state,
             State::Ended(Ended::Failed {
@@ -310,8 +332,8 @@ mod tests {
     #[test]
     fn create_twice_in_a_second_is_refused() {
         let r = root("twice");
-        create(&r, b"a").unwrap();
-        assert!(create(&r, b"b").is_err());
+        create_at(&r, b"a", 100).unwrap();
+        assert!(create_at(&r, b"b", 100).is_err());
     }
 
     #[test]
@@ -327,7 +349,7 @@ mod tests {
             let id = create(&r, b"g").unwrap();
             let run = begin(&r, &id).unwrap();
             run.finish(&ended).unwrap();
-            drop(run);
+            release(run);
             assert_eq!(list(&r).unwrap()[0].state, State::Ended(ended));
         }
     }
@@ -340,7 +362,7 @@ mod tests {
         assert!(list(&r).unwrap().is_empty());
         let run = begin(&r, &id).unwrap();
         fs::write(r.join("plan-runs").join(&id).join("outcome.json"), b"{").unwrap();
-        drop(run);
+        release(run);
         assert_eq!(
             list(&r).unwrap()[0].state,
             State::Ended(Ended::Failed {
@@ -357,7 +379,7 @@ mod tests {
     fn goal_first_line_drops_carriage_return() {
         let r = root("goal");
         let id = create(&r, b"a\r\nb").unwrap();
-        drop(begin(&r, &id).unwrap());
+        release(begin(&r, &id).unwrap());
         let l = &list(&r).unwrap()[0];
         assert_eq!(l.goal_first_line, "a");
         assert_eq!(l.goal, "a\r\nb");
@@ -372,7 +394,7 @@ mod tests {
         let run = begin(&r, &id).unwrap();
         let e = dismiss(&r, &id).unwrap_err().to_string();
         assert!(e.contains("still running"));
-        drop(run);
+        release(run);
         dismiss(&r, &id).unwrap();
         dismiss(&r, &id).unwrap();
         assert!(list(&r).unwrap()[0].dismissed);

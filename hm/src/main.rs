@@ -81,6 +81,10 @@ USAGE
       Run a read-only Codex reviewer on stored plan <id> and store its findings
       in the plan's folder, one record per plan and goal. Advisory: approve is
       not affected. Exits 0 when the review completed, 1 when it did not run.
+  hm plan dismiss <run id> [--repo <path>]
+      Remove an ended planner run (questions or a failure) from the planning
+      list of `hm queue`. Refused for a run in progress; running it twice is
+      not an error. Nothing is deleted from the run folder.
   hm plan approve <id> [--repo <path>] [--expect-repo <dir>]
       [--expect-plan <hash>] [--expect-config <hash>] [--expect-destination <hash>]
       Record a person's approval of stored plan <id>: its hash, the hash of
@@ -539,7 +543,7 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(code));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review <id>, \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review|dismiss <id>, \
              hm plan amend <id> <key> or hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -549,7 +553,7 @@ fn real_main() -> Result<ExitCode> {
         let sub = sub.as_str();
         if !matches!(
             sub,
-            "check" | "import" | "approve" | "preview" | "render" | "review"
+            "check" | "import" | "approve" | "preview" | "render" | "review" | "dismiss"
         ) {
             bail!(PLAN_USAGE);
         }
@@ -584,6 +588,14 @@ fn real_main() -> Result<ExitCode> {
         if sub == "approve" {
             let expect_repo = raw.get("expect-repo").map(PathBuf::from);
             check_expected_repo(expect_repo.as_deref(), &repo)?;
+        }
+        if sub == "dismiss" {
+            let id = file
+                .to_str()
+                .ok_or_else(|| anyhow!("{file:?} is not a planner run id"))?;
+            hm::plan_run::dismiss(&hm::supervisor::default_run_root(&repo)?, id)?;
+            println!("dismissed {id}");
+            return Ok(ExitCode::SUCCESS);
         }
         if sub == "review" {
             let id = file

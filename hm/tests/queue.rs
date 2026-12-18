@@ -1148,6 +1148,60 @@ fn a_continued_stacked_task_reports_its_reason_parent_and_starts() {
     assert_eq!(b["thread"], "p1-b-2");
 }
 
+#[test]
+fn an_amended_task_counts_only_the_starts_after_the_amendment() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    work::ensure_tasks(&mut fx.db(), &id, &plan).unwrap();
+    let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    let task = &plan.tasks[0];
+    for n in 1..=2 {
+        work::record_attempt(
+            &mut fx.db(),
+            &NewAttempt {
+                plan_id: &id,
+                key: "a",
+                approval_id: approval.id,
+                run_root: &fx.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 3,
+                parent_key: None,
+            },
+        )
+        .unwrap();
+        work::finish_attempt(&mut fx.db(), &format!("{id}-a-{n}"), Outcome::Stalled, None).unwrap();
+        if n == 1 {
+            hm::amendment::insert(
+                &fx.db(),
+                &hm::amendment::Amendment {
+                    plan_id: id.clone(),
+                    key: "a".into(),
+                    proposal: "k".into(),
+                    attempt: 1,
+                    commit: "c".into(),
+                    task_hash: "h".into(),
+                    plan_before: "b".into(),
+                    plan_after: "a".into(),
+                    approval: approval.id,
+                    amended: vec![],
+                    installed: true,
+                },
+            )
+            .unwrap();
+            fx.set(&id, "a", "planned", None, None);
+        }
+    }
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["tasks"][0]["attempt"], 2);
+    assert_eq!(v["plans"][0]["tasks"][0]["starts_used"], 1);
+}
+
 /// Plan p1 of tasks a (merged, two attempts), b (cancelled, one attempt) and
 /// c (merged, its one attempt cleaned).
 fn uncleaned() -> Fx {

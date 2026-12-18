@@ -698,7 +698,7 @@ pub fn record_attempt_from(
         params![a.plan_id, a.key],
         |r| r.get(0),
     )?;
-    if used >= a.max_starts {
+    if crate::amendment::starts_used(&tx, a.plan_id, a.key)? >= a.max_starts {
         bail!("task {} has used its {} starts", a.key, a.max_starts);
     }
     let number = used + 1;
@@ -839,6 +839,8 @@ pub struct Earlier {
     pub newest_thread: String,
     /// How many attempts the task has.
     pub attempts: i64,
+    /// The attempts that count against `work.max_starts` (rule M10).
+    pub starts_used: i64,
 }
 
 /// `None` for a task with no attempt.
@@ -865,6 +867,7 @@ pub fn earlier_attempts(conn: &Connection, plan_id: &str, key: &str) -> Result<O
         parent_key,
         newest_thread,
         attempts,
+        starts_used: crate::amendment::starts_used(conn, plan_id, key)?,
     }))
 }
 
@@ -929,11 +932,7 @@ pub fn check_continue(
             None => bail!("{key} is {state}, which cannot be continued"),
         }
     }
-    let used: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2",
-        params![plan_id, key],
-        |r| r.get(0),
-    )?;
+    let used = crate::amendment::starts_used(conn, plan_id, key)?;
     if used >= max_starts {
         bail!("{key} has used its {used} starts");
     }
@@ -2944,6 +2943,48 @@ mod tests {
         let e = continue_task(&mut c, "p3", key, id, max).unwrap_err();
         assert!(format!("{e:#}").contains(says), "{e:#}");
         assert_eq!(rows(&c), before);
+    }
+
+    #[test]
+    fn starts_after_an_amendment_are_the_ones_that_count() {
+        let (c, id) = stalled(1, "stalled", "stalled");
+        let mut c = c;
+        c.execute_batch(crate::amendment::SCHEMA).unwrap();
+        let am = crate::amendment::Amendment {
+            plan_id: "p3".into(),
+            key: "a".into(),
+            proposal: "p".into(),
+            attempt: 1,
+            commit: "c".into(),
+            task_hash: "h".into(),
+            plan_before: "b".into(),
+            plan_after: "a".into(),
+            approval: id,
+            amended: vec![],
+            installed: false,
+        };
+        crate::amendment::insert(&c, &am).unwrap();
+        c.execute("UPDATE tasks SET state = 'planned', reason = NULL", [])
+            .unwrap();
+        let at = record_attempt(&mut c, &new("a", id, 1)).unwrap();
+        assert_eq!(at.thread_id, "p3-a-2");
+        c.execute(
+            "UPDATE attempts SET outcome = 'stalled' WHERE number = 2",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET state = 'needs_person', reason = 'stalled'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(check_continue(&c, "p3", "a", id, 2).unwrap(), "p3-a-2");
+        let e = check_continue(&c, "p3", "a", id, 1).unwrap_err();
+        assert_eq!(e.to_string(), "a has used its 1 starts");
+        c.execute("UPDATE tasks SET state = 'planned', reason = NULL", [])
+            .unwrap();
+        let e = record_attempt(&mut c, &new("a", id, 1)).unwrap_err();
+        assert_eq!(e.to_string(), "task a has used its 1 starts");
     }
 
     #[test]

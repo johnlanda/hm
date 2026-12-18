@@ -345,6 +345,34 @@ fn an_ineligible_task_is_refused_with_its_line() {
 }
 
 #[test]
+fn an_amended_task_is_refused() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Built);
+    let approval = approval::latest(&fx.repo, "p1").unwrap().unwrap();
+    hm::amendment::insert(
+        &fx.db(),
+        &hm::amendment::Amendment {
+            plan_id: "p1".into(),
+            key: "a".into(),
+            proposal: "k".into(),
+            attempt: 1,
+            commit: "c".into(),
+            task_hash: "h".into(),
+            plan_before: "b".into(),
+            plan_after: "a".into(),
+            approval: approval.id,
+            amended: vec![],
+            installed: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        err(proposal::resolve(&fx.repo, "p1", "a")),
+        "a was amended before"
+    );
+}
+
+#[test]
 fn an_edited_plan_does_not_verify() {
     let fx = Fx::new();
     fx.stalled_attempt(Branch::Built);

@@ -688,7 +688,14 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
         let mut run_dir = None;
         let mut abandon = None;
         let actions = match kind {
-            "needs_person" | "blocked" => task.map_or_else(Vec::new, |t| t.actions.clone()),
+            // `amend` belongs to the task's own entry only.
+            "needs_person" | "blocked" => task.map_or_else(Vec::new, |t| {
+                t.actions
+                    .iter()
+                    .copied()
+                    .filter(|a| *a != "amend")
+                    .collect()
+            }),
             "publish" => {
                 // Where the newest attempt is, as the task's own entry says.
                 run_dir = task

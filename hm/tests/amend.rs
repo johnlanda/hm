@@ -540,6 +540,15 @@ fn record_for(fx: &Fx, outcome: amend::Outcome) {
     amend::write_record(&plan_dir(fx), &record).unwrap();
 }
 
+/// The line of the text form right after the line of task `a`.
+fn line_after_task_a(text: &str) -> String {
+    let mut lines = text.lines();
+    lines
+        .find(|l| l.starts_with("  a  "))
+        .unwrap_or_else(|| panic!("no line for a in {text}"));
+    lines.next().unwrap_or_default().to_string()
+}
+
 #[test]
 fn the_queue_shows_the_proposal_of_a_stalled_task() {
     let fx = Fx::new();
@@ -548,7 +557,7 @@ fn the_queue_shows_the_proposal_of_a_stalled_task() {
     assert_eq!(p, json!({"state": "none"}));
     assert!(!actions.contains(&"amend".to_string()), "{actions:?}");
     let text = fx.ok(&["queue"]);
-    assert!(text.contains("\n    proposal: none\n"), "{text}");
+    assert_eq!(line_after_task_a(&text), "    proposal: none");
 
     let key = proposal::resolve(&fx.repo, "p1", "a").unwrap().key;
     record_for(
@@ -564,10 +573,17 @@ fn the_queue_shows_the_proposal_of_a_stalled_task() {
     );
     assert_eq!(actions.last().map(String::as_str), Some("amend"));
     let text = fx.ok(&["queue"]);
-    assert!(
-        text.contains("\n    proposal: ready  New title\n"),
-        "{text}"
-    );
+    assert_eq!(line_after_task_a(&text), "    proposal: ready  New title");
+    // `amend` is the task's action only; the `needs_you` entry keeps its own.
+    let o = fx.hm(&["queue", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let entry = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "needs_person" && n["key"] == "a")
+        .unwrap();
+    assert_eq!(entry["actions"], json!(["cancel", "continue"]));
 
     record_for(
         &fx,

@@ -49,13 +49,31 @@ pub fn resolve(repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
     resolve_in(&queue::open_read_only(&db)?, repo, plan_id, task)
 }
 
+/// Whether a task is eligible for a proposal, and if not, why.
+#[derive(Debug)]
+pub enum Check {
+    Eligible(Stall),
+    /// The stalled branch is missing or not built on the start commit.
+    Branch(String),
+    /// Any other reason, as one line.
+    No(String),
+}
+
 pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> Result<Stall> {
+    match check_in(conn, repo, plan_id, task)? {
+        Check::Eligible(s) => Ok(s),
+        Check::Branch(l) | Check::No(l) => bail!("{l}"),
+    }
+}
+
+/// Like `resolve_in`, telling a branch failure from the other reasons.
+pub fn check_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> Result<Check> {
     let (stored, plan_bytes) = plan::load_stored_bytes(plan_id, repo)?;
     if !stored.tasks.iter().any(|t| t.key == task) {
-        bail!("{plan_id} has no task {task}");
+        return Ok(Check::No(format!("{plan_id} has no task {task}")));
     }
     if crate::amendment::get(conn, plan_id, task)?.is_some() {
-        bail!("{task} was amended before");
+        return Ok(Check::No(format!("{task} was amended before")));
     }
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -66,20 +84,21 @@ pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> 
         .optional()?;
     let (state, reason) = row.unwrap_or_else(|| ("planned".to_string(), None));
     if (state.as_str(), reason.as_deref()) != ("needs_person", Some("stalled")) {
-        match reason {
-            Some(r) => bail!("{task} is {state} ({r}), not stalled"),
-            None => bail!("{task} is {state}, not stalled"),
-        }
+        return Ok(Check::No(match reason {
+            Some(r) => format!("{task} is {state} ({r}), not stalled"),
+            None => format!("{task} is {state}, not stalled"),
+        }));
     }
 
-    let approval = approval::verify_in(conn, repo, plan_id)
-        .map_err(|e| {
-            anyhow!(
+    let approval = match approval::verify_in(conn, repo, plan_id) {
+        Ok(a) => a.id,
+        Err(e) => {
+            return Ok(Check::No(format!(
                 "the newest approval of {plan_id} does not verify: {}",
                 one_line(&format!("{e:#}"))
-            )
-        })?
-        .id;
+            )));
+        }
+    };
 
     type Row = (i64, String, Vec<u8>, String, Option<String>);
     let newest: Option<Row> = conn
@@ -91,20 +110,24 @@ pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> 
         )
         .optional()?;
     let Some((attempt, thread, run_dir, start_commit, outcome)) = newest else {
-        bail!("{task} has no attempt");
+        return Ok(Check::No(format!("{task} has no attempt")));
     };
     if outcome.as_deref() != Some("stalled") {
-        bail!("the newest attempt of {task}, {thread}, did not stall");
+        return Ok(Check::No(format!(
+            "the newest attempt of {task}, {thread}, did not stall"
+        )));
     }
     let branch = format!("hm/{thread}");
     let Some(commit) = git::branch_tip(repo, &branch)? else {
-        bail!("branch {branch} does not exist");
+        return Ok(Check::Branch(format!("branch {branch} does not exist")));
     };
     if !git::is_ancestor(repo, &start_commit, &commit)? {
-        bail!("{branch} is at {commit}, which is not built on {start_commit}");
+        return Ok(Check::Branch(format!(
+            "{branch} is at {commit}, which is not built on {start_commit}"
+        )));
     }
     let key = amend::key(&plan_bytes, approval, task, attempt, &commit)?;
-    Ok(Stall {
+    Ok(Check::Eligible(Stall {
         plan_id: plan_id.to_string(),
         task: task.to_string(),
         plan_bytes,
@@ -115,7 +138,60 @@ pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> 
         start_commit,
         commit,
         key,
+    }))
+}
+
+/// The state of the proposal of a stall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    None,
+    Running,
+    Ready { key: String, title: String },
+    Declined { reason: String },
+    DidNotRun { reason: String },
+}
+
+/// The state of the proposal of `stall`, from its lock and its record.
+pub fn state(repo: &Path, stall: &Stall) -> Result<State> {
+    let plan_dir = plan::stored_dir(repo, &stall.plan_id)?;
+    let key = &stall.key;
+    if in_progress(&plan_dir, key)? {
+        return Ok(State::Running);
+    }
+    let Some(record) = amend::read_record(&plan_dir, key)? else {
+        return Ok(State::None);
+    };
+    if record.key != *key {
+        return Ok(State::None);
+    }
+    Ok(match record.outcome {
+        amend::Outcome::Reworded { amended_plan } => {
+            let p = plan::parse(amended_plan.as_bytes(), "plan.yaml", i64::MAX)?;
+            let t = p
+                .tasks
+                .iter()
+                .find(|t| t.key == stall.task)
+                .ok_or_else(|| anyhow!("{} has no task {}", stall.plan_id, stall.task))?;
+            State::Ready {
+                key: key.clone(),
+                title: t.title.clone(),
+            }
+        }
+        amend::Outcome::None { reason } => State::Declined { reason },
+        amend::Outcome::DidNotRun { reason } => State::DidNotRun { reason },
     })
+}
+
+/// The keys of the tasks of the plan that stalled, ordered by key.
+pub fn stalled_keys(conn: &Connection, plan_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT key FROM tasks WHERE plan_id = ?1 AND state = 'needs_person'
+           AND reason = 'stalled' ORDER BY key",
+    )?;
+    let keys = stmt
+        .query_map(params![plan_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(keys)
 }
 
 /// One review round of the stalled attempt.

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::amendment;
 use crate::engine::system_clock;
 use crate::plan::{self, Plan};
 
@@ -1714,7 +1715,9 @@ pub fn blocked_by_needs<'a>(
 /// `task_hash` of its plan task differs from the one stored with the attempt
 /// (any field changed, including `needs` and `backlog`, whatever the render
 /// says). An attempt with a null `task_hash` (recorded before the column
-/// existed) counts as unchanged.
+/// existed) counts as unchanged. A task with an amendment must instead have
+/// the amendment's `task_hash`, and only attempts numbered after the amendment
+/// are compared.
 pub(crate) fn check_attempts_unchanged(
     conn: &Connection,
     plan_id: &str,
@@ -1729,22 +1732,31 @@ pub(crate) fn check_attempts_unchanged(
     )?;
     let column = if has_hash { "task_hash" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
-        "SELECT key, thread_id, {column} FROM attempts WHERE plan_id = ?1 ORDER BY id"
+        "SELECT key, thread_id, {column}, number FROM attempts WHERE plan_id = ?1 ORDER BY id"
     ))?;
     let rows = stmt.query_map(params![plan_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     for row in rows {
-        let (key, thread, stored) = row?;
+        let (key, thread, stored, number) = row?;
         let task = plan
             .tasks
             .iter()
             .find(|t| t.key == key)
             .ok_or_else(|| anyhow!("task {key} has attempt {thread} but is not in the plan"))?;
+        if let Some(am) = amendment::get(conn, plan_id, &key)? {
+            if am.task_hash != plan::task_hash(task)? {
+                bail!("task {key} differs from its amendment");
+            }
+            if number <= am.attempt {
+                continue;
+            }
+        }
         if let Some(stored) = stored
             && stored != plan::task_hash(task)?
         {
@@ -2497,6 +2509,71 @@ mod tests {
             .unwrap();
         check_attempts_unchanged(&c, "p3", &edited).unwrap();
         assert_eq!(open_attempts(&c).unwrap()[0].task_hash, None);
+    }
+
+    fn amend(c: &Connection, key: &str, task_hash: String, attempt: i64, approval: i64) {
+        let am = amendment::Amendment {
+            plan_id: "p3".into(),
+            key: key.into(),
+            proposal: "pr".into(),
+            attempt,
+            commit: "c".into(),
+            task_hash,
+            plan_before: "x".into(),
+            plan_after: "y".into(),
+            approval,
+            amended: vec![],
+            installed: false,
+        };
+        amendment::insert(c, &am).unwrap();
+    }
+
+    #[test]
+    fn amended_task_is_checked_by_its_recorded_hash() {
+        let (mut c, plan, id) = setup();
+        c.execute_batch(amendment::SCHEMA).unwrap();
+        record_attempt(&mut c, &new("a", id, 3)).unwrap(); // hash "hash"
+        let hash = plan::task_hash(&plan.tasks[0]).unwrap();
+        amend(&c, "a", hash.clone(), 1, id);
+        // Attempt 1 has another hash but predates the amendment.
+        check_attempts_unchanged(&c, "p3", &plan).unwrap();
+        let edited = plan_of(&[("a", &["other"], &[]), ("b", &["y"], &["a"])]);
+        let err = check_attempts_unchanged(&c, "p3", &edited)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "task a differs from its amendment");
+        // An attempt after the amendment is compared as before.
+        c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'a'", [])
+            .unwrap();
+        record_attempt(&mut c, &new("a", id, 3)).unwrap();
+        let err = check_attempts_unchanged(&c, "p3", &plan)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "task a has changed since attempt p3-a-2 started it");
+        c.execute(
+            "UPDATE attempts SET task_hash = ?1 WHERE number = 2",
+            [&hash],
+        )
+        .unwrap();
+        check_attempts_unchanged(&c, "p3", &plan).unwrap();
+    }
+
+    #[test]
+    fn another_task_changing_is_refused_beside_an_amendment() {
+        let (mut c, plan, id) = setup();
+        c.execute_batch(amendment::SCHEMA).unwrap();
+        let hash = plan::task_hash(&plan.tasks[0]).unwrap();
+        amend(&c, "a", hash, 0, id);
+        let hb = plan::task_hash(&plan.tasks[1]).unwrap();
+        let mut n = new("b", id, 2);
+        n.task_hash = &hb;
+        record_attempt(&mut c, &n).unwrap();
+        check_attempts_unchanged(&c, "p3", &plan).unwrap();
+        let edited = plan_of(&[("a", &["x"], &[]), ("b", &["z"], &["a"])]);
+        let err = check_attempts_unchanged(&c, "p3", &edited)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "task b has changed since attempt p3-b-1 started it");
     }
 
     #[test]

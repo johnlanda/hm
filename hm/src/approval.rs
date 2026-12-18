@@ -275,22 +275,23 @@ fn preview_review(
     bytes: &[u8],
     goal: &plan::GoalState,
 ) -> serde_json::Value {
-    use crate::plan_review::{Outcome, key, read_record};
-    let record = key(bytes, goal)
-        .and_then(|k| read_record(&plan::stored_dir(repo, id)?, &k))
-        .ok();
-    match record {
-        None => serde_json::json!({
-            "state": "did not run", "reason": "the review record cannot be read",
-        }),
-        Some(None) => serde_json::json!({"state": "none"}),
-        Some(Some(r)) => match r.outcome {
-            Outcome::DidNotRun { reason } => {
-                serde_json::json!({"state": "did not run", "reason": reason})
-            }
+    use crate::plan_review::{Outcome, Status, key, status};
+    let state = key(bytes, goal)
+        .and_then(|k| Ok(status(&plan::stored_dir(repo, id)?, &k)))
+        .unwrap_or_else(|_| Status::DidNotRun("the review record cannot be read".into()));
+    match state {
+        Status::None => serde_json::json!({"state": "none"}),
+        Status::Running => serde_json::json!({"state": "running"}),
+        Status::DidNotRun(reason) => {
+            serde_json::json!({"state": "did not run", "reason": reason})
+        }
+        Status::Done(r) => match r.outcome {
             Outcome::Done { findings } => serde_json::json!({
                 "state": "done", "commit": r.commit, "findings": findings,
             }),
+            Outcome::DidNotRun { reason } => {
+                serde_json::json!({"state": "did not run", "reason": reason})
+            }
         },
     }
 }

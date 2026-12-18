@@ -190,7 +190,10 @@ G16. **Storing.** One record per key, in the plan's folder, in a file
      findings or `did not run` with a reason: a time-out, Codex missing,
      an invalid answer, a `planned_at` that names no commit of the
      repository, a fetch that failed, or a declared goal that is missing.
-     `plan.review_minutes` (default 10) limits one review.
+     `plan.review_minutes` (default 10) limits one review. A review
+     holds an exclusive lock on `review-<key>.lock` in the plan's folder
+     while it runs, and deletes any earlier record of the key when it
+     starts; a second review of the same key is refused while it holds.
 
 G17. **Advisory.** A review never changes what `hm plan approve` accepts.
      `hm plan review` exits 0 when a review completed, with or without
@@ -215,8 +218,11 @@ G18. **Preview.** `hm plan preview <id>` adds three members to its JSON.
        tasks that name it, possibly none; a hand-written plan may name one
        entry in two tasks).
      - `review`: `{"state": "none"}` when no record has the current key;
-       `{"state": "did not run", "reason": ...}` for such a record, or
-       when the record with that key cannot be read;
+       `{"state": "running"}` while a review holds `review-<key>.lock`;
+       `{"state": "did not run", "reason": ...}` for such a record, when
+       the record with that key or the lock cannot be read, or, with the
+       reason `the review ended without a record`, when the lock file
+       exists, no review holds it and there is no record;
        `{"state": "done", "commit": ..., "findings": [...]}` otherwise.
 
      Nothing about these three members makes the preview fail. A plan or

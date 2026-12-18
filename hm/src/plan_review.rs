@@ -2,13 +2,13 @@
 //! answer, and reading and writing the record file.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -197,6 +197,9 @@ pub fn review_within(
     let plan_dir = crate::plan::stored_dir(repo, id)?;
     let goal = crate::plan::goal_state(&plan, &plan_dir);
     let key = key(&stored.bytes, &goal)?;
+    // Held until the record is written.
+    let _lock = ReviewLock::take(&plan_dir, &key)?;
+    discard_record(&plan_dir, &key)?;
     let record = |commit: Option<String>, outcome: Outcome| Record {
         version: 1,
         key: key.clone(),
@@ -271,6 +274,91 @@ pub fn review_within(
     // A folder that cannot be removed must not discard the outcome.
     let _ = folder.remove();
     finish(record(Some(commit), outcome))
+}
+
+/// Delete the record of the key, so a review that dies leaves no earlier one.
+fn discard_record(plan_dir: &Path, key: &str) -> Result<()> {
+    let path = plan_dir.join(format!("review-{key}.json"));
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(anyhow!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// The exclusive lock a running review holds. The file is never deleted.
+pub struct ReviewLock {
+    _file: File,
+}
+
+fn lock_path(plan_dir: &Path, key: &str) -> std::path::PathBuf {
+    plan_dir.join(format!("review-{key}.lock"))
+}
+
+impl ReviewLock {
+    /// Take the lock without waiting.
+    pub fn take(plan_dir: &Path, key: &str) -> Result<ReviewLock> {
+        let path = lock_path(plan_dir, key);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(ReviewLock { _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                bail!("a review of this plan and goal is already running")
+            }
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("cannot lock {}", path.display()))
+            }
+        }
+    }
+}
+
+/// Whether a process holds the review lock of the key.
+pub fn running(plan_dir: &Path, key: &str) -> Result<bool> {
+    let path = lock_path(plan_dir, key);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+/// The state of the review of a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    None,
+    Running,
+    Done(Record),
+    DidNotRun(String),
+}
+
+pub fn status(plan_dir: &Path, key: &str) -> Status {
+    match running(plan_dir, key) {
+        Ok(true) => return Status::Running,
+        Err(_) => return Status::DidNotRun("the review lock cannot be read".into()),
+        Ok(false) => {}
+    }
+    match read_record(plan_dir, key) {
+        Err(_) => Status::DidNotRun("the review record cannot be read".into()),
+        Ok(Some(r)) => match &r.outcome {
+            Outcome::DidNotRun { reason } => Status::DidNotRun(reason.clone()),
+            Outcome::Done { .. } => Status::Done(r),
+        },
+        Ok(None) if lock_path(plan_dir, key).exists() => {
+            Status::DidNotRun("the review ended without a record".into())
+        }
+        Ok(None) => Status::None,
+    }
 }
 
 struct Codex<'a> {
@@ -587,6 +675,41 @@ mod tests {
             describe(&done("k")),
             "review: done, 2 findings, 1 blocking\nblocking a: no good here\nminor plan: meh\n"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_follows_the_lock_and_the_record() {
+        let d = dir("status");
+        assert_eq!(status(&d, "k"), Status::None);
+        let lock = ReviewLock::take(&d, "k").unwrap();
+        assert_eq!(status(&d, "k"), Status::Running);
+        let e = ReviewLock::take(&d, "k").err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "a review of this plan and goal is already running"
+        );
+        drop(lock);
+        // A child forked by a parallel test may briefly hold a copy of the
+        // descriptor, and so the lock, until it execs.
+        let settled = |d: &Path| {
+            for _ in 0..200 {
+                if status(d, "k") != Status::Running {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            status(d, "k")
+        };
+        let ended = Status::DidNotRun("the review ended without a record".into());
+        assert_eq!(settled(&d), ended);
+        write_record(&d, &done("k")).unwrap();
+        assert_eq!(status(&d, "k"), Status::Done(done("k")));
+        // A review that took the lock and died leaves no old findings.
+        let lock = ReviewLock::take(&d, "k").unwrap();
+        discard_record(&d, "k").unwrap();
+        drop(lock);
+        assert_eq!(settled(&d), ended);
         let _ = fs::remove_dir_all(&d);
     }
 

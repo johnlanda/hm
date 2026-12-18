@@ -161,7 +161,7 @@ impl Env {
         let mut names: Vec<_> = std::fs::read_dir(self.plan_dir(id))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("review-"))
+            .filter(|n| n.starts_with("review-") && !n.ends_with(".lock"))
             .collect();
         names.sort();
         names

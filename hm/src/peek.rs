@@ -16,6 +16,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::engine::Verdict;
+use crate::steps::{esc, one_line, steps};
 use crate::{git, proc};
 
 const NOT_RECORDED: &str = "  (not recorded)\n";
@@ -30,6 +31,9 @@ struct ThreadRow {
     builder: String,
     reviewer: String,
     approved_commit: Option<String>,
+    outstanding: Option<i64>,
+    /// The commit of the outstanding message.
+    commit: Option<String>,
 }
 
 struct Event {
@@ -48,7 +52,13 @@ struct Finding {
 /// The thread's transcript, ending with a newline.
 pub fn transcript(run_dir: &Path) -> Result<String> {
     let t = parts(run_dir)?;
-    Ok(format!("{}{}{}", t.heading, t.blocks.concat(), t.state))
+    Ok(format!(
+        "{}{}{}{}",
+        t.heading,
+        t.blocks.concat(),
+        t.state,
+        t.steps.iter().map(|s| format!("{s}\n")).collect::<String>()
+    ))
 }
 
 /// The transcript in pieces: each block is the text `hm peek` prints for one
@@ -57,6 +67,24 @@ struct Parts {
     heading: String,
     blocks: Vec<String>,
     state: String,
+    /// Step lines of the turn in progress, if its events file exists.
+    steps: Vec<String>,
+}
+
+/// The events file of the turn in progress, relative to the run folder.
+fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
+    if state.starts_with("now: builder working") {
+        Some(format!(
+            "logs/builder-message-{}.events.jsonl",
+            t.outstanding?
+        ))
+    } else if state.starts_with("now: reviewer working") {
+        t.outstanding?;
+        let sha = short(t.commit.as_deref()?);
+        Some(format!("logs/verdict-round-{}-{sha}.events.jsonl", t.round))
+    } else {
+        None
+    }
 }
 
 fn parts(run_dir: &Path) -> Result<Parts> {
@@ -167,10 +195,16 @@ fn parts(run_dir: &Path) -> Result<Parts> {
     }
 
     let state = format!("{}\n", state_line(&thread, &events));
+    let worktree = run.get("worktree").and_then(Value::as_str).unwrap_or("");
+    let steps = events_file(&thread, &state)
+        .and_then(|f| std::fs::read(run_dir.join(f)).ok())
+        .map(|bytes| steps(&bytes, Path::new(worktree)))
+        .unwrap_or_default();
     Ok(Parts {
         heading,
         blocks,
         state,
+        steps,
     })
 }
 
@@ -215,8 +249,9 @@ fn read(conn: &Connection, id: &str) -> Result<(ThreadRow, Vec<Event>, Vec<Findi
     let tx = conn.unchecked_transaction()?;
     let thread = tx
         .query_row(
-            "SELECT phase, round, holder, builder, reviewer, approved_commit \
-             FROM threads WHERE id = ?1",
+            "SELECT t.phase, t.round, t.holder, t.builder, t.reviewer, t.approved_commit, \
+             t.outstanding, m.commit_sha \
+             FROM threads t LEFT JOIN messages m ON m.id = t.outstanding WHERE t.id = ?1",
             params![id],
             |r| {
                 Ok(ThreadRow {
@@ -226,6 +261,8 @@ fn read(conn: &Connection, id: &str) -> Result<(ThreadRow, Vec<Event>, Vec<Findi
                     builder: r.get(3)?,
                     reviewer: r.get(4)?,
                     approved_commit: r.get(5)?,
+                    outstanding: r.get(6)?,
+                    commit: r.get(7)?,
                 })
             },
         )
@@ -325,26 +362,6 @@ fn files(repo: &str, prev: &str, commit: &str) -> String {
 /// The first 12 characters of a commit name.
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
-}
-
-/// Control characters (escape sequences, tabs, stray carriage returns) shown
-/// as `\u{..}`, so that recorded text cannot reach the terminal as commands.
-fn esc(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
-
-/// The text on one line: each line break (`\r\n`, `\n` or `\r`) becomes one
-/// space, and everything else, adjacent spaces included, is kept.
-fn one_line(text: &str) -> String {
-    esc(&text.replace("\r\n", " ").replace(['\n', '\r'], " "))
 }
 
 fn indent(out: &mut String, text: &str) {

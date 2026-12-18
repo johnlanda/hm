@@ -239,6 +239,65 @@ now: reviewer working on round 1
     assert_eq!(transcript(&h), want);
 }
 
+fn write_events(h: &Harness, name: &str) {
+    let logs = h.dir().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let line = |t: &str| {
+        let item = json!({"type": "agent_message", "text": t});
+        format!("{}\n", json!({"type": "item.completed", "item": item}))
+    };
+    let body = format!("{}{}partial", line("Looking."), line("Done."));
+    std::fs::write(logs.join(name), body).unwrap();
+}
+
+#[test]
+fn step_lines_follow_the_state_line_of_the_turn_in_progress() {
+    // Builder working on round 2: the outstanding message is the feedback.
+    let mut h = Harness::new();
+    h.now = T;
+    let (_, fb) = h.first_feedback();
+    let before = transcript(&h);
+    write_events(&h, &format!("builder-message-{fb}.events.jsonl"));
+    let out = transcript(&h);
+    assert_eq!(
+        out,
+        format!("{before}  said: Looking.\n  said: Done.\n"),
+        "{out}"
+    );
+    assert!(before.ends_with("now: builder working on round 2\n"));
+
+    // Reviewer working on round 1, on commit c1.
+    let mut h = Harness::new();
+    h.now = T;
+    h.first_request();
+    let before = transcript(&h);
+    write_events(&h, "verdict-round-1-c1.events.jsonl");
+    let out = transcript(&h);
+    assert_eq!(out, format!("{before}  said: Looking.\n  said: Done.\n"));
+
+    // The file of another turn is not read.
+    let mut h = Harness::new();
+    h.now = T;
+    h.first_request();
+    write_events(&h, "verdict-round-1-c2.events.jsonl");
+    assert_eq!(transcript(&h), before);
+}
+
+#[test]
+fn step_lines_are_gone_once_the_turn_is_recorded() {
+    let mut h = Harness::new();
+    h.now = T;
+    let (rr, fb) = h.first_feedback();
+    write_events(&h, &format!("builder-message-{fb}.events.jsonl"));
+    write_events(&h, "verdict-round-1-c1.events.jsonl");
+    write_events(&h, &format!("builder-message-{rr}.events.jsonl"));
+    let g = h.claim(fb);
+    h.accept(request("b1", fb, g, "c2"));
+    assert_eq!(h.gate(2, true), Ok(()));
+    let out = transcript(&h);
+    assert!(out.ends_with("now: reviewer working on round 2\n"), "{out}");
+}
+
 #[test]
 fn a_reviewer_body_that_is_not_json_is_not_recorded() {
     let mut h = Harness::new();

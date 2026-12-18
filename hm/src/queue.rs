@@ -111,8 +111,8 @@ pub struct QueuedPlan {
     /// The row id of the plan's newest approval.
     pub approval_id: Option<i64>,
     /// For a loading, unfinished plan that is not approved: the state of the
-    /// review of the stored plan (`running`, `done`, `did not run` or `none`).
-    pub review: Option<&'static str>,
+    /// review of the stored plan.
+    pub review: Option<PlanReview>,
     pub tasks: Vec<QueuedTask>,
     /// `approve`, when `hm plan approve` would be offered for the plan.
     pub actions: Vec<&'static str>,
@@ -863,20 +863,39 @@ fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
     needs::work_remains(&conn, repo, &served, &stack, &owed, &BTreeSet::new())
 }
 
+/// The state of the review of a stored plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanReview {
+    None,
+    Running,
+    DidNotRun(String),
+    Done { findings: usize, blocking: usize },
+}
+
 /// The state of the review of the stored plan, as `hm plan preview` computes
 /// it; a key that cannot be computed is `did not run`.
-fn review_state(repo: &Path, id: &str) -> &'static str {
-    use crate::plan_review::{Status, key, status};
+fn review_state(repo: &Path, id: &str) -> PlanReview {
+    use crate::plan_review::{Outcome, Severity, Status, key, status};
     let state = plan::load_stored_bytes(id, repo).and_then(|(loaded, bytes)| {
         let dir = plan::stored_dir(repo, id)?;
         let k = key(&bytes, &plan::goal_state(&loaded, &dir))?;
         Ok(status(&dir, &k))
     });
     match state {
-        Ok(Status::None) => "none",
-        Ok(Status::Running) => "running",
-        Ok(Status::Done(_)) => "done",
-        Ok(Status::DidNotRun(_)) | Err(_) => "did not run",
+        Ok(Status::None) => PlanReview::None,
+        Ok(Status::Running) => PlanReview::Running,
+        Ok(Status::Done(r)) => match r.outcome {
+            Outcome::Done { findings } => PlanReview::Done {
+                findings: findings.len(),
+                blocking: findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::Blocking)
+                    .count(),
+            },
+            Outcome::DidNotRun { reason } => PlanReview::DidNotRun(reason),
+        },
+        Ok(Status::DidNotRun(reason)) => PlanReview::DidNotRun(reason),
+        Err(e) => PlanReview::DidNotRun(crate::notes::one_line(&format!("{e:#}"))),
     }
 }
 
@@ -1197,7 +1216,16 @@ pub fn to_json(q: &Queue) -> Value {
             "finished": p.finished,
             "approved_at": p.approved_at,
             "approval_id": p.approval_id,
-            "review": p.review,
+            "review": p.review.as_ref().map(|r| match r {
+                PlanReview::None => json!({"state": "none"}),
+                PlanReview::Running => json!({"state": "running"}),
+                PlanReview::DidNotRun(reason) => {
+                    json!({"state": "did not run", "reason": reason})
+                }
+                PlanReview::Done { findings, blocking } => {
+                    json!({"state": "done", "findings": findings, "blocking": blocking})
+                }
+            }),
             "tasks": p.tasks.iter().map(task_json).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -1284,12 +1312,19 @@ pub fn to_text(q: &Queue) -> String {
                 crate::notes::one_line(e)
             )),
             None => {
-                let running = if p.review == Some("running") {
-                    "  review running"
-                } else {
-                    ""
+                let review = match &p.review {
+                    None => String::new(),
+                    Some(PlanReview::Running) => "  review running".into(),
+                    Some(PlanReview::None) => "  not reviewed".into(),
+                    Some(PlanReview::DidNotRun(_)) => "  review did not run".into(),
+                    Some(PlanReview::Done { findings, blocking }) => match (findings, blocking) {
+                        (_, 1..) => format!("  review: {blocking} blocking of {findings}"),
+                        (0, _) => "  review: no findings".into(),
+                        (1, _) => "  review: 1 finding, none blocking".into(),
+                        _ => format!("  review: {findings} findings, none blocking"),
+                    },
                 };
-                out.push_str(&format!("{}  {fact}{running}\n", p.id))
+                out.push_str(&format!("{}  {fact}{review}\n", p.id))
             }
         }
         for t in &p.tasks {

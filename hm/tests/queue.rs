@@ -298,10 +298,10 @@ p1  approved
   g  cancelled
   h  running
   i  approved
-p2  not approved
+p2  not approved  not reviewed
   x  planned
   y  planned  needs x, which is planned
-p3  CHANGED since it was approved: it will not run
+p3  CHANGED since it was approved: it will not run  not reviewed
   k  planned
 ";
 
@@ -637,7 +637,7 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
         fx.ok(&["queue"]),
         format!(
             "Needs you:\n  {id} is halted: not approved\n\
-             {id}  not approved\n  a  planned\n  b  planned  needs a, which is planned\n"
+             {id}  not approved  not reviewed\n  a  planned\n  b  planned  needs a, which is planned\n"
         )
     );
     assert_eq!(
@@ -793,7 +793,9 @@ fn a_database_from_before_the_task_tables_still_lists_plans() {
     drop(conn);
     assert_eq!(
         fx.ok(&["queue"]),
-        format!("Needs you:\n  {id} is halted: not approved\n{id}  not approved\n  a  planned\n")
+        format!(
+            "Needs you:\n  {id} is halted: not approved\n{id}  not approved  not reviewed\n  a  planned\n"
+        )
     );
 }
 
@@ -999,32 +1001,61 @@ fn queue_json_gives_the_newest_approval_row_id() {
 
 #[test]
 fn queue_reports_the_review_of_a_plan_that_is_not_approved() {
-    use hm::plan_review::{Outcome, Record, ReviewLock, key, write_record};
+    use hm::plan_review::{Finding, Outcome, Record, ReviewLock, Severity, key, write_record};
     let fx = Fx::new();
     let id = imported(&fx, &[("a", &[])]);
     let review = |fx: &Fx| queue_json(fx)["plans"][0]["review"].clone();
-    assert_eq!(review(&fx), "none");
+    let line = |fx: &Fx, end: &str| {
+        assert!(
+            fx.ok(&["queue"])
+                .contains(&format!("{id}  not approved  {end}\n")),
+            "{end}"
+        );
+    };
+    assert_eq!(review(&fx), json!({"state": "none"}));
+    line(&fx, "not reviewed");
     let (loaded, bytes) = plan::load_stored_bytes(&id, &fx.repo).unwrap();
     let dir = plan::stored_dir(&fx.repo, &id).unwrap();
     let k = key(&bytes, &plan::goal_state(&loaded, &dir)).unwrap();
     let lock = ReviewLock::take(&dir, &k).unwrap();
-    assert_eq!(review(&fx), "running");
-    assert!(
-        fx.ok(&["queue"])
-            .contains(&format!("{id}  not approved  review running\n"))
-    );
+    assert_eq!(review(&fx), json!({"state": "running"}));
+    line(&fx, "review running");
     drop(lock);
-    assert_eq!(review(&fx), "did not run");
-    assert!(!fx.ok(&["queue"]).contains("review running"));
-    let record = Record {
+    assert_eq!(
+        review(&fx),
+        json!({"state": "did not run", "reason": "the review ended without a record"})
+    );
+    line(&fx, "review did not run");
+    let finding = |severity| Finding {
+        task: None,
+        severity,
+        text: "text".into(),
+    };
+    let record = |findings| Record {
         version: 1,
-        key: k,
+        key: k.clone(),
         commit: None,
         reviewed_at: 5,
-        outcome: Outcome::Done { findings: vec![] },
+        outcome: Outcome::Done { findings },
     };
-    write_record(&dir, &record).unwrap();
-    assert_eq!(review(&fx), "done");
+    let mut five = vec![finding(Severity::Blocking); 2];
+    five.extend(vec![finding(Severity::Minor); 3]);
+    write_record(&dir, &record(five)).unwrap();
+    assert_eq!(
+        review(&fx),
+        json!({"state": "done", "findings": 5, "blocking": 2})
+    );
+    line(&fx, "review: 2 blocking of 5");
+    write_record(&dir, &record(vec![finding(Severity::Minor); 4])).unwrap();
+    line(&fx, "review: 4 findings, none blocking");
+    write_record(&dir, &record(vec![finding(Severity::Minor)])).unwrap();
+    line(&fx, "review: 1 finding, none blocking");
+    write_record(&dir, &record(vec![])).unwrap();
+    assert_eq!(
+        review(&fx),
+        json!({"state": "done", "findings": 0, "blocking": 0})
+    );
+    line(&fx, "review: no findings");
 }
 
 #[test]

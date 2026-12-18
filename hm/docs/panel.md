@@ -261,10 +261,14 @@ P21. `hm queue --json` gains, with its version raised:
      - per plan: its approval state as today plus why it is halted; when
        it was approved; `actions` (Approve, with the digest to pass
        back); `review`, for a plan that loads, is not finished and is
-       not approved: the state of its plan review (`running`, `done`,
-       `did not run` or `none`), otherwise null. Approve is still
-       offered while a review runs; the text form adds `review running`
-       to the plan's line in that case;
+       not approved: an object for its plan review, `{"state": "none"}`,
+       `{"state": "running"}`, `{"state": "did not run", "reason": …}`
+       or `{"state": "done", "findings": n, "blocking": m}`, otherwise
+       null. Approve is still offered while a review runs. The text
+       form ends the plan's line with `review running`, `not reviewed`,
+       `review did not run`, `review: 2 blocking of 5`, `review: 4
+       findings, none blocking`, `review: 1 finding, none blocking` or
+       `review: no findings`;
      - per task: `reason` apart from `waits_on`; `parent` (the task it is
        stacked on); `starts_used` and `starts_allowed`; the newest
        attempt's number; `actions`;

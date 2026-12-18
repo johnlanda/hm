@@ -318,7 +318,7 @@ impl Builder for ClaudeBuilder {
         cmd.arg("-p")
             .arg(self.prompt(input))
             .args(["--model", &self.model])
-            .args(["--output-format", "json"])
+            .args(["--output-format", "stream-json", "--verbose"])
             .args(["--permission-mode", "acceptEdits"])
             .arg("--settings")
             .arg(&self.settings)
@@ -329,14 +329,21 @@ impl Builder for ClaudeBuilder {
             cmd.args(["--resume", session.trim()]);
         }
 
-        let done = proc::run_watched(cmd, input.limit)?;
+        let events = self
+            .logs
+            .join(format!("builder-message-{}.events.jsonl", input.message.id));
+        let done = proc::run_watched_to(cmd, input.limit, &events)?;
         if done.stopped {
             return Err(Stopped.into());
         }
+        let result = done.stdout.lines().rev().find_map(|line| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            (v.get("type").and_then(Value::as_str) == Some("result")).then_some((line, v))
+        });
         let log = self
             .logs
             .join(format!("builder-message-{}.json", input.message.id));
-        let _ = fs::write(&log, &done.stdout);
+        let _ = fs::write(&log, result.as_ref().map_or(done.stdout.as_str(), |r| r.0));
         if done.timed_out {
             bail!(
                 "the builder did not finish within {}s",
@@ -350,8 +357,7 @@ impl Builder for ClaudeBuilder {
                 proc::tail(done.stderr.trim(), 500)
             );
         }
-        let out: Value =
-            serde_json::from_str(&done.stdout).context("claude did not return JSON")?;
+        let (_, out) = result.context("claude did not return JSON")?;
         if out
             .get("is_error")
             .and_then(Value::as_bool)

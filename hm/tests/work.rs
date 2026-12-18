@@ -142,7 +142,7 @@ impl Setup {
                  [ -f \"$D/protect1\" ] && case \"$t\" in *-1) mkdir -p .hm; echo x > .hm/x; git add .hm/x;; esac\n\
                  git commit -q -m work\n\
                  [ -f \"$D/linger\" ] && while [ -f \"$D/linger\" ]; do sleep 0.1; done\n\
-                 printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+                 printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
         script(

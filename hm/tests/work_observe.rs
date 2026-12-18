@@ -111,7 +111,7 @@ impl Setup {
                  f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-a-2) f=hold-a2;; *-c-1) f=hold-c;; esac\n\
                  while [ -f {d}/$f ]; do sleep 0.1; done\n\
                  echo \"work $t\" >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
-                 printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+                 printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
         script(

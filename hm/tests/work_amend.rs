@@ -293,9 +293,7 @@ impl Claude {
     }
 
     fn put(&self, n: usize, structured: &str) {
-        let out = format!(
-            r#"{{"type":"result","session_id":"s","result":"","structured_output":{structured}}}"#
-        );
+        let out = format!(r#"{{"session_id":"s","result":"","structured_output":{structured}}}"#);
         std::fs::write(self.state.join(format!("answer{n}")), out).unwrap();
     }
 

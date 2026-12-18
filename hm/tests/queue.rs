@@ -1727,7 +1727,7 @@ fn needs_you_has_a_line_of_each_kind_in_order() {
         n[0],
         json!({"id": "needs_person:p1:c", "kind": "needs_person",
                "text": "c of p1 needs you: stalled", "plan": "p1", "key": "c",
-               "thread": null, "actions": ["cancel", "continue"]})
+               "thread": null, "actions": ["cancel", "continue"], "proposal": null})
     );
     assert_eq!(n[3]["key"], "b");
     assert_eq!(n[3]["thread"], Value::Null);

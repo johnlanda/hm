@@ -151,6 +151,8 @@ pub struct Need {
     pub run_dir: Option<String>,
     /// For `cleanup`: whether `hm clean` needs `--abandon`.
     pub abandon: Option<bool>,
+    /// For `needs_person`: the state of the task's proposal, when it has one.
+    pub proposal: Option<proposal::State>,
 }
 
 /// The order of the kinds in the list.
@@ -735,8 +737,24 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
         let mut run_dir = None;
         let mut abandon = None;
         let actions = match kind {
-            // `amend` belongs to the task's own entry only.
-            "needs_person" | "blocked" => task.map_or_else(Vec::new, |t| {
+            "needs_person" => task.map_or_else(Vec::new, |t| {
+                let mut actions = t.actions.clone();
+                if let Some(i) = actions.iter().position(|a| *a == "amend") {
+                    let amend = actions.remove(i);
+                    actions.insert(0, amend);
+                }
+                match &t.proposal {
+                    Some(proposal::State::Ready { .. }) => {
+                        text = format!("{text}; a rewording is ready");
+                    }
+                    Some(proposal::State::Running) => {
+                        text = format!("{text}; a rewording is being written");
+                    }
+                    _ => {}
+                }
+                actions
+            }),
+            "blocked" => task.map_or_else(Vec::new, |t| {
                 t.actions
                     .iter()
                     .copied()
@@ -787,6 +805,11 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                 actions,
                 run_dir,
                 abandon,
+                proposal: if kind == "needs_person" {
+                    task.and_then(|t| t.proposal.clone())
+                } else {
+                    None
+                },
                 key: if kind == "halted" { None } else { l.key },
                 thread: l.thread,
                 plan: l.plan_id,
@@ -816,6 +839,7 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                     actions: Vec::new(),
                     run_dir: None,
                     abandon: None,
+                    proposal: None,
                 },
             ));
         }
@@ -1250,6 +1274,9 @@ pub fn to_json(q: &Queue) -> Value {
             if matches!(n.kind, "publish" | "cleanup") {
                 v["run_dir"] = json!(n.run_dir);
             }
+            if n.kind == "needs_person" {
+                v["proposal"] = proposal_json(n.proposal.as_ref());
+            }
             if n.kind == "cleanup" {
                 v["abandon"] = json!(n.abandon);
             }
@@ -1279,6 +1306,23 @@ pub fn to_json(q: &Queue) -> Value {
     })
 }
 
+fn proposal_json(p: Option<&proposal::State>) -> Value {
+    match p {
+        None => Value::Null,
+        Some(proposal::State::None) => json!({"state": "none"}),
+        Some(proposal::State::Running) => json!({"state": "running"}),
+        Some(proposal::State::Ready { key, title }) => {
+            json!({"state": "ready", "key": key, "title": title})
+        }
+        Some(proposal::State::Declined { reason }) => {
+            json!({"state": "declined", "reason": reason})
+        }
+        Some(proposal::State::DidNotRun { reason }) => {
+            json!({"state": "did not run", "reason": reason})
+        }
+    }
+}
+
 fn task_json(t: &QueuedTask) -> Value {
     json!({
         "key": t.key,
@@ -1296,19 +1340,7 @@ fn task_json(t: &QueuedTask) -> Value {
         "starts_used": t.starts_used,
         "starts_allowed": t.starts_allowed,
         "actions": t.actions,
-        "proposal": t.proposal.as_ref().map(|p| match p {
-            proposal::State::None => json!({"state": "none"}),
-            proposal::State::Running => json!({"state": "running"}),
-            proposal::State::Ready { key, title } => {
-                json!({"state": "ready", "key": key, "title": title})
-            }
-            proposal::State::Declined { reason } => {
-                json!({"state": "declined", "reason": reason})
-            }
-            proposal::State::DidNotRun { reason } => {
-                json!({"state": "did not run", "reason": reason})
-            }
-        }),
+        "proposal": proposal_json(t.proposal.as_ref()),
         "cleanup": t.cleanup.iter().map(|c| json!({
             "thread": c.thread,
             "run_dir": c.run_dir,

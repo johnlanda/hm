@@ -1353,11 +1353,7 @@ pub fn to_text(q: &Queue) -> String {
                 }
                 plan_run::State::Ended(plan_run::Ended::Stored { .. }) => ("stored", Vec::new()),
             };
-            out.push_str(&format!(
-                "  {}  {state}  {}\n",
-                r.id,
-                one(&r.goal_first_line)
-            ));
+            out.push_str(&format!("  {}  {state}  {}\n", r.id, r.goal_first_line));
             for d in details {
                 out.push_str(&format!("    {d}\n"));
             }
@@ -1620,8 +1616,8 @@ mod tests {
     fn listed(id: &str, state: plan_run::State) -> plan_run::Listed {
         plan_run::Listed {
             id: id.into(),
-            goal_first_line: format!("goal {id}"),
-            goal: format!("goal {id}\nmore"),
+            goal_first_line: format!("goal  {id}"),
+            goal: format!("goal  {id}\nmore"),
             started_at: 7,
             state,
             dismissed: false,
@@ -1650,12 +1646,12 @@ mod tests {
         assert_eq!(
             to_json(&q)["planning"],
             json!([
-                {"id": "run-1-1", "goal": "goal run-1-1", "goal_text": "goal run-1-1\nmore",
+                {"id": "run-1-1", "goal": "goal  run-1-1", "goal_text": "goal  run-1-1\nmore",
                  "started_at": 7, "state": "running", "actions": []},
-                {"id": "run-2-2", "goal": "goal run-2-2", "goal_text": "goal run-2-2\nmore",
+                {"id": "run-2-2", "goal": "goal  run-2-2", "goal_text": "goal  run-2-2\nmore",
                  "started_at": 7, "state": "questions", "questions": ["a\nb"],
                  "actions": ["dismiss"]},
-                {"id": "run-3-3", "goal": "goal run-3-3", "goal_text": "goal run-3-3\nmore",
+                {"id": "run-3-3", "goal": "goal  run-3-3", "goal_text": "goal  run-3-3\nmore",
                  "started_at": 7, "state": "failed", "reason": "x\ny", "actions": ["dismiss"]},
             ])
         );
@@ -1663,7 +1659,7 @@ mod tests {
         assert_eq!(
             to_text(&q),
             format!(
-                "Planning:\n  run-1-1  running  goal run-1-1\n  run-2-2  questions  goal run-2-2\n    {}\n  run-3-3  failed  goal run-3-3\n    {}\nNo plans.\n",
+                "Planning:\n  run-1-1  running  goal  run-1-1\n  run-2-2  questions  goal  run-2-2\n    {}\n  run-3-3  failed  goal  run-3-3\n    {}\nNo plans.\n",
                 one("a\nb"),
                 one("x\ny")
             )
@@ -1671,11 +1667,39 @@ mod tests {
         assert!(!to_text(&Queue::default()).contains("Planning:"));
     }
 
+    /// Runs the lifecycle test in a child test process whose HOME is a
+    /// temporary folder, so this process's environment is never changed.
     #[test]
     fn gather_lists_planner_runs_from_the_default_run_root() {
-        use plan_run::{Ended, State};
         let base = std::env::temp_dir().join(format!("hm-queue-planning-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("home")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "queue::tests::planning_lifecycle_in_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("HOME", base.join("home"))
+            .env("HM_QUEUE_PLANNING_BASE", &base)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn planning_lifecycle_in_child() {
+        use plan_run::{Ended, State};
+        // Only meaningful in the child process started above.
+        let Some(base) = std::env::var_os("HM_QUEUE_PLANNING_BASE").map(PathBuf::from) else {
+            return;
+        };
         let repo = base.join("repo");
         fs::create_dir_all(&repo).unwrap();
         let init = std::process::Command::new("git")
@@ -1685,8 +1709,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(init.success());
-        // SAFETY: no other unit test reads or writes HOME.
-        unsafe { std::env::set_var("HOME", base.join("home")) };
         let root = supervisor::default_run_root(&repo).unwrap();
         let states = || -> Vec<State> {
             gather(&repo, None)
@@ -1719,6 +1741,5 @@ mod tests {
         drop(run);
         std::thread::sleep(Duration::from_millis(100));
         assert!(states().is_empty());
-        fs::remove_dir_all(&base).unwrap();
     }
 }

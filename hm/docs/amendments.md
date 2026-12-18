@@ -232,7 +232,8 @@ M12. `hm queue --json` adds to an eligible task a member `proposal` with
      or `...; a rewording is being written` when it is `ready` or `running`.
 
 M13. The panel shows that line under the task. For `amend` it shows a
-     button "Reword…" beside Continue and Cancel. Its dialog draws what
+     button "Reword…" beside Continue and Cancel; the button also appears first in the
+     task's Needs you line when the entry lists `amend`. Its dialog draws what
      M8 prints, the old text above the new, and its confirm button runs
      the command of M9 with the values shown, then starts a supervisor if
      the queue says one is needed, as it does after Continue.

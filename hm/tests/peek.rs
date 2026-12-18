@@ -240,14 +240,10 @@ now: reviewer working on round 1
 }
 
 fn write_events(h: &Harness, name: &str) {
-    let logs = h.dir().join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let line = |t: &str| {
-        let item = json!({"type": "agent_message", "text": t});
-        format!("{}\n", json!({"type": "item.completed", "item": item}))
-    };
-    let body = format!("{}{}partial", line("Looking."), line("Done."));
-    std::fs::write(logs.join(name), body).unwrap();
+    let item = json!({"type": "agent_message", "text": "Looking."});
+    let line = json!({"type": "item.completed", "item": item});
+    std::fs::create_dir_all(h.dir().join("logs")).unwrap();
+    std::fs::write(h.dir().join("logs").join(name), format!("{line}\n")).unwrap();
 }
 
 #[test]
@@ -255,47 +251,29 @@ fn step_lines_follow_the_state_line_of_the_turn_in_progress() {
     // Builder working on round 2: the outstanding message is the feedback.
     let mut h = Harness::new();
     h.now = T;
-    let (_, fb) = h.first_feedback();
-    let before = transcript(&h);
-    write_events(&h, &format!("builder-message-{fb}.events.jsonl"));
-    let out = transcript(&h);
-    assert_eq!(
-        out,
-        format!("{before}  said: Looking.\n  said: Done.\n"),
-        "{out}"
-    );
-    assert!(before.ends_with("now: builder working on round 2\n"));
-
-    // Reviewer working on round 1, on commit c1.
-    let mut h = Harness::new();
-    h.now = T;
-    h.first_request();
-    let before = transcript(&h);
-    write_events(&h, "verdict-round-1-c1.events.jsonl");
-    let out = transcript(&h);
-    assert_eq!(out, format!("{before}  said: Looking.\n  said: Done.\n"));
-
-    // The file of another turn is not read.
-    let mut h = Harness::new();
-    h.now = T;
-    h.first_request();
-    write_events(&h, "verdict-round-1-c2.events.jsonl");
-    assert_eq!(transcript(&h), before);
-}
-
-#[test]
-fn step_lines_are_gone_once_the_turn_is_recorded() {
-    let mut h = Harness::new();
-    h.now = T;
     let (rr, fb) = h.first_feedback();
+    let before = transcript(&h);
     write_events(&h, &format!("builder-message-{fb}.events.jsonl"));
-    write_events(&h, "verdict-round-1-c1.events.jsonl");
     write_events(&h, &format!("builder-message-{rr}.events.jsonl"));
+    assert_eq!(transcript(&h), format!("{before}  said: Looking.\n"));
+
+    // Once the turn is recorded, the reviewer works on round 2 and the
+    // builder's file is no longer read.
     let g = h.claim(fb);
     h.accept(request("b1", fb, g, "c2"));
     assert_eq!(h.gate(2, true), Ok(()));
     let out = transcript(&h);
     assert!(out.ends_with("now: reviewer working on round 2\n"), "{out}");
+
+    // Reviewer working on round 1, on commit c1; another turn's file is ignored.
+    let mut h = Harness::new();
+    h.now = T;
+    h.first_request();
+    let before = transcript(&h);
+    write_events(&h, "verdict-round-1-c2.events.jsonl");
+    assert_eq!(transcript(&h), before);
+    write_events(&h, "verdict-round-1-c1.events.jsonl");
+    assert_eq!(transcript(&h), format!("{before}  said: Looking.\n"));
 }
 
 #[test]

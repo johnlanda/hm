@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::engine::Verdict;
-use crate::steps::{esc, one_line, steps};
+use crate::steps::steps;
 use crate::{git, proc};
 
 const NOT_RECORDED: &str = "  (not recorded)\n";
@@ -51,13 +51,13 @@ struct Finding {
 
 /// The thread's transcript, ending with a newline.
 pub fn transcript(run_dir: &Path) -> Result<String> {
-    let t = parts(run_dir)?;
+    let t = parts(run_dir, true)?;
+    let steps: String = t.steps.iter().map(|s| format!("{s}\n")).collect();
     Ok(format!(
-        "{}{}{}{}",
+        "{}{}{}{steps}",
         t.heading,
         t.blocks.concat(),
-        t.state,
-        t.steps.iter().map(|s| format!("{s}\n")).collect::<String>()
+        t.state
     ))
 }
 
@@ -73,13 +73,10 @@ struct Parts {
 
 /// The events file of the turn in progress, relative to the run folder.
 fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
+    let id = t.outstanding?;
     if state.starts_with("now: builder working") {
-        Some(format!(
-            "logs/builder-message-{}.events.jsonl",
-            t.outstanding?
-        ))
+        Some(format!("logs/builder-message-{id}.events.jsonl"))
     } else if state.starts_with("now: reviewer working") {
-        t.outstanding?;
         let sha = short(t.commit.as_deref()?);
         Some(format!("logs/verdict-round-{}-{sha}.events.jsonl", t.round))
     } else {
@@ -87,7 +84,8 @@ fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
     }
 }
 
-fn parts(run_dir: &Path) -> Result<Parts> {
+/// `with_steps` is false for `--follow`, which does not show step lines.
+fn parts(run_dir: &Path, with_steps: bool) -> Result<Parts> {
     let text = std::fs::read_to_string(run_dir.join("run.json"))
         .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
     let run: Value = serde_json::from_str(&text).context("run.json")?;
@@ -197,6 +195,7 @@ fn parts(run_dir: &Path) -> Result<Parts> {
     let state = format!("{}\n", state_line(&thread, &events));
     let worktree = run.get("worktree").and_then(Value::as_str).unwrap_or("");
     let steps = events_file(&thread, &state)
+        .filter(|_| with_steps)
         .and_then(|f| std::fs::read(run_dir.join(f)).ok())
         .map(|bytes| steps(&bytes, Path::new(worktree)))
         .unwrap_or_default();
@@ -212,7 +211,7 @@ fn parts(run_dir: &Path) -> Result<Parts> {
 /// once a second, until a state line that starts with `ended:` is printed.
 /// The first read failing is an error; a later one is retried at the next poll.
 pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
-    let mut now = parts(run_dir)?;
+    let mut now = parts(run_dir, false)?;
     out.write_all(now.heading.as_bytes())?;
     let mut printed = 0;
     let mut last = String::new();
@@ -236,7 +235,7 @@ pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
         }
         now = loop {
             std::thread::sleep(POLL);
-            if let Ok(p) = parts(run_dir) {
+            if let Ok(p) = parts(run_dir, false) {
                 break p;
             }
         };
@@ -362,6 +361,26 @@ fn files(repo: &str, prev: &str, commit: &str) -> String {
 /// The first 12 characters of a commit name.
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
+}
+
+/// Control characters (escape sequences, tabs, stray carriage returns) shown
+/// as `\u{..}`, so that recorded text cannot reach the terminal as commands.
+pub(crate) fn esc(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The text on one line: each line break (`\r\n`, `\n` or `\r`) becomes one
+/// space, and everything else, adjacent spaces included, is kept.
+fn one_line(text: &str) -> String {
+    esc(&text.replace("\r\n", " ").replace(['\n', '\r'], " "))
 }
 
 fn indent(out: &mut String, text: &str) {

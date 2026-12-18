@@ -53,6 +53,16 @@ M3. On each pass a supervisor looks for an eligible task that has no
     A run holds a lock file for its proposal key, as a planning folder
     does (G5 of `planner.md`). "In progress" means that lock is held, so a
     run that died is not in progress and the next pass starts another.
+    One supervisor process starts at most three runs for one proposal
+    key, so a planner that keeps dying is not called for ever; after the
+    third it says once that the run ended three times without a record,
+    and that task no longer keeps a supervisor up. A new key, after the
+    branch or the plan changes, counts from none.
+
+    Limit: the supervisor checks for a record before it starts the
+    child, and the child takes its lock afterwards. A run made by hand
+    that finishes in between can be followed by one more planner call
+    whose record replaces the first.
 
 ## Part 2. `hm plan amend <plan id> <key> [--repo <path>]`
 

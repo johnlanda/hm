@@ -66,7 +66,7 @@ struct Form {
     flag: Option<&'static str>,
 }
 
-/// The 14 rows of G20's table, without the executable.
+/// The 15 rows of G20's table, without the executable.
 const FORMS: &[Form] = &[
     Form {
         parts: &[L("plan"), L("--goal-text"), V(Any), L("--repo"), V(Repo)],
@@ -109,6 +109,10 @@ const FORMS: &[Form] = &[
     },
     Form {
         parts: &[L("status"), L("--run-dir"), V(Run)],
+        flag: None,
+    },
+    Form {
+        parts: &[L("peek"), L("--run-dir"), V(Run)],
         flag: None,
     },
     Form {
@@ -427,6 +431,7 @@ mod tests {
             format!("{x} work --repo {r}"),
             format!("{x} work --repo {r} --watch"),
             format!("{x} status --run-dir {u}"),
+            format!("{x} peek --run-dir {u}"),
             format!("{x} notice --run-dir {u}"),
             format!("{x} pr --run-dir {u} --dry-run"),
             format!("{x} pr --run-dir {u} --dry-run --json"),
@@ -542,6 +547,22 @@ mod tests {
         let i = bash(&format!("{x} status --run-dir {}", e.run.display()));
         let v = pre_tool_decision(&i, &e.repo, &e.exe, None, &[]);
         assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        let _ = std::fs::remove_dir_all(&e.base);
+    }
+
+    #[test]
+    fn peek_is_allowed_only_without_follow_and_inside_the_run_root() {
+        let e = env("peek");
+        let (x, u) = (e.exe.display(), e.run.display());
+        assert!(ok(&e, &format!("{x} peek --run-dir {u}")));
+        assert!(!ok(&e, &format!("{x} peek --run-dir {u} --follow")));
+        assert!(!ok(&e, &format!("{x} peek --run-dir t1")));
+        let outside = e.base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(!ok(
+            &e,
+            &format!("{x} peek --run-dir {}", outside.display())
+        ));
         let _ = std::fs::remove_dir_all(&e.base);
     }
 

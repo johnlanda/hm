@@ -159,6 +159,26 @@ In text, when the list is not empty, `hm queue` prints first, before the supervi
 
 **What is kept.** Only commits. The new attempt records the `start_commit` and `parent_key` of the task's first attempt (no fetch decides them) and a `from_commit`, the tip of the newest earlier attempt's local branch `hm/<thread>` (read as absent in a database from before it); `hm work` passes `--base <start_commit> --from <from_commit>` to `hm run`, so the new worktree starts at the kept commit while every check, the protected-path check at approval included, still covers the whole change from the first base. If that branch is missing or its tip is not built on `start_commit`, the task becomes `needs_person` with `the work of <thread> cannot be continued: <why>` and no attempt is recorded. Uncommitted changes in the earlier worktree are not kept; the new builder is given the task as approved and nothing about the earlier rounds, and the reviewer reviews the whole change again. If that builder's first turn adds no commit and leaves the worktree clean, the kept commit is submitted as the review request with the builder's summary and goes through the gate and the reviewer as any commit does. The earlier attempt's worktree, branch and run folder are left in place.
 
+## Proposing a rewording of a stalled task
+
+`hm plan amend <plan id> <key> [--repo <dir>]` asks the planner whether a stalled task should be worded differently, and writes the answer as one record, `amend-<proposal key>.json`, in the plan's folder. It changes no plan, task, approval or attempt and starts nothing.
+
+**When.** The task must be `needs_person` with the stored reason exactly `stalled`; a task stopped with `hm stop` (reason `stopped`) or marked `reviewer found the approach unsound` is refused, though `hm continue` takes those. Also required: the plan's newest approval verifies, the newest attempt's outcome is `stalled`, and the thread's branch `hm/<thread>` exists and is built on the attempt's start commit. A task in any other state is refused with the failed condition (for example `a is planned, not stalled` after `hm continue`), as is a repository with no configuration.
+
+**What the planner reads and is given.** It runs as `hm plan` does, in a read-only copy of the stalled tip's files, with the configured planning model and time limit. It is given the task as stored, the target task (its key, needs, backlog and rendered text), each review round of the stalled attempt (its blocking count and the issues, read from the thread's `run.db`), the task-writing rules (`## How to write tasks`) and the limits: a title is one line of at most 72 bytes and a task, rendered, is at most 6144 bytes. Other tasks of the plan are not given. For an otherwise eligible stall whose last verdict judged the approach unsound, the planner is not run and the outcome is `none`. It answers with one reworded task, which replaces the stored one's title, why, change, limits, done_when and paths (key, needs and backlog are kept), or with `none` and a reason; an answer that does not validate is sent back, up to three rounds.
+
+**Outcomes and exits.** The command prints `proposal <proposal key>` and then:
+
+- `reworded <task>: <new title>`, exit 0: the record holds the amended plan.
+- `none: <reason>`, exit 0: the planner (or the unsound verdict) offers no rewording.
+- `did not run: <reason>`, exit 1: the planner failed, timed out, could not be given the review history, or its answer was rejected three times.
+
+If the task's proposal key (plan, approval, attempt and tip) has changed by the time the planner has answered, nothing is written and the command prints `hm: the proposal <proposal key> is no longer current; nothing was written` on standard error and exits 1. A task that is not eligible, a configuration that is missing or a held lock exit 1 with a message on standard error.
+
+**The lock.** Only one run per proposal key at a time: the command takes the file `amend-<proposal key>.lock` in the plan's folder without waiting, and a second run beside it is refused. The file is never deleted. A second run for the same proposal key after the first finished replaces the record; if the stalled branch tip has changed, the key differs and the run takes its own lock and writes its own record.
+
+**Approving.** Applying a proposal is not built yet; `hm plan amend <plan id> <key> --approve` fails with `hm plan amend --approve is not built yet` and exit 1 before anything else happens, and `claude` is not run.
+
 ## Stopping a running task
 
 `hm stop <plan id> <key> [--repo <dir>]` asks the thread of a `running` task to end, keeping its commits. In one transaction it records a stop request on the task, then creates the empty file `stop` in the run folder of the task's open attempt, and prints `<key> of <plan> will stop`. Repeating it is harmless. A task in any other state is refused with `<key> is <state>, not running` and nothing changes. A work database from before the command reads as no request. `hm stop` signals no process and needs no supervisor: the engine stops on the file.

@@ -82,6 +82,15 @@ USAGE
       the configuration (which must have publish) and the resolved publish
       destination, which is printed with the number of tasks.
 
+  hm plan amend <plan id> <key> [--repo <path>]
+      Propose a rewording of a stalled task (needs_person, reason
+      stalled): the planner is shown the task and the reviewers' rounds and
+      may reword it. Writes one record in the plan's folder and changes no plan, task or
+      approval. Prints `proposal <proposal key>`, then `reworded <task>: <new
+      title>` or `none: <reason>` and exits 0, or `did not run: <reason>` and
+      exits 1. Exits 1 with a message, writing nothing, when the task is not
+      eligible, another proposal for it is running, there is no configuration,
+      or the proposal is no longer current once the planner has answered.
   hm plan render <plan id or file> <key> [--repo <path>] [--run-root <path>]
       Print the Markdown a builder receives for one task of a stored plan
       (p<n>) or of a plan file. --run-root is accepted and not used.
@@ -359,6 +368,55 @@ fn real_main() -> Result<ExitCode> {
         };
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
     }
+    if command == "plan" && args.peek().is_some_and(|a| a == "amend") {
+        const AMEND_USAGE: &str = "usage: hm plan amend <plan id> <key> [--repo <path>]";
+        args.next();
+        let rest: Vec<OsString> = args.collect();
+        if rest.iter().any(|a| a == "--approve") {
+            bail!("hm plan amend --approve is not built yet");
+        }
+        let mut rest = rest.into_iter();
+        let mut word = || rest.next().and_then(|s| s.into_string().ok());
+        let (Some(plan_id), Some(key)) = (word(), word()) else {
+            bail!(AMEND_USAGE);
+        };
+        let (opts, raw) = parse_os_options(rest)?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| n.as_str() != "repo") {
+            bail!("--{name} is not an option of `hm plan amend`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        return Ok(match hm::proposal::propose(&repo, &plan_id, &key, None)? {
+            hm::proposal::Proposed::Stale { key } => {
+                eprintln!("hm: the proposal {key} is no longer current; nothing was written");
+                ExitCode::FAILURE
+            }
+            hm::proposal::Proposed::Written(record) => {
+                println!("proposal {}", record.key);
+                match &record.outcome {
+                    hm::amend::Outcome::Reworded { amended_plan } => {
+                        let plan = hm::plan::parse(amended_plan.as_bytes(), "plan.yaml", i64::MAX)?;
+                        let title = plan
+                            .tasks
+                            .iter()
+                            .find(|t| t.key == record.task)
+                            .map(|t| t.title.as_str())
+                            .unwrap_or_default();
+                        println!("reworded {}: {title}", record.task);
+                        ExitCode::SUCCESS
+                    }
+                    hm::amend::Outcome::None { reason } => {
+                        println!("none: {reason}");
+                        ExitCode::SUCCESS
+                    }
+                    hm::amend::Outcome::DidNotRun { reason } => {
+                        println!("did not run: {reason}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        });
+    }
     if command == "plan"
         && args
             .peek()
@@ -422,8 +480,8 @@ fn real_main() -> Result<ExitCode> {
         });
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review <id> or \
-             hm plan render <id or file> <key>; try `hm help`";
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review <id>, \
+             hm plan amend <id> <key> or hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
         let (Some(sub), Some(file)) = (sub, file) else {

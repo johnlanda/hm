@@ -1,5 +1,4 @@
-//! The builder's `claude` run with stream-json: the result object is the
-//! last `result` line. (The live events file is checked in work_observe.rs.)
+//! The builder's `claude` run with stream-json (live events: work_observe.rs).
 
 mod common;
 
@@ -18,27 +17,22 @@ const FIXTURE: &str = concat!(
     "/tests/fixtures/claude-stream-events.jsonl"
 );
 
-/// `claude` is found through PATH, which every test here changes.
 static PATH_LOCK: Mutex<()> = Mutex::new(());
 
-/// Runs `turn` for message `id` against a scripted `claude` running `body`,
-/// which finds the test folder at `$(dirname "$0")/..`.
+/// One turn per id against a scripted `claude` running `body`; it finds the
+/// test folder in `$R`.
 fn run(body: &str, ids: &[i64]) -> (TempDir, Vec<anyhow::Result<hm::engine::BuilderReport>>) {
     let _guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TempDir::new("stream");
     let bin = root.0.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(root.0.join("logs")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
-    std::fs::write(
-        &claude,
-        format!("#!/bin/sh\nR=\"$(dirname \"$0\")/..\"\n{body}"),
-    )
-    .unwrap();
+    let text = format!("#!/bin/sh\nR=\"$(dirname \"$0\")/..\"\n{body}");
+    std::fs::write(&claude, text).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    // Safe: PATH_LOCK is held while claude runs.
-    unsafe { std::env::set_var("PATH", path) };
+    unsafe { std::env::set_var("PATH", path) }; // PATH_LOCK is held
     let mut b = ClaudeBuilder {
         model: "m".into(),
         settings: PathBuf::from("settings.json"),
@@ -81,15 +75,11 @@ fn read(root: &TempDir, name: &str) -> String {
 
 #[test]
 fn a_turn_without_a_result_line_fails_and_logs_all_of_stdout() {
-    let (root, r) = run(&format!("head -n 7 '{FIXTURE}'\n"), &[3]);
+    let (root, r) = run("printf '{\"type\":\"system\"}\\nnot json\\n'\n", &[3]);
     let err = r[0].as_ref().unwrap_err().to_string();
     assert!(err.contains("claude did not return JSON"), "{err}");
-    let seven: String = std::fs::read_to_string(FIXTURE)
-        .unwrap()
-        .split_inclusive('\n')
-        .take(7)
-        .collect();
-    assert_eq!(read(&root, "logs/builder-message-3.json"), seven);
+    let log = read(&root, "logs/builder-message-3.json");
+    assert_eq!(log, "{\"type\":\"system\"}\nnot json\n");
 }
 
 #[test]

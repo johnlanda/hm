@@ -1520,8 +1520,10 @@ fn the_ref_decides_while_no_later_attempt_has_a_branch() {
 fn without_the_ref_the_branch_tip_is_used() {
     let fx = Fx::new();
     let (x, tip) = amended_at_tip(&fx);
+    let newer = child_of(&fx, &tip);
+    git(&fx.repo, &["branch", "-f", "hm/p1-a-1", &newer]);
     git(&fx.repo, &["update-ref", "-d", REF]);
-    assert_eq!(next(&fx, "p1-a-1", &x), Ok(tip));
+    assert_eq!(next(&fx, "p1-a-1", &x), Ok(newer));
 }
 
 #[test]
@@ -1559,8 +1561,11 @@ fn the_ref_is_dropped_only_for_a_later_attempt_with_a_branch() {
 #[test]
 fn cancelling_an_amended_task_removes_the_ref() {
     let fx = Fx::new();
-    amended_at_tip(&fx);
+    reworded(&fx);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(row(&fx).0, "planned");
+    assert_ne!(refs(&fx), "");
     let out = hm::queue::cancel(&fx.repo, "p1", "a", &work::Expect::default()).unwrap();
-    assert!(out.starts_with("Cancelled a of p1"), "{out}");
+    assert_eq!(out, "Cancelled a of p1 (it was planned).\n");
     assert_eq!(refs(&fx), "");
 }

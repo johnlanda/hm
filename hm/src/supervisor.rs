@@ -1603,6 +1603,9 @@ impl Supervisor {
                     exited.push(thread.clone());
                 }
             }
+            if self.last_poll.elapsed() >= self.poll {
+                self.drop_amend_refs();
+            }
             if !exited.is_empty() {
                 for thread in exited {
                     self.resolve(&thread, true)?;
@@ -1611,7 +1614,6 @@ impl Supervisor {
             }
             if self.last_poll.elapsed() >= self.poll {
                 self.last_poll = Instant::now();
-                self.drop_amend_refs();
                 let waited: Vec<String> = self
                     .slots
                     .iter()

@@ -1285,9 +1285,11 @@ pub fn cancel(repo: &Path, plan_id: &str, key: &str, expect: &work::Expect) -> R
         "cancelled"
     };
     let name = amendment::ref_name(plan_id, key);
-    if git::resolve(repo, &name)?.is_some()
-        && let Err(e) = git::delete_ref(repo, &name)
-    {
+    let dropped = git::resolve(repo, &name).and_then(|at| match at {
+        Some(_) => git::delete_ref(repo, &name),
+        None => Ok(()),
+    });
+    if let Err(e) = dropped {
         out.push_str(&format!("the ref {name} could not be removed: {e:#}\n"));
     }
     let rows = work::task_rows(&conn, plan_id, &plan)?;

@@ -155,7 +155,12 @@ P11. **Ready to merge** is decided by `hm` from what it has recorded and
        one.
 
 P12. **Plans.** Below, each unfinished plan with its tasks, state and what
-     each waits on, as today. Finished plans stay collapsed.
+     each waits on, as today. Finished plans stay collapsed. A task whose
+     queue entry has a `proposal` shows one more line under it, worded as
+     the text form of `hm queue` words it (`proposal: none`, `running`,
+     `ready  <title>`, `declined  <reason>` or `did not run  <reason>`,
+     whitespace collapsed); with no proposal, or one in an unknown
+     state, it shows none.
 
 P13. **Notifications.** Each line of the "Needs you" list has an identity
      that is stable across snapshots (repository, kind, and the plan,
@@ -187,9 +192,14 @@ P15. Actions that change what will happen open a dialog that shows exactly
      | Cancel | task | `hm cancel <plan> <key>` |
      | Stop | attempt | `hm stop <plan> <key>` |
      | Continue | task | `hm continue <plan> <key>` |
+     | Reword | task | `hm plan amend <plan> <key> --approve` |
      | Hold / Release | repository | `hm hold` / `hm release` |
      | Publish | attempt | `hm pr --run-dir <dir>` |
      | Clean up | attempt | `hm clean --run-dir <dir>`, with `--abandon` when `hm` says the attempt was abandoned |
+
+     The Reword dialog shows the stalled attempt and the text of the task
+     before, above the text after, as `--preview` reports them. The
+     button is in the task's own row only, never in "Needs you".
 
      Publish is offered only for a line of kind 2 in P10, and Clean up
      only for a line of kind 6, and then only when `hm clean` would
@@ -205,6 +215,8 @@ P16. **A confirmation covers what was shown, and nothing else.** The
      - Approve: the digest of the plan file that was previewed, the
        digest of the configuration in effect (gate, allowed paths,
        publishing), and the resolved destination;
+     - Reword: the proposal key, the hash of the amended plan, the
+       configuration hash and the destination hash from the preview;
      - Cancel, Stop, Continue: the approval the plan was shown under and
        the attempt number that was shown;
      - Publish: the commit at the branch tip, the destination, and the
@@ -235,7 +247,7 @@ P19. **Keeping a supervisor running.** `hm queue --json` says whether one
      supervisor run with `--watch` holds the lock or is waiting for it.
      A supervisor that is leaving, one run without `--watch`, and one
      that serves a single plan never satisfy the need, even while the
-     only work is a builder they will finish. After a successful Approve, Continue or Release the panel
+     only work is a builder they will finish. After a successful Approve, Reword, Continue or Release the panel
      reads the queue again and, if one is needed, starts it. If that
      start does not take (P8a), the header goes on saying a supervisor
      is needed, and why, until one runs. Whenever no repository

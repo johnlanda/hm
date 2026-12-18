@@ -89,6 +89,8 @@ function approveContext(d) {
       }
     } else if (r.state === "none") {
       lines.push("Review: the plan has not been reviewed.");
+    } else if (r.state === "running") {
+      lines.push("Review: running; findings are not ready yet.");
     } else if (r.state === "did not run") {
       lines.push(`Review: did not run: ${r.reason}`);
     }
@@ -232,6 +234,12 @@ export default class Hm extends View {
       .on_click(onClick).child(label);
   }
 
+  // The button() shape in dim colours, with no pointer, hover or click.
+  disabledButton(t, id, label) {
+    return div().id(id).px(7).h(21).flex().items_center().rounded(5).text_size(12)
+      .border_1().border_color(t.input).bg(t.raised).text_color(t.dim).child(label);
+  }
+
   taskRow(t, plan, k) {
     const id = `${plan.id}-${k.key}`;
     const buttons = [];
@@ -257,7 +265,7 @@ export default class Hm extends View {
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(12).text_color(plan.halted ? t.blocked : t.muted)
-        .child(plan.halted ?? "approved"));
+        .child(`${plan.halted ?? "approved"}${plan.review === "running" ? " · review running" : ""}`));
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
       return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
@@ -265,8 +273,10 @@ export default class Hm extends View {
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(plan.halted ?? "approved"))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
-    if ((plan.actions ?? []).includes("approve"))
-      head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
+    if ((plan.actions ?? []).includes("approve")) {
+      if (plan.review === "running") head.child(this.disabledButton(t, `approve-${plan.id}`, "Review running"));
+      else head.child(this.button(t, `approve-${plan.id}`, "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
+    }
     return v_flex().id(`plan-${plan.id}`).border_t_1().border_color(t.border).child(head).children(plan.tasks.map((k) => this.taskRow(t, plan, k)));
   }
 

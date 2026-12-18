@@ -54,6 +54,9 @@ pub fn resolve_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> 
     if !stored.tasks.iter().any(|t| t.key == task) {
         bail!("{plan_id} has no task {task}");
     }
+    if crate::amendment::get(conn, plan_id, task)?.is_some() {
+        bail!("{task} was amended before");
+    }
     let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",

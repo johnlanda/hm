@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
+use crate::amendment;
 use crate::model::Kind;
 use crate::needs;
 use crate::notes::task_issues;
@@ -1032,6 +1033,12 @@ fn plans(
                 {
                     actions.push("continue");
                 }
+                // Rule M10: only the attempts after the amendment count.
+                let after = amendment::get(checked, &id, &row.key)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |a| a.attempt);
+                let starts_used = all.iter().filter(|a| a.number > after).count() as i64;
                 QueuedTask {
                     actions,
                     key: row.key,
@@ -1046,7 +1053,7 @@ fn plans(
                     reason: row.reason,
                     parent: all.first().and_then(|a| a.parent_key.clone()),
                     attempt: attempt.map(|a| a.number),
-                    starts_used: all.len() as i64,
+                    starts_used,
                     starts_allowed,
                     cleanup,
                 }

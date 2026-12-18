@@ -1169,7 +1169,7 @@ impl Supervisor {
         let mut from_commit = None;
         if refused.is_none()
             && let Some(e) = &earlier
-            && e.attempts < snap.config.work.max_starts
+            && e.starts_used < snap.config.work.max_starts
         {
             let branch = format!("hm/{}", e.newest_thread);
             let kept = match git::branch_tip(&self.repo, &branch)? {

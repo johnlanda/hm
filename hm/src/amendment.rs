@@ -102,6 +102,17 @@ pub fn get(conn: &Connection, plan_id: &str, key: &str) -> Result<Option<Amendme
     }
 }
 
+/// The starts of a task that count against `work.max_starts` (rule M10): its
+/// attempts numbered after the stalled one when it has an amendment, else all.
+pub fn starts_used(conn: &Connection, plan_id: &str, key: &str) -> Result<i64> {
+    let after = get(conn, plan_id, key)?.map_or(0, |a| a.attempt);
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE plan_id = ?1 AND key = ?2 AND number > ?3",
+        params![plan_id, key, after],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn mark_installed(conn: &Connection, plan_id: &str, key: &str) -> Result<()> {
     let n = conn.execute(
         "UPDATE amendments SET installed = 1 WHERE plan_id = ?1 AND key = ?2 AND installed = 0",
@@ -164,6 +175,22 @@ mod tests {
     fn missing_table_is_none() {
         let c = Connection::open_in_memory().unwrap();
         assert_eq!(get(&c, "p3", "a").unwrap(), None);
+    }
+
+    #[test]
+    fn starts_used_without_an_amendments_table_counts_all() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::work::SCHEMA).unwrap();
+        for n in 1..=2 {
+            c.execute(
+                "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit, \
+                 task_text, config_text, publish_json, approval_id, created_at) \
+                 VALUES ('p3', 'a', ?1, ?2, x'', '', '', '', '', 1, 0)",
+                params![n, format!("t{n}")],
+            )
+            .unwrap();
+        }
+        assert_eq!(starts_used(&c, "p3", "a").unwrap(), 2);
     }
 
     #[test]

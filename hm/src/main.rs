@@ -230,8 +230,11 @@ USAGE
                                --abandon, for a thread with no pull request,
                                removes its worktree and local branch only.
   hm log    --run-dir <path>   Print the event log as JSON lines.
-  hm peek   --run-dir <path>   Print the builder and reviewer turns of the
-                               thread as a transcript, once. Writes nothing.
+  hm peek   --run-dir <path> [--follow]
+                               Print the builder and reviewer turns of the
+                               thread as a transcript. --follow keeps printing
+                               new turns once a second until the thread ends.
+                               Writes nothing.
   hm check  --run-dir <path>   Check the stored state against the invariants.
 
   hm backlog list  [--repo <path>] [--all] [--json]
@@ -400,7 +403,7 @@ fn real_main() -> Result<ExitCode> {
         let (Some(plan_id), Some(key)) = (word(), word()) else {
             bail!(AMEND_USAGE);
         };
-        let (opts, raw) = parse_os_options_for(rest, true)?;
+        let (opts, raw) = parse_os_options_for(rest, true, false)?;
         require_utf8(&raw, &["repo", "expect-repo"])?;
         let approving = opts.contains_key("approve");
         if approving && opts.contains_key("preview") {
@@ -804,7 +807,7 @@ fn real_main() -> Result<ExitCode> {
         }
         return result;
     }
-    let (opts, raw) = parse_os_options(args)?;
+    let (opts, raw) = parse_os_options_for(args, false, command == "peek")?;
     let paths: &[&str] = if matches!(command.as_str(), "pr" | "clean") {
         &["expect-repo"]
     } else {
@@ -829,11 +832,18 @@ fn real_main() -> Result<ExitCode> {
         "pr" => pr(&opts, &raw),
         "clean" => clean(&opts, &raw),
         "peek" => {
-            if let Some(name) = opts.keys().find(|n| n.as_str() != "run-dir") {
+            if let Some(name) = opts
+                .keys()
+                .find(|n| !matches!(n.as_str(), "run-dir" | "follow"))
+            {
                 bail!("--{name} is not an option of `hm peek`");
             }
             let run_dir = Path::new(required(&opts, "run-dir")?);
-            print!("{}", hm::peek::transcript(run_dir)?);
+            if opts.contains_key("follow") {
+                hm::peek::follow(run_dir, &mut std::io::stdout())?;
+            } else {
+                print!("{}", hm::peek::transcript(run_dir)?);
+            }
             Ok(ExitCode::SUCCESS)
         }
         "log" => {
@@ -889,7 +899,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
 /// value as text (lossy for bytes that are not UTF-8); `RawOptions` holds it
 /// exactly.
 fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
-    parse_os_options_for(args, false)
+    parse_os_options_for(args, false, false)
 }
 
 /// Start `hm plan run <id>` as a detached child and return once its run.json
@@ -932,6 +942,7 @@ fn detach_plan_run(repo: &Path, run_root: &Path, id: &str) -> Result<ExitCode> {
 fn parse_os_options_for(
     mut args: impl Iterator<Item = OsString>,
     allow_amend: bool,
+    allow_follow: bool,
 ) -> Result<(Options, RawOptions)> {
     let mut opts = Options::new();
     let mut raw = RawOptions::new();
@@ -942,6 +953,9 @@ fn parse_os_options_for(
         if matches!(name, "preview" | "approve") && !allow_amend {
             bail!("--{name} is only an option of `hm plan amend`");
         }
+        if name == "follow" && !allow_follow {
+            bail!("--follow is only an option of `hm peek`");
+        }
         if matches!(
             name,
             "abandon"
@@ -951,6 +965,7 @@ fn parse_os_options_for(
                 | "dismiss"
                 | "draft"
                 | "dry-run"
+                | "follow"
                 | "json"
                 | "keep-remote"
                 | "preview"
@@ -994,6 +1009,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "dismiss"
                 | "draft"
                 | "dry-run"
+                | "follow"
                 | "json"
                 | "keep-remote"
                 | "preview"

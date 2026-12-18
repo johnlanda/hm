@@ -400,6 +400,116 @@ fn files_come_from_git_and_the_run_folder_is_unchanged() {
 }
 
 #[test]
+fn follow_on_an_approved_thread_prints_the_transcript_and_exits() {
+    let mut h = Harness::new();
+    let rr = two_rounds(&mut h);
+    let g = h.claim(rr);
+    let body = verdict("c2", true, json!([]), "Good.");
+    h.accept(with_body(approval("rev1", rr, g, "c2"), &body));
+    let want = transcript(&h);
+    let start = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["peek", "--follow", "--run-dir"])
+        .arg(h.dir())
+        .output()
+        .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+}
+
+#[test]
+fn follow_prints_turns_recorded_after_it_started() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut h = Harness::new();
+    h.now = T;
+    write_run_json(h.dir(), "/nonexistent/repo", "base0");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["peek", "--follow", "--run-dir"])
+        .arg(h.dir())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = String::new();
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            let _ = child.kill();
+            panic!("the child ended before its first state line: {seen}");
+        }
+        seen.push_str(&line);
+        if line.starts_with("now:") {
+            break;
+        }
+    }
+
+    let task = h.task;
+    let g = h.claim(task);
+    h.accept(with_body(request("b1", task, g, "c1"), "first try"));
+    h.now = T + 10;
+    assert_eq!(h.gate(1, true), Ok(()));
+    h.now = T + 20;
+    let rr = h.outstanding().id;
+    let g = h.claim(rr);
+    let body = verdict("c1", true, json!([]), "Good.");
+    h.accept(with_body(approval("rev1", rr, g, "c1"), &body));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not exit within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0));
+    stdout.read_to_string(&mut seen).unwrap();
+    let want = "\
+[1970-01-01 01:00:00Z] builder, round 1:
+  first try
+  files: (not recorded)
+
+[1970-01-01 01:00:10Z] gate, round 1: passed on c1
+
+[1970-01-01 01:00:20Z] reviewer, round 1: approved
+  Good.
+  approach sound: yes
+
+";
+    assert!(
+        seen.starts_with("thread t1: Implement the thing.\n\nnow: builder working on round 1\n"),
+        "{seen}"
+    );
+    assert_eq!(seen.matches("builder, round").count(), 1, "{seen}");
+    assert_eq!(seen.matches("gate, round").count(), 1, "{seen}");
+    assert_eq!(seen.matches("reviewer, round").count(), 1, "{seen}");
+    assert!(seen.contains(want), "{seen}");
+    assert!(seen.ends_with("ended: approved at c1\n"), "{seen}");
+}
+
+#[test]
+fn follow_is_refused_by_other_commands() {
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["log", "--run-dir", "x", "--follow"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("--follow is only an option of `hm peek`"),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_folder_without_run_json_exits_1() {
     let dir = TempDir::new("peek-empty");
     let (code, out, err) = peek(&dir.0);
@@ -418,9 +528,9 @@ fn other_options_are_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_hm"))
         .args(["peek", "--run-dir"])
         .arg(h.dir())
-        .args(["--follow", "x"])
+        .args(["--repo", "x"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--follow"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
 }

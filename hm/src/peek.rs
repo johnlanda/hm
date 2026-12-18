@@ -6,6 +6,7 @@
 //! database in WAL mode may be created by a reader; nothing else is written.
 
 use std::fmt::Write as _;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use crate::engine::Verdict;
 use crate::{git, proc};
 
 const NOT_RECORDED: &str = "  (not recorded)\n";
+const POLL: Duration = Duration::from_secs(1);
 const GIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the `threads` row says, as far as the last line needs.
@@ -45,6 +47,19 @@ struct Finding {
 
 /// The thread's transcript, ending with a newline.
 pub fn transcript(run_dir: &Path) -> Result<String> {
+    let t = parts(run_dir)?;
+    Ok(format!("{}{}{}", t.heading, t.blocks.concat(), t.state))
+}
+
+/// The transcript in pieces: each block is the text `hm peek` prints for one
+/// turn or gate result, and `state` is the last line.
+struct Parts {
+    heading: String,
+    blocks: Vec<String>,
+    state: String,
+}
+
+fn parts(run_dir: &Path) -> Result<Parts> {
     let text = std::fs::read_to_string(run_dir.join("run.json"))
         .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
     let run: Value = serde_json::from_str(&text).context("run.json")?;
@@ -66,11 +81,13 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
 
     let first_line = task.lines().next().unwrap_or("");
     let title = first_line.strip_prefix("# ").unwrap_or(first_line);
-    let mut out = format!("thread {}: {}\n\n", esc(id), esc(title));
+    let heading = format!("thread {}: {}\n\n", esc(id), esc(title));
+    let mut blocks = Vec::new();
 
     let mut passed = 0i64;
     let mut prev = first_prev.to_string();
     for e in &events {
+        let mut out = String::new();
         let commit = e.data.get("commit").and_then(Value::as_str).unwrap_or("");
         let kind = e.data.get("kind").and_then(Value::as_str).unwrap_or("");
         let body = e.data.get("body").and_then(Value::as_str).unwrap_or("");
@@ -144,11 +161,52 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
             }
             _ => {}
         }
+        if !out.is_empty() {
+            blocks.push(out);
+        }
     }
 
-    out.push_str(&state_line(&thread, &events));
-    out.push('\n');
-    Ok(out)
+    let state = format!("{}\n", state_line(&thread, &events));
+    Ok(Parts {
+        heading,
+        blocks,
+        state,
+    })
+}
+
+/// Print the transcript, then each new block and changed state line, polling
+/// once a second, until a state line that starts with `ended:` is printed.
+/// The first read failing is an error; a later one is retried at the next poll.
+pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
+    let mut now = parts(run_dir)?;
+    out.write_all(now.heading.as_bytes())?;
+    let mut printed = 0;
+    let mut last = String::new();
+    loop {
+        let mut wrote = false;
+        for block in &now.blocks[printed..] {
+            out.write_all(block.as_bytes())?;
+            wrote = true;
+        }
+        printed = now.blocks.len();
+        if now.state != last {
+            out.write_all(now.state.as_bytes())?;
+            wrote = true;
+            last = now.state.clone();
+        }
+        if wrote {
+            out.flush()?;
+        }
+        if last.starts_with("ended:") {
+            return Ok(());
+        }
+        now = loop {
+            std::thread::sleep(POLL);
+            if let Ok(p) = parts(run_dir) {
+                break p;
+            }
+        };
+    }
 }
 
 /// The thread row, its events and the builder's findings, in one read

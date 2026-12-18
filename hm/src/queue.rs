@@ -104,6 +104,9 @@ pub struct QueuedPlan {
     pub approved_at: Option<i64>,
     /// The row id of the plan's newest approval.
     pub approval_id: Option<i64>,
+    /// For a loading, unfinished plan that is not approved: the state of the
+    /// review of the stored plan (`running`, `done`, `did not run` or `none`).
+    pub review: Option<&'static str>,
     pub tasks: Vec<QueuedTask>,
     /// `approve`, when `hm plan approve` would be offered for the plan.
     pub actions: Vec<&'static str>,
@@ -847,6 +850,23 @@ fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
     needs::work_remains(&conn, &served, &stack, &owed)
 }
 
+/// The state of the review of the stored plan, as `hm plan preview` computes
+/// it; a key that cannot be computed is `did not run`.
+fn review_state(repo: &Path, id: &str) -> &'static str {
+    use crate::plan_review::{Status, key, status};
+    let state = plan::load_stored_bytes(id, repo).and_then(|(loaded, bytes)| {
+        let dir = plan::stored_dir(repo, id)?;
+        let k = key(&bytes, &plan::goal_state(&loaded, &dir))?;
+        Ok(status(&dir, &k))
+    });
+    match state {
+        Ok(Status::None) => "none",
+        Ok(Status::Running) => "running",
+        Ok(Status::Done(_)) => "done",
+        Ok(Status::DidNotRun(_)) | Err(_) => "did not run",
+    }
+}
+
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
 fn plans(
@@ -1074,7 +1094,10 @@ fn plans(
         // A plan that is not approved can be, when `hm plan preview` works.
         let approve =
             !finished && approval != Approval::Approved && approval::preview(repo, &id).is_ok();
+        let review = (!finished && approval != Approval::Approved && loaded.is_ok())
+            .then(|| review_state(repo, &id));
         out.push(QueuedPlan {
+            review,
             actions: if approve { vec!["approve"] } else { Vec::new() },
             ready,
             approval,
@@ -1140,30 +1163,35 @@ pub fn to_json(q: &Queue) -> Value {
             "finished": p.finished,
             "approved_at": p.approved_at,
             "approval_id": p.approval_id,
-            "tasks": p.tasks.iter().map(|t| json!({
-                "key": t.key,
-                "title": t.title,
-                "state": t.state,
-                "waits_on": t.waits_on,
-                "pr_url": t.pr_url,
-                "thread": t.thread,
-                "run_dir": t.run_dir,
-                "blocking_per_round": t.blocking_per_round,
-                "cleaned": t.cleaned,
-                "reason": t.reason,
-                "parent": t.parent,
-                "attempt": t.attempt,
-                "starts_used": t.starts_used,
-                "starts_allowed": t.starts_allowed,
-                "actions": t.actions,
-                "cleanup": t.cleanup.iter().map(|c| json!({
-                    "thread": c.thread,
-                    "run_dir": c.run_dir,
-                    "was": c.was,
-                    "abandon": c.abandon,
-                    "note": c.note,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+            "review": p.review,
+            "tasks": p.tasks.iter().map(task_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn task_json(t: &QueuedTask) -> Value {
+    json!({
+        "key": t.key,
+        "title": t.title,
+        "state": t.state,
+        "waits_on": t.waits_on,
+        "pr_url": t.pr_url,
+        "thread": t.thread,
+        "run_dir": t.run_dir,
+        "blocking_per_round": t.blocking_per_round,
+        "cleaned": t.cleaned,
+        "reason": t.reason,
+        "parent": t.parent,
+        "attempt": t.attempt,
+        "starts_used": t.starts_used,
+        "starts_allowed": t.starts_allowed,
+        "actions": t.actions,
+        "cleanup": t.cleanup.iter().map(|c| json!({
+            "thread": c.thread,
+            "run_dir": c.run_dir,
+            "was": c.was,
+            "abandon": c.abandon,
+            "note": c.note,
         })).collect::<Vec<_>>(),
     })
 }
@@ -1208,7 +1236,14 @@ pub fn to_text(q: &Queue) -> String {
                 if p.finished { "finished  " } else { "" },
                 crate::notes::one_line(e)
             )),
-            None => out.push_str(&format!("{}  {fact}\n", p.id)),
+            None => {
+                let running = if p.review == Some("running") {
+                    "  review running"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("{}  {fact}{running}\n", p.id))
+            }
         }
         for t in &p.tasks {
             out.push_str(&format!("  {}  {}", t.key, t.state));

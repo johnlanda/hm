@@ -2182,3 +2182,102 @@ fn approving_raises_the_wake_counter_and_a_refused_approval_does_not() {
     assert!(!o.status.success());
     assert_eq!(s.wake(), 1);
 }
+
+impl Setup {
+    /// Plan `p1` (one task `a`, paths `pa`) as it is between the two steps
+    /// of an amendment approval: the newest approval is of the amended
+    /// bytes, the stored file has the old bytes, the amendment is not
+    /// installed.
+    fn between_amendment_steps(&self, p1: &str) {
+        self.stalled_attempt(p1, "a", None, Branch::Built);
+        let stall = hm::proposal::resolve(&self.repo, p1, "a").unwrap();
+        let text = r#"{"task":{"title":"Better title","why":"w","change":["c"],"limits":["l"],"done_when":["d"],"paths":["pa"]}}"#;
+        let hm::amend::Answer::Amended(new) =
+            hm::amend::answer(&stall.plan_bytes, "a", text, 12).unwrap()
+        else {
+            panic!("the answer was not taken");
+        };
+        let record = hm::amend::Record {
+            version: 1,
+            key: stall.key.clone(),
+            plan: String::from_utf8(stall.plan_bytes.clone()).unwrap(),
+            approval: stall.approval,
+            task: "a".into(),
+            attempt: stall.attempt,
+            commit: stall.commit.clone(),
+            made_at: 0,
+            outcome: hm::amend::Outcome::Reworded {
+                amended_plan: String::from_utf8(new).unwrap(),
+            },
+        };
+        let dir = hm::plan::stored_dir(&self.repo, p1).unwrap();
+        hm::amend::write_record(&dir, &record).unwrap();
+        let o = self
+            .hm(&["plan", "amend", p1, "a", "--approve", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        std::fs::write(dir.join("plan.yaml"), &stall.plan_bytes).unwrap();
+        self.db()
+            .execute("UPDATE amendments SET installed = 0", [])
+            .unwrap();
+    }
+
+    fn attempt_two_of_a(&self) -> bool {
+        self.db()
+            .query_row(
+                "SELECT COUNT(*) FROM attempts WHERE key = 'a' AND number = 2",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+}
+
+#[test]
+fn a_supervisor_halts_a_plan_between_the_steps_of_an_amendment_and_serves_it_after_the_install() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    // `p2` keeps the supervisor serving without using a builder slot.
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    let o = s
+        .hm(&["pr", "--run-dir"])
+        .arg(s.runs().join(format!("{p2}-b-1")))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.task(&p2, "b").0, "pr_open");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    s.between_amendment_steps(&p1);
+    let mut w = s.spawn_repo("halt", &["--watch"]);
+    s.wait_for_err(&w, &format!("{p1} is halted:"));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(w.child.try_wait().unwrap().is_none(), "left");
+    assert!(!s.attempt_two_of_a(), "a started while halted");
+    assert!(hm::amend_approve::install(&s.repo, &p1, "a").unwrap());
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.attempt_two_of_a() {
+        assert!(Instant::now() < until, "attempt 2 of a was not recorded");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(w.child.try_wait().unwrap().is_none());
+    kill(w);
+}
+
+#[test]
+fn hm_work_refuses_a_plan_between_the_steps_of_an_amendment_before_its_first_pass() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    s.between_amendment_steps(&p1);
+    let f = s.work(&p1);
+    assert!(!f.ok, "{}", f.err);
+    assert!(
+        f.err.contains(&format!("{p1} is not as approved")),
+        "{}",
+        f.err
+    );
+    assert!(!s.attempt_two_of_a());
+}

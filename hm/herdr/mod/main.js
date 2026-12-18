@@ -212,8 +212,10 @@ export default class Hm extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await hm(["queue", "--json", "--repo", folder], folder);
-        if (folder !== this.folder) return;
-        if (r.code === 0) {
+        // Another repository was focused meanwhile: drop this answer, but
+        // fall through so `busy` is cleared and the next poll reads again.
+        if (folder !== this.folder) {
+        } else if (r.code === 0) {
           const data = JSON.parse(r.stdout);
           if (data?.version !== 2) {
             this.data = null;

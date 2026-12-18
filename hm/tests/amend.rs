@@ -1282,3 +1282,96 @@ fn drop_unowned_ref_keeps_a_ref_that_has_a_row() {
     aa::drop_unowned_ref(&mut fx.db(), &fx.repo, "p1", "a").unwrap();
     assert_eq!(git(&fx.repo, &["rev-parse", name]), s.commit);
 }
+
+fn broken(fx: &Fx, old: bool) -> (proposal::Stall, aa::Done, PathBuf) {
+    let (s, _) = reworded(fx);
+    let done = aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    let file = plan_dir(fx).join("plan.yaml");
+    let sql = "UPDATE amendments SET installed = 0";
+    fx.db().execute(sql, []).unwrap();
+    if old {
+        std::fs::write(&file, &s.plan_bytes).unwrap();
+    }
+    (s, done, file)
+}
+
+fn repaired(fx: &Fx, file: &Path) {
+    let w = wakes(fx);
+    assert!(aa::approve(&fx.repo, "p1", "a", &none()).unwrap().repaired);
+    assert_eq!(std::fs::read(file).unwrap(), amended_plan().as_bytes());
+    assert!(installed(fx));
+    assert_eq!(wakes(fx), w + 1);
+}
+
+fn refused(fx: &Fx, e: &Expected, msg: &str) {
+    let (before, w) = (snap(fx), wakes(fx));
+    let err = aa::approve(&fx.repo, "p1", "a", e).unwrap_err();
+    assert_eq!(err.to_string(), msg);
+    assert_eq!((snap(fx), wakes(fx)), (before, w));
+}
+
+#[test]
+fn a_repair_writes_the_old_plan_back_to_the_amended_one() {
+    let fx = Fx::new();
+    repaired(&fx, &broken(&fx, true).2);
+}
+
+#[test]
+fn a_repair_with_the_amended_plan_only_marks_it() {
+    let fx = Fx::new();
+    repaired(&fx, &broken(&fx, false).2);
+}
+
+#[test]
+fn a_repair_refuses_another_plan() {
+    let fx = Fx::new();
+    let (_, _, file) = broken(&fx, false);
+    std::fs::write(&file, "other\n").unwrap();
+    let msg = "the plan p1 was changed by something else; nothing was written";
+    refused(&fx, &none(), msg);
+}
+
+#[test]
+fn an_installed_amendment_is_refused_whatever_the_plan_holds() {
+    let fx = Fx::new();
+    broken(&fx, true);
+    fx.db()
+        .execute("UPDATE amendments SET installed = 1", [])
+        .unwrap();
+    let msg = "a of p1 was already amended; nothing was written";
+    refused(&fx, &none(), msg);
+}
+
+#[test]
+fn a_repair_with_a_wrong_expectation_is_refused() {
+    let fx = Fx::new();
+    broken(&fx, true);
+    let bad = "0".repeat(40);
+    let now = hm::git::hash_bytes(&fx.repo, amended_plan().as_bytes()).unwrap();
+    let e = Expected {
+        plan: Some(bad.clone()),
+        ..none()
+    };
+    let msg = format!(
+        "the confirmation no longer matches: plan is {now}, not {bad}; nothing was changed"
+    );
+    refused(&fx, &e, &msg);
+}
+
+#[test]
+fn a_repair_reports_the_approval_recorded_with_the_amendment() {
+    let fx = Fx::new();
+    let (_, done, _) = broken(&fx, false);
+    let newer = approval::approve(&fx.repo, "p1").unwrap();
+    let r = aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(r.approval, done.approval);
+    assert_ne!(r.approval, newer.approval.id);
+}
+
+#[test]
+fn a_repair_does_not_need_the_proposal_record() {
+    let fx = Fx::new();
+    let (s, _, file) = broken(&fx, true);
+    std::fs::remove_file(plan_dir(&fx).join(format!("amend-{}.json", s.key))).unwrap();
+    repaired(&fx, &file);
+}

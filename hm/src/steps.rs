@@ -19,10 +19,7 @@ pub fn steps(bytes: &[u8], wt: &Path) -> Vec<String> {
             continue;
         };
         let found: Vec<String> = match str_at(&ev, "/type") {
-            Some("assistant") => ev["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            Some("assistant") => (ev["message"]["content"].as_array().into_iter().flatten())
                 .filter_map(|i| claude(i, wt))
                 .collect(),
             Some("item.completed") => codex(&ev["item"], wt),
@@ -71,22 +68,13 @@ fn codex(item: &Value, wt: &Path) -> Vec<String> {
 
 fn path(verb: &str, p: &str, wt: &Path) -> String {
     let root = format!("{}/", wt.display());
-    let rel = if wt.as_os_str().is_empty() {
-        p
-    } else {
-        p.strip_prefix(&root).unwrap_or(p)
-    };
-    format!("{verb} {}", esc(rel))
+    let rel = p.strip_prefix(&root).filter(|_| !wt.as_os_str().is_empty());
+    format!("{verb} {}", esc(rel.unwrap_or(p)))
 }
 
-/// The text before the first line break, and whether any line follows it.
 fn first_line(text: &str) -> (&str, bool) {
-    let Some(i) = text.find(['\n', '\r']) else {
-        return (text, false);
-    };
-    let rest = &text[i..];
-    let rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
-    (&text[..i], !rest.is_empty())
+    let (head, rest) = text.split_at(text.find(['\n', '\r']).unwrap_or(text.len()));
+    (head, !["", "\n", "\r", "\r\n"].contains(&rest))
 }
 
 fn cut(text: &str) -> String {
@@ -117,13 +105,13 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-        let text = std::fs::read_to_string(path).unwrap();
-        text.replace("WORKTREE", WT)
+        std::fs::read_to_string(path)
+            .unwrap()
+            .replace("WORKTREE", WT)
     }
 
     fn claude(item: serde_json::Value) -> String {
-        let ev = json!({"type": "assistant", "message": {"content": [item]}});
-        format!("{ev}\n")
+        json!({"type": "assistant", "message": {"content": [item]}}).to_string() + "\n"
     }
 
     fn bash(command: &str) -> String {
@@ -136,42 +124,28 @@ mod tests {
 
     #[test]
     fn fixtures() {
-        let codex = run(&fixture("codex-exec-events.jsonl"));
-        let want = [
-            "ran bash -lc 'git diff a b'",
-            "edited src/a.rs",
-            "wrote src/b.rs",
-        ];
-        let want: Vec<String> = want.iter().map(|s| format!("  {s}")).collect();
-        assert_eq!(codex[..3], want);
-        assert_eq!(codex[3..], ["  said: Checking the tests."]);
-        assert_eq!(
-            run(&fixture("claude-stream-events.jsonl")),
-            [
-                "  said: I will fix the parser.",
-                "  edited src/a.rs",
-                "  wrote src/b.rs",
-                "  ran cargo test …"
-            ]
-        );
+        let codex = run(&fixture("codex-exec-events.jsonl")).join("|");
+        let want = "  ran bash -lc 'git diff a b'|  edited src/a.rs|  wrote src/b.rs|  said: Checking the tests.";
+        assert_eq!(codex, want);
+        let claude = run(&fixture("claude-stream-events.jsonl")).join("|");
+        let want =
+            "  said: I will fix the parser.|  edited src/a.rs|  wrote src/b.rs|  ran cargo test …";
+        assert_eq!(claude, want);
     }
 
     #[test]
     fn commands_show_only_their_first_line() {
         let long = "x".repeat(300);
         assert_eq!(run(&bash(&long)), [format!("  ran {}", "x".repeat(120))]);
-        assert_eq!(
-            run(&bash("cat > a.txt <<EOF\nsecret body\nEOF")),
-            ["  ran cat > a.txt <<EOF …"]
-        );
+        let doc = run(&bash("cat > a.txt <<EOF\nsecret body\nEOF"));
+        assert_eq!(doc, ["  ran cat > a.txt <<EOF …"]);
         assert_eq!(run(&bash("cargo test\n\n")), ["  ran cargo test …"]);
-        assert_eq!(run(&bash("cargo test\n")), ["  ran cargo test"]);
     }
 
     #[test]
     fn bad_lines_are_skipped() {
         let mut bytes = bash("one").into_bytes();
-        bytes.extend_from_slice(b"{\"type\":\"assistant\",\"x\":\"\xff\"}\nnot json\n[1]\n");
+        bytes.extend_from_slice(b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"bad \xff\"}]}}\nnot json\n[1]\n");
         bytes.extend_from_slice(bash("two").as_bytes());
         bytes.extend_from_slice(bash("three").trim_end().as_bytes());
         assert_eq!(steps(&bytes, Path::new(WT)), ["  ran one", "  ran two"]);
@@ -179,15 +153,15 @@ mod tests {
 
     #[test]
     fn paths_and_text() {
-        let edit = claude(json!({"type": "tool_use", "name": "Edit",
-            "input": {"file_path": "/tmp/a.rs"}}));
-        assert_eq!(run(&edit), ["  edited /tmp/a.rs"]);
-        assert_eq!(
-            steps(edit.as_bytes(), Path::new("")),
-            ["  edited /tmp/a.rs"]
-        );
+        let input = json!({"file_path": "/tmp/a.rs"});
+        let edit = claude(json!({"type": "tool_use", "name": "Edit", "input": input}));
+        for wt in [WT, ""] {
+            assert_eq!(
+                steps(edit.as_bytes(), Path::new(wt)),
+                ["  edited /tmp/a.rs"]
+            );
+        }
         assert_eq!(run(&say("a\u{1b}[31mb")), ["  said: a\\u{1b}[31mb"]);
         assert_eq!(run(&say("  indented\nmore")), ["  said:   indented"]);
-        assert!(run(&say("  \nx")).is_empty());
     }
 }

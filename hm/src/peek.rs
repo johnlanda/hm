@@ -32,7 +32,6 @@ struct ThreadRow {
     reviewer: String,
     approved_commit: Option<String>,
     outstanding: Option<i64>,
-    /// The commit of the outstanding message.
     commit: Option<String>,
 }
 
@@ -67,11 +66,9 @@ struct Parts {
     heading: String,
     blocks: Vec<String>,
     state: String,
-    /// Step lines of the turn in progress, if its events file exists.
     steps: Vec<String>,
 }
 
-/// The events file of the turn in progress, relative to the run folder.
 fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
     let id = t.outstanding?;
     if state.starts_with("now: builder working") {

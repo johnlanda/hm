@@ -501,6 +501,132 @@ fn the_lock_is_taken_once_and_seen() {
     assert!(ProposalLock::take(d, "k").is_ok());
 }
 
+// ---- `hm queue` ----
+
+/// The `proposal` and `actions` of task `a` of `p1` in `hm queue --json`.
+fn queued(fx: &Fx) -> (serde_json::Value, Vec<String>) {
+    let o = fx.hm(&["queue", "--json"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let plan = v["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "p1");
+    let t = &plan.unwrap()["tasks"][0];
+    assert_eq!(t["key"], "a");
+    let actions = t["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_string())
+        .collect();
+    (t["proposal"].clone(), actions)
+}
+
+fn record_for(fx: &Fx, outcome: amend::Outcome) {
+    let s = proposal::resolve(&fx.repo, "p1", "a").unwrap();
+    let record = amend::Record {
+        version: 1,
+        key: s.key,
+        plan: String::from_utf8_lossy(&s.plan_bytes).into_owned(),
+        approval: s.approval,
+        task: "a".into(),
+        attempt: s.attempt,
+        commit: s.commit,
+        made_at: 0,
+        outcome,
+    };
+    amend::write_record(&plan_dir(fx), &record).unwrap();
+}
+
+/// The line of the text form right after the line of task `a`.
+fn line_after_task_a(text: &str) -> String {
+    let mut lines = text.lines();
+    lines
+        .find(|l| l.starts_with("  a  "))
+        .unwrap_or_else(|| panic!("no line for a in {text}"));
+    lines.next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn the_queue_shows_the_proposal_of_a_stalled_task() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Built);
+    let (p, actions) = queued(&fx);
+    assert_eq!(p, json!({"state": "none"}));
+    assert!(!actions.contains(&"amend".to_string()), "{actions:?}");
+    let text = fx.ok(&["queue"]);
+    assert_eq!(line_after_task_a(&text), "    proposal: none");
+
+    let key = proposal::resolve(&fx.repo, "p1", "a").unwrap().key;
+    record_for(
+        &fx,
+        amend::Outcome::Reworded {
+            amended_plan: PLAN.replace("Title of a", "New title"),
+        },
+    );
+    let (p, actions) = queued(&fx);
+    assert_eq!(
+        p,
+        json!({"state": "ready", "key": key, "title": "New title"})
+    );
+    assert_eq!(actions.last().map(String::as_str), Some("amend"));
+    let text = fx.ok(&["queue"]);
+    assert_eq!(line_after_task_a(&text), "    proposal: ready  New title");
+    // `amend` is the task's action only; the `needs_you` entry keeps its own.
+    let o = fx.hm(&["queue", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let entry = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "needs_person" && n["key"] == "a")
+        .unwrap();
+    assert_eq!(entry["actions"], json!(["cancel", "continue"]));
+
+    record_for(
+        &fx,
+        amend::Outcome::None {
+            reason: "nothing to change".into(),
+        },
+    );
+    let (p, actions) = queued(&fx);
+    assert_eq!(
+        p,
+        json!({"state": "declined", "reason": "nothing to change"})
+    );
+    assert!(!actions.contains(&"amend".to_string()));
+
+    record_for(
+        &fx,
+        amend::Outcome::DidNotRun {
+            reason: "no claude".into(),
+        },
+    );
+    let (p, _) = queued(&fx);
+    assert_eq!(p, json!({"state": "did not run", "reason": "no claude"}));
+}
+
+#[test]
+fn the_queue_shows_a_running_proposal() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Built);
+    let key = proposal::resolve(&fx.repo, "p1", "a").unwrap().key;
+    let _lock = ProposalLock::take(&plan_dir(&fx), &key).unwrap();
+    let (p, actions) = queued(&fx);
+    assert_eq!(p, json!({"state": "running"}));
+    assert!(!actions.contains(&"amend".to_string()));
+}
+
+#[test]
+fn the_queue_shows_no_proposal_without_a_branch() {
+    let fx = Fx::new();
+    fx.stalled_attempt(Branch::Missing);
+    let (p, _) = queued(&fx);
+    assert_eq!(p, serde_json::Value::Null);
+}
+
 // ---- propose, with a scripted `claude` ----
 
 const PLAN2: &str = "version: 1\ntasks:\n  - key: a\n    title: Title of a\n    why: w\n    \

@@ -3,7 +3,7 @@
 //
 // The panel holds no logic of its own: it draws `hm queue --json` and runs
 // `hm` commands. Approve, Publish, Clean up, Cancel, Stop, Continue, Hold and
-// Release are click handlers behind a dialog and nothing else. They must never become mod commands,
+// Release and Reword are click handlers behind a dialog and nothing else. They must never become mod commands,
 // palette entries or keys: those can be run from a shell with `herdr-app do`,
 // and these steps are for a person.
 //
@@ -55,7 +55,18 @@ function startSupervisor(folder, pane) {
   run("pane.split", { direction: "down", pane, argv: [program, "work", "--repo", folder, "--watch"] });
 }
 
-const ACTION_LABEL = { cancel: "Cancel…", stop: "Stop…", continue: "Continue…", hold: "Hold…", release: "Release…" };
+const ACTION_LABEL = { cancel: "Cancel…", stop: "Stop…", continue: "Continue…", hold: "Hold…", release: "Release…", amend: "Reword…" };
+
+// The proposal line under a task, as `hm queue` words it; empty when there is
+// none or its state is not known. Whitespace is collapsed as the queue does.
+function proposalText(pr) {
+  if (!pr || typeof pr !== "object") return "";
+  const one = (s) => String(s ?? "").split(/\s+/).join(" ").trim();
+  if (pr.state === "none" || pr.state === "running") return `proposal: ${pr.state}`;
+  if (pr.state === "ready") return `proposal: ready  ${one(pr.title)}`;
+  if (pr.state === "declined" || pr.state === "did not run") return `proposal: ${pr.state}  ${one(pr.reason)}`;
+  return "";
+}
 
 function destLines(d) {
   return `${d.repo} (remote ${d.remote}, ${d.push_url}), branch ${d.branch}`;
@@ -275,6 +286,9 @@ export default class Hm extends View {
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
     for (const a of ["cancel", "stop", "continue"])
       if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));
+    if ((k.actions ?? []).includes("amend"))
+      buttons.push(this.button(t, `amend-${id}`, ACTION_LABEL.amend, () => this.dialogFor("amend", { plan: plan.id, key: k.key }, [680, 560])));
+    const proposal = proposalText(k.proposal);
     const rounds = k.blocking_per_round?.length ? `blocking per round: ${k.blocking_per_round.join(" → ")}` : null;
     const detail = [k.reason, k.waits_on, rounds].filter(Boolean).join(" · ");
     return v_flex().id(`task-${id}`).px(10).py(6).gap(3).hover((s) => s.bg(t.hover))
@@ -284,6 +298,7 @@ export default class Hm extends View {
         .child(div().flex_none().text_size(12).text_color(stateColor(t, k.state)).child(stateLabel(k.state))))
       .when(!!k.title, (el) => el.child(div().pl(14).truncate().text_size(12).text_color(t.muted).child(k.title ?? "")))
       .when(!!detail, (el) => el.child(div().pl(14).text_size(12).text_color(t.dim).child(detail)))
+      .when(!!proposal, (el) => el.child(div().pl(14).text_size(12).text_color(t.dim).child(proposal)))
       .children((k.cleanup ?? []).map((c) => div().pl(14).text_size(12).text_color(t.dim).child(`not cleaned: ${c.thread}${c.note ? ` ${c.note}` : ""}`)))
       .when(buttons.length > 0, (el) => el.child(h_flex().pl(14).pt(2).gap(6).children(buttons)));
   }
@@ -443,6 +458,15 @@ export default class Hm extends View {
             lines.push("", "Destination:", `  remote: ${d.destination.remote}`, `  push_url: ${d.destination.push_url}`, `  repo: ${d.destination.repo}`, `  branch: ${d.destination.branch}`);
             this.text = lines.join("\n");
           }
+        } else if (p.dialog === "amend") {
+          const r = await hm(["plan", "amend", p.plan, p.key, "--preview", "--repo", p.folder], p.folder);
+          if (r.code !== 0) this.fail(r);
+          else {
+            const d = JSON.parse(r.stdout);
+            this.preview = d;
+            const indent = (s) => String(s ?? "").split("\n").map((l) => `  ${l}`);
+            this.text = [`Stalled attempt: ${d.attempt}`, "", "Before:", ...indent(d.before), "", "After:", ...indent(d.after)].join("\n");
+          }
         } else if (p.dialog === "clean") {
           this.text = `Clean up after ${p.key}?\n\nThread: ${p.thread}\nRun folder: ${p.run_dir}\n\n`
             + (p.abandon
@@ -541,9 +565,10 @@ export default class Hm extends View {
     if (this.running || this.failed || this.text === null) return;
     const p = props();
     const v = this.preview;
-    if ((p.dialog === "pr" || p.dialog === "approve") && !v) return;
+    if ((p.dialog === "pr" || p.dialog === "approve" || p.dialog === "amend") && !v) return;
     const args = p.dialog === "pr" ? ["pr", "--run-dir", p.run_dir, "--expect-repo", p.folder, "--expect-commit", v.commit, "--expect-text", v.text_hash, ...(v.destination_hash != null ? ["--expect-destination", v.destination_hash] : [])]
       : p.dialog === "approve" ? ["plan", "approve", p.plan, "--repo", p.folder, "--expect-repo", p.folder, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
+      : p.dialog === "amend" ? ["plan", "amend", p.plan, p.key, "--approve", "--repo", p.folder, "--expect-repo", p.folder, "--expect-proposal", v.proposal, "--expect-plan", v.plan_hash, "--expect-config", v.config_hash, "--expect-destination", v.destination_hash]
       : p.dialog === "clean" ? ["clean", "--run-dir", p.run_dir, "--expect-repo", p.folder, ...(p.abandon ? ["--abandon"] : [])]
       : p.dialog === "hold" || p.dialog === "release" ? [p.dialog, "--repo", p.folder, "--expect-repo", p.folder]
       : [p.dialog, p.plan, p.key, "--repo", p.folder, "--expect-repo", p.folder, "--expect-approval", p.approval, "--expect-attempt", String(p.attempt)];
@@ -553,9 +578,9 @@ export default class Hm extends View {
       try {
         const r = await hm(args, p.folder);
         if (r.code === 0) {
-          notify({ title: `hm ${args[0] === "plan" ? "plan approve" : args[0]}`, body: r.stdout.trim(), level: "success" });
+          notify({ title: `hm ${args[0] === "plan" ? `plan ${args[1]}` : args[0]}`, body: r.stdout.trim(), level: "success" });
           setShared(DONE_KEY, String(Date.now()));
-          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve") await this.startIfNeeded(p);
+          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve" || p.dialog === "amend") await this.startIfNeeded(p);
           return closeOverlay(p.overlay);
         }
         this.fail(r);
@@ -579,8 +604,8 @@ export default class Hm extends View {
   renderDialog(_cx) {
     const t = theme();
     const p = props() ?? {};
-    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog" }[p.dialog] ?? "hm";
-    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
+    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, amend: `Reword ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog" }[p.dialog] ?? "hm";
+    const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", amend: "Approve rewording", hold: "Hold", release: "Release", clean: "Clean up" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
     const content = v_flex().gap(2).children(shown.split("\n").map((line) => div().min_h(15).child(line)));

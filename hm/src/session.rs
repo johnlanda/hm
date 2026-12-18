@@ -465,6 +465,7 @@ mod tests {
         let cmds = [
             format!("hm queue --repo {r}"),
             format!("{x} plan approve p1"),
+            format!("{x} plan amend p1 a --approve"),
             format!("{x} cancel p1 a"),
             format!("{x} stop p1 a"),
             format!("{x} continue p1 a"),

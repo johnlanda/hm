@@ -851,19 +851,69 @@ fn a_continued_task_is_refused_and_writes_nothing() {
 }
 
 #[test]
-fn approve_is_not_built_yet() {
+fn the_approve_command_amends_the_plan() {
     let fx = Fx::new();
-    stall(&fx);
-    fx.reviewed_thread(true);
-    let c = Claude::answering(&fx, &[REWORD]);
-    let o = amend_cmd(&fx, &c, &["--approve"]);
-    assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert!(
-        text(&o.stderr).contains("hm plan amend --approve is not built yet"),
-        "{o:?}"
+    let (s, new) = reworded(&fx);
+    let w = wakes(&fx);
+    let o = fx
+        .hm(&["plan", "amend", "p1", "a", "--approve"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let n = approval::latest(&fx.repo, "p1").unwrap().unwrap().id;
+    assert_eq!(
+        text(&o.stdout),
+        format!("Amended a of p1: proposal {}, approval {n}\n", s.key)
     );
-    assert_eq!(c.calls(), 0);
-    assert!(amend_files(&fx).is_empty());
+    assert_eq!(
+        std::fs::read(plan_dir(&fx).join("plan.yaml")).unwrap(),
+        new.as_bytes()
+    );
+    assert_eq!(wakes(&fx), w + 1);
+    let o = fx
+        .hm(&["plan", "amend", "p1", "a", "--approve"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("already amended"), "{o:?}");
+}
+
+#[test]
+fn approve_with_preview_or_other_commands_is_refused() {
+    let fx = Fx::new();
+    reworded(&fx);
+    let before = snap(&fx);
+    for (args, msg) in [
+        (
+            vec!["plan", "amend", "p1", "a", "--approve", "--preview"],
+            "--approve and --preview cannot be used together",
+        ),
+        (
+            vec!["plan", "amend", "p1", "a", "--expect-plan", "x"],
+            "--expect-plan is not an option of `hm plan amend`",
+        ),
+        (
+            vec!["plan", "approve", "p1", "--approve"],
+            "--approve is only an option of `hm plan amend`",
+        ),
+        (
+            vec![
+                "plan",
+                "amend",
+                "p1",
+                "a",
+                "--approve",
+                "--expect-proposal",
+                "x",
+            ],
+            "the confirmation no longer matches: proposal is ",
+        ),
+    ] {
+        let o = fx.hm(&args).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(text(&o.stderr).contains(msg), "{args:?}: {o:?}");
+        assert_eq!(snap(&fx), before, "{args:?}");
+    }
 }
 
 fn preview_cmd(fx: &Fx) -> std::process::Output {

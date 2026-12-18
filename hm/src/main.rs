@@ -95,6 +95,12 @@ USAGE
       one line the stored record's task before and after, the hash of the
       amended plan, the configuration hash and the destination with its hash,
       and exits 0, or exits 1 when the record is missing or has no rewording.
+  hm plan amend <plan id> <key> --approve [--repo <path>] [--expect-repo <dir>]
+      [--expect-proposal <key>] [--expect-plan <hash>] [--expect-config <hash>]
+      [--expect-destination <hash>]
+      Record a person's approval of the current proposal, write the amended
+      plan and wake `hm work`; only a person runs it. A mismatch of any
+      --expect-* value changes nothing.
   hm plan render <plan id or file> <key> [--repo <path>] [--run-root <path>]
       Print the Markdown a builder receives for one task of a stored plan
       (p<n>) or of a plan file. --run-root is accepted and not used.
@@ -373,27 +379,58 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(hm::herdr::install(&dir, force)?));
     }
     if command == "plan" && args.peek().is_some_and(|a| a == "amend") {
-        const AMEND_USAGE: &str =
-            "usage: hm plan amend <plan id> <key> [--repo <path>] [--preview]";
+        const AMEND_USAGE: &str = "usage: hm plan amend <plan id> <key> [--repo <path>] [--preview]\n       \
+             hm plan amend <plan id> <key> --approve [--repo <path>] [--expect-repo <dir>] \
+             [--expect-proposal <key>] [--expect-plan <hash>] [--expect-config <hash>] \
+             [--expect-destination <hash>]";
         args.next();
-        let rest: Vec<OsString> = args.collect();
-        if rest.iter().any(|a| a == "--approve") {
-            bail!("hm plan amend --approve is not built yet");
-        }
-        let mut rest = rest.into_iter();
+        let mut rest = args;
         let mut word = || rest.next().and_then(|s| s.into_string().ok());
         let (Some(plan_id), Some(key)) = (word(), word()) else {
             bail!(AMEND_USAGE);
         };
         let (opts, raw) = parse_os_options_for(rest, true)?;
-        require_utf8(&raw, &["repo"])?;
-        if let Some(name) = opts
-            .keys()
-            .find(|n| !matches!(n.as_str(), "repo" | "preview"))
-        {
+        require_utf8(&raw, &["repo", "expect-repo"])?;
+        let approving = opts.contains_key("approve");
+        if approving && opts.contains_key("preview") {
+            bail!("--approve and --preview cannot be used together");
+        }
+        let allowed: &[&str] = if approving {
+            &[
+                "repo",
+                "approve",
+                "expect-repo",
+                "expect-proposal",
+                "expect-plan",
+                "expect-config",
+                "expect-destination",
+            ]
+        } else {
+            &["repo", "preview"]
+        };
+        if let Some(name) = opts.keys().find(|n| !allowed.contains(&n.as_str())) {
             bail!("--{name} is not an option of `hm plan amend`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        if approving {
+            let expect_repo = raw.get("expect-repo").map(PathBuf::from);
+            check_expected_repo(expect_repo.as_deref(), &repo)?;
+            let want = |n: &str| opts.get(n).cloned();
+            let expected = hm::amend_approve::Expected {
+                proposal: want("expect-proposal"),
+                plan: want("expect-plan"),
+                config: want("expect-config"),
+                destination: want("expect-destination"),
+            };
+            let done = hm::amend_approve::approve(&repo, &plan_id, &key, &expected)?;
+            println!(
+                "Amended {key} of {plan_id}: proposal {}, approval {}{}",
+                done.proposal,
+                done.approval,
+                if done.repaired { " (repaired)" } else { "" }
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
         if opts.contains_key("preview") {
             let v = hm::proposal::preview(&repo, &plan_id, &key)?;
             println!("{}", serde_json::to_string(&v)?);
@@ -809,11 +846,11 @@ fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, Ra
     parse_os_options_for(args, false)
 }
 
-/// `allow_preview` is true only for `hm plan amend`; every other command
-/// refuses `--preview` before it does anything.
+/// `allow_amend` is true only for `hm plan amend`; every other command
+/// refuses `--preview` and `--approve` before it does anything.
 fn parse_os_options_for(
     mut args: impl Iterator<Item = OsString>,
-    allow_preview: bool,
+    allow_amend: bool,
 ) -> Result<(Options, RawOptions)> {
     let mut opts = Options::new();
     let mut raw = RawOptions::new();
@@ -821,14 +858,15 @@ fn parse_os_options_for(
         let Some(name) = arg.to_str().and_then(|a| a.strip_prefix("--")) else {
             bail!("unexpected argument {arg:?}");
         };
-        if name == "preview" && !allow_preview {
-            bail!("--preview is only an option of `hm plan amend`");
+        if matches!(name, "preview" | "approve") && !allow_amend {
+            bail!("--{name} is only an option of `hm plan amend`");
         }
         if matches!(
             name,
             "abandon"
                 | "ack"
                 | "all"
+                | "approve"
                 | "dismiss"
                 | "draft"
                 | "dry-run"
@@ -870,6 +908,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
             "abandon"
                 | "ack"
                 | "all"
+                | "approve"
                 | "dismiss"
                 | "draft"
                 | "dry-run"

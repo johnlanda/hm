@@ -359,6 +359,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                 "finished",
                 "halted",
                 "id",
+                "review",
                 "tasks"
             ]
         );
@@ -993,6 +994,44 @@ fn queue_json_gives_the_newest_approval_row_id() {
         .query_row("SELECT MAX(id) FROM approvals", [], |r| r.get(0))
         .unwrap();
     assert_eq!(second, newest);
+}
+
+#[test]
+fn queue_reports_the_review_of_a_plan_that_is_not_approved() {
+    use hm::plan_review::{Outcome, Record, ReviewLock, key, write_record};
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    let review = |fx: &Fx| queue_json(fx)["plans"][0]["review"].clone();
+    assert_eq!(review(&fx), "none");
+    let (loaded, bytes) = plan::load_stored_bytes(&id, &fx.repo).unwrap();
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    let k = key(&bytes, &plan::goal_state(&loaded, &dir)).unwrap();
+    let lock = ReviewLock::take(&dir, &k).unwrap();
+    assert_eq!(review(&fx), "running");
+    assert!(
+        fx.ok(&["queue"])
+            .contains(&format!("{id}  not approved  review running\n"))
+    );
+    drop(lock);
+    assert_eq!(review(&fx), "did not run");
+    assert!(!fx.ok(&["queue"]).contains("review running"));
+    let record = Record {
+        version: 1,
+        key: k,
+        commit: None,
+        reviewed_at: 5,
+        outcome: Outcome::Done { findings: vec![] },
+    };
+    write_record(&dir, &record).unwrap();
+    assert_eq!(review(&fx), "done");
+}
+
+#[test]
+fn an_approved_plan_has_no_review() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    assert_eq!(queue_json(&fx)["plans"][0]["review"], Value::Null);
 }
 
 // ---------------------------------------------------------------- v2 facts

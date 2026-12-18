@@ -260,7 +260,11 @@ P21. `hm queue --json` gains, with its version raised:
        lowest unmerged pull request;
      - per plan: its approval state as today plus why it is halted; when
        it was approved; `actions` (Approve, with the digest to pass
-       back);
+       back); `review`, for a plan that loads, is not finished and is
+       not approved: the state of its plan review (`running`, `done`,
+       `did not run` or `none`), otherwise null. Approve is still
+       offered while a review runs; the text form adds `review running`
+       to the plan's line in that case;
      - per task: `reason` apart from `waits_on`; `parent` (the task it is
        stacked on); `starts_used` and `starts_allowed`; the newest
        attempt's number; `actions`;

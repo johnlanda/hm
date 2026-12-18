@@ -252,6 +252,8 @@ struct Supervisor {
     stays: BTreeMap<(String, String), String>,
     /// Whether this pass recorded an attempt.
     started: bool,
+    /// The one proposal run this process has going.
+    proposer: crate::amend_runs::Proposer,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -328,6 +330,7 @@ pub fn run(
         held: false,
         stays: BTreeMap::new(),
         started: false,
+        proposer: crate::amend_runs::Proposer::default(),
     };
     observe(&mut sup.conn, &sup.repo)?;
     sup.read_plans()?;
@@ -354,9 +357,21 @@ pub fn run(
         }
         sup.note_skipped()?;
         sup.dispatch()?;
+        let proposing: Vec<String> = sup
+            .view
+            .served
+            .iter()
+            .filter(|p| !sup.view.finished.contains(*p) && !sup.is_halted(p))
+            .cloned()
+            .collect();
+        sup.proposer
+            .pass(&sup.conn, &sup.repo, &sup.exe, &proposing)?;
         sup.store_reasons()?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
-        if sup.slots.is_empty() && (sup.halted.is_some() || !(watch && sup.stays_up()?)) {
+        if sup.slots.is_empty()
+            && !sup.proposer.running()
+            && (sup.halted.is_some() || !(watch && sup.stays_up()?))
+        {
             // A repository supervisor leaves only if nothing woke it since the
             // pass began; the record says so in the same transaction.
             if sup.one.is_some() || work::record_leaving(&mut sup.conn, wake)? {
@@ -1414,7 +1429,7 @@ impl Supervisor {
                 &self.conn,
                 &self.repo,
                 &served,
-                &BTreeSet::new(),
+                &self.proposer.exhausted_keys(),
             ));
         }
         if self.started {
@@ -1431,7 +1446,7 @@ impl Supervisor {
         let owed = needs::owed_cleans(&self.conn, &served, &crate::queue::clean_owed)?;
         // Only looked at when a task's readiness is asked for.
         let stack = config::load(&self.repo).map(|c| c.is_some_and(|c| c.work.stack));
-        let skip = BTreeSet::new();
+        let skip = self.proposer.exhausted_keys();
         needs::work_remains(&self.conn, &self.repo, &served, &stack, &owed, &skip)
     }
 
@@ -1621,10 +1636,14 @@ impl Supervisor {
             if self.last_poll.elapsed() >= self.poll {
                 self.drop_amend_refs();
             }
+            let proposed = self.proposer.reap()?;
             if !exited.is_empty() {
                 for thread in exited {
                     self.resolve(&thread, true)?;
                 }
+                return Ok(());
+            }
+            if proposed {
                 return Ok(());
             }
             if self.last_poll.elapsed() >= self.poll {

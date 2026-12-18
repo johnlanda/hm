@@ -126,7 +126,11 @@ impl Setup {
         script(
             &bin.join("claude"),
             &format!(
-                "D={d}\nt=$(basename \"$(dirname \"$PWD\")\")\nmkdir -p \"$D/live\"\n\
+                "D={d}\n\
+                 for a in \"$@\"; do\n  [ \"$a\" = --strict-mcp-config ] && {{ \
+                 printf '{{\"session_id\":\"s\",\"result\":\"\",\"structured_output\":{{\"none\":\"no\"}}}}'; \
+                 exit 0; }}\ndone\n\
+                 t=$(basename \"$(dirname \"$PWD\")\")\nmkdir -p \"$D/live\"\n\
                  : > \"$D/live/$t\"\necho \"$t\" >> \"$D/starts\"\n\
                  git rev-parse HEAD > \"$D/head-$t\"\n\
                  ls \"$D/live\" | wc -l | tr -d ' ' >> \"$D/counts\"\n\

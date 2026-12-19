@@ -153,6 +153,9 @@ pub struct Need {
     pub abandon: Option<bool>,
     /// For `needs_person`: the state of the task's proposal, when it has one.
     pub proposal: Option<proposal::State>,
+    /// For `halted`: the plan's standing, `not approved`, `changed` or
+    /// `does not load`; the same as that plan's `halted`.
+    pub halted: Option<&'static str>,
 }
 
 /// The order of the kinds in the list.
@@ -712,7 +715,11 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
             needs::Kind::Halted => (
                 "halted",
                 format!("halted:{}", l.plan_id),
-                format!("{} is halted: {}", l.plan_id, l.reason),
+                if l.reason == "not approved" {
+                    format!("{} is waiting for your approval", l.plan_id)
+                } else {
+                    format!("{} is halted: {}", l.plan_id, l.reason)
+                },
             ),
             needs::Kind::Cleanup => {
                 let thread = l.thread.clone().unwrap_or_default();
@@ -810,6 +817,15 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                 } else {
                     None
                 },
+                halted: if kind == "halted" {
+                    match l.reason.as_str() {
+                        "not approved" => Some("not approved"),
+                        "changed" => Some("changed"),
+                        _ => Some("does not load"),
+                    }
+                } else {
+                    None
+                },
                 key: if kind == "halted" { None } else { l.key },
                 thread: l.thread,
                 plan: l.plan_id,
@@ -840,6 +856,7 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                     run_dir: None,
                     abandon: None,
                     proposal: None,
+                    halted: None,
                 },
             ));
         }
@@ -1280,6 +1297,9 @@ pub fn to_json(q: &Queue) -> Value {
             if n.kind == "cleanup" {
                 v["abandon"] = json!(n.abandon);
             }
+            if n.kind == "halted" {
+                v["halted"] = json!(n.halted);
+            }
             v
         }).collect::<Vec<_>>(),
         "planning": q.planning.iter().map(planning_json).collect::<Vec<_>>(),
@@ -1400,7 +1420,7 @@ pub fn to_text(q: &Queue) -> String {
         let fact = match p.approval {
             _ if p.finished => "finished",
             Approval::Approved => "approved",
-            Approval::NotApproved => "not approved",
+            Approval::NotApproved => "waiting for approval",
             Approval::Changed => "CHANGED since it was approved: it will not run",
         };
         // A plan that does not load says why, and nothing about approval.

@@ -285,7 +285,7 @@ Needs you:
   c of p1 needs you: stalled
   i of p1 is approved and not published: publish.auto is not true
   ready to merge: b of p1; merge https://github.com/org/repo/pull/2 first
-  p2 is halted: not approved
+  p2 is waiting for your approval
   p3 is halted: changed
 supervisor needed: run hm work --watch
 p1  approved
@@ -298,7 +298,7 @@ p1  approved
   g  cancelled
   h  running
   i  approved
-p2  not approved  not reviewed
+p2  waiting for approval  not reviewed
   x  planned
   y  planned  needs x, which is planned
 p3  CHANGED since it was approved: it will not run  not reviewed
@@ -637,8 +637,8 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
     assert_eq!(
         fx.ok(&["queue"]),
         format!(
-            "Needs you:\n  {id} is halted: not approved\n\
-             {id}  not approved  not reviewed\n  a  planned\n  b  planned  needs a, which is planned\n"
+            "Needs you:\n  {id} is waiting for your approval\n\
+             {id}  waiting for approval  not reviewed\n  a  planned\n  b  planned  needs a, which is planned\n"
         )
     );
     assert_eq!(
@@ -795,7 +795,7 @@ fn a_database_from_before_the_task_tables_still_lists_plans() {
     assert_eq!(
         fx.ok(&["queue"]),
         format!(
-            "Needs you:\n  {id} is halted: not approved\n{id}  not approved  not reviewed\n  a  planned\n"
+            "Needs you:\n  {id} is waiting for your approval\n{id}  waiting for approval  not reviewed\n  a  planned\n"
         )
     );
 }
@@ -1009,7 +1009,7 @@ fn queue_reports_the_review_of_a_plan_that_is_not_approved() {
     let line = |fx: &Fx, end: &str| {
         assert!(
             fx.ok(&["queue"])
-                .contains(&format!("{id}  not approved  {end}\n")),
+                .contains(&format!("{id}  waiting for approval  {end}\n")),
             "{end}"
         );
     };
@@ -1121,6 +1121,24 @@ fn halted_names_why_a_plan_is_not_served_and_a_finished_plan_is_never_halted() {
         ]
     );
     assert!(plans.iter().all(|p| p["finished"] == false));
+    let needs = v["needs_you"].as_array().unwrap();
+    for (plan, why) in [
+        ("p2", "not approved"),
+        ("p3", "changed"),
+        ("p4", "does not load"),
+    ] {
+        let n = needs
+            .iter()
+            .find(|n| n["id"] == format!("halted:{plan}"))
+            .unwrap();
+        assert_eq!(n["halted"], why);
+    }
+    assert!(
+        needs
+            .iter()
+            .filter(|n| n["kind"] != "halted")
+            .all(|n| n.get("halted").is_none())
+    );
     // An approval records its time; a plan never approved has none.
     assert!(plans[0]["approved_at"].is_i64());
     assert_eq!(plans[1]["approved_at"], Value::Null);
@@ -1714,7 +1732,7 @@ fn needs_you_has_a_line_of_each_kind_in_order() {
             "f of p1 cannot start: needs e, which is cancelled",
         ),
         ("ready:p1:b", "ready", ready.as_str()),
-        ("halted:p2", "halted", "p2 is halted: not approved"),
+        ("halted:p2", "halted", "p2 is waiting for your approval"),
         (
             "cleanup:p1-c-1",
             "cleanup",

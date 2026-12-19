@@ -10,7 +10,7 @@ use crate::peek::esc;
 const CUT: usize = 120;
 
 /// The steps in the complete lines of `bytes`, each as `  <text>`.
-pub fn steps(bytes: &[u8], wt: &Path) -> Vec<String> {
+pub fn steps(bytes: &[u8], wt: Option<&Path>) -> Vec<String> {
     let mut lines = bytes.split(|b| *b == b'\n');
     lines.next_back(); // the text after the last newline is not a complete line
     let mut out = Vec::new();
@@ -34,7 +34,7 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer)?.as_str()
 }
 
-fn claude(item: &Value, wt: &Path) -> Option<String> {
+fn claude(item: &Value, wt: Option<&Path>) -> Option<String> {
     let input = |k: &str| str_at(item, &format!("/input/{k}"));
     match (str_at(item, "/type")?, str_at(item, "/name")) {
         ("tool_use", Some("Edit" | "MultiEdit")) => Some(path("edited", input("file_path")?, wt)),
@@ -45,7 +45,7 @@ fn claude(item: &Value, wt: &Path) -> Option<String> {
     }
 }
 
-fn codex(item: &Value, wt: &Path) -> Vec<String> {
+fn codex(item: &Value, wt: Option<&Path>) -> Vec<String> {
     match str_at(item, "/type") {
         Some("command_execution") => str_at(item, "/command").map(ran).into_iter().collect(),
         Some("agent_message") => str_at(item, "/text").and_then(said).into_iter().collect(),
@@ -66,15 +66,19 @@ fn codex(item: &Value, wt: &Path) -> Vec<String> {
     }
 }
 
-fn path(verb: &str, p: &str, wt: &Path) -> String {
-    let root = format!("{}/", wt.display());
-    let rel = p.strip_prefix(&root).filter(|_| !wt.as_os_str().is_empty());
+fn path(verb: &str, p: &str, wt: Option<&Path>) -> String {
+    let rel = wt
+        .filter(|w| !w.as_os_str().is_empty())
+        .and_then(|w| p.strip_prefix(&format!("{}/", w.display())));
     format!("{verb} {}", esc(rel.unwrap_or(p)))
 }
 
+/// The text before the first `\n`, and whether anything follows that `\n`.
 fn first_line(text: &str) -> (&str, bool) {
-    let (head, rest) = text.split_at(text.find(['\n', '\r']).unwrap_or(text.len()));
-    (head, !["", "\n", "\r", "\r\n"].contains(&rest))
+    match text.split_once('\n') {
+        Some((head, rest)) => (head, !rest.is_empty()),
+        None => (text, false),
+    }
 }
 
 fn cut(text: &str) -> String {
@@ -100,7 +104,7 @@ mod tests {
     const WT: &str = "/w/tree";
 
     fn run(text: &str) -> Vec<String> {
-        steps(text.as_bytes(), Path::new(WT))
+        steps(text.as_bytes(), Some(Path::new(WT)))
     }
 
     fn fixture(name: &str) -> String {
@@ -148,18 +152,18 @@ mod tests {
         bytes.extend_from_slice(b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"bad \xff\"}]}}\nnot json\n[1]\n");
         bytes.extend_from_slice(bash("two").as_bytes());
         bytes.extend_from_slice(bash("three").trim_end().as_bytes());
-        assert_eq!(steps(&bytes, Path::new(WT)), ["  ran one", "  ran two"]);
+        assert_eq!(
+            steps(&bytes, Some(Path::new(WT))),
+            ["  ran one", "  ran two"]
+        );
     }
 
     #[test]
     fn paths_and_text() {
         let input = json!({"file_path": "/tmp/a.rs"});
         let edit = claude(json!({"type": "tool_use", "name": "Edit", "input": input}));
-        for wt in [WT, ""] {
-            assert_eq!(
-                steps(edit.as_bytes(), Path::new(wt)),
-                ["  edited /tmp/a.rs"]
-            );
+        for wt in [Some(Path::new(WT)), Some(Path::new("")), None] {
+            assert_eq!(steps(edit.as_bytes(), wt), ["  edited /tmp/a.rs"]);
         }
         assert_eq!(run(&say("a\u{1b}[31mb")), ["  said: a\\u{1b}[31mb"]);
         assert_eq!(run(&say("  indented\nmore")), ["  said:   indented"]);

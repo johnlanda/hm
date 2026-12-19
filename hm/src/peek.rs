@@ -194,7 +194,7 @@ fn parts(run_dir: &Path, with_steps: bool) -> Result<Parts> {
     let steps = events_file(&thread, &state)
         .filter(|_| with_steps)
         .and_then(|f| std::fs::read(run_dir.join(f)).ok())
-        .map(|bytes| steps(&bytes, Path::new(worktree)))
+        .map(|bytes| steps(&bytes, Some(Path::new(worktree))))
         .unwrap_or_default();
     Ok(Parts {
         heading,

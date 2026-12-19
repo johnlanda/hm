@@ -321,7 +321,7 @@ export default class Hm extends View {
     const waiting = plan.halted === "not approved";
     const label = waiting ? "waiting for approval" : (plan.halted ?? "approved");
     const status = `${label}${review ? ` · ${review}` : ""}`;
-    const statusColour = waiting ? t.accent : plan.halted ? t.blocked : t.muted;
+    const statusColour = waiting ? t.accent : plan.halted != null ? t.blocked : t.muted;
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
       .child(div().flex_1().text_size(12).text_color(statusColour)

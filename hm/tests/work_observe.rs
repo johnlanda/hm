@@ -111,7 +111,7 @@ impl Setup {
                  f=none\ncase \"$t\" in *-a-1) f=hold-a;; *-a-2) f=hold-a2;; *-c-1) f=hold-c;; esac\n\
                  while [ -f {d}/$f ]; do sleep 0.1; done\n\
                  echo \"work $t\" >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
-                 printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+                 printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
             ),
         );
         script(
@@ -593,6 +593,66 @@ fn the_reviewers_events_reach_its_log_file_while_codex_runs() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), first4);
     assert!(w.wait().unwrap().success());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), whole);
+    assert_eq!(s.state("a"), "approved");
+}
+
+#[test]
+fn the_builders_events_reach_its_log_file_while_claude_runs() {
+    let s = Setup::with_plan(&[("a", "")]);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude-stream-events.jsonl"
+    );
+    let d = s.root.0.display();
+    script(
+        &s.p("bin").join("claude"),
+        &format!(
+            "head -n 6 \"{fixture}\"\ntouch \"{d}/first6\"\nsleep 2\ntail -n +7 \"{fixture}\"\n\
+             echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n"
+        ),
+    );
+    // The reviewer's prompt holds the summary the builder recorded.
+    script(
+        &s.p("bin").join("codex"),
+        &format!(
+            "for a; do p=\"$a\"; done\nprintf '%s' \"$p\" > \"{d}/prompt\"\n\
+             while [ $# -gt 0 ]; do\n  [ \"$1\" = -o ] && out=\"$2\"\n  shift\ndone\n\
+             printf '{{\"commit\":\"%s\",\"approach_sound\":true,\"summary\":\"s\",\"issues\":[]}}' \
+             \"$(git rev-parse HEAD)\" > \"$out\"\n"
+        ),
+    );
+    let mut w = s.spawn_work();
+    s.wait_until("claude did not print", || s.p("first6").exists());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let logs = s.run_dir("a").join("logs");
+    let named = |suffix: &str| {
+        let hit = std::fs::read_dir(&logs).unwrap().map(|e| e.unwrap().path());
+        hit.filter(|p| p.to_string_lossy().ends_with(suffix))
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("builder-message-")
+            })
+            .unwrap()
+    };
+    let whole = std::fs::read_to_string(fixture).unwrap();
+    let first6: String = whole.split_inclusive('\n').take(6).collect();
+    let events = named(".events.jsonl");
+    assert_eq!(std::fs::read_to_string(&events).unwrap(), first6);
+    assert!(w.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&events).unwrap(), whole);
+    let result = std::fs::read_to_string(named(".json")).unwrap();
+    assert_eq!(result.trim_end(), whole.lines().last().unwrap());
+    assert!(
+        std::fs::read_to_string(s.p("prompt"))
+            .unwrap()
+            .contains("Did it.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.run_dir("a").join("builder.session")).unwrap(),
+        "s1"
+    );
     assert_eq!(s.state("a"), "approved");
 }
 

@@ -56,7 +56,7 @@ impl Setup {
         script(
             &bin.join("claude"),
             "echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
-             printf '{\"session_id\":\"s1\",\"structured_output\":{\"summary\":\"done\"}}'\n",
+             printf '{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{\"summary\":\"done\"}}'\n",
         );
         script(
             &bin.join("codex"),
@@ -455,7 +455,7 @@ fn from_starts_the_worktree_at_that_commit_and_keeps_the_base() {
         &format!(
             "git rev-parse HEAD > {}\necho work >> work.txt\ngit add work.txt\n\
              git commit -q -m work\n\
-             printf '{{\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n",
+             printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n",
             seen.display()
         ),
     );

@@ -59,7 +59,7 @@ impl Setup {
         script(
             &bin.join("claude"),
             "echo work >> work.txt\ngit add work.txt\ngit commit -q -m work\n\
-             printf '{\"session_id\":\"s1\",\"structured_output\":{\"summary\":\"done\"}}'\n",
+             printf '{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{\"summary\":\"done\"}}'\n",
         );
         script(
             &bin.join("codex"),

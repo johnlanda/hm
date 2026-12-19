@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","session_id":"s1","cwd":"WORKTREE","tools":["Read","Edit","Write","Bash"],"model":"m"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"}]},"session_id":"s1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will fix the parser.\nDetails follow."}]},"session_id":"s1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Edit","input":{"file_path":"WORKTREE/src/a.rs","old_string":"x","new_string":"y"}}]},"session_id":"s1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]},"session_id":"s1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Write","input":{"file_path":"WORKTREE/src/b.rs","content":"fn b() {}"}}]},"session_id":"s1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_3","name":"Bash","input":{"command":"cargo test\n--quiet","description":"Run tests"}}]},"session_id":"s1"}
+{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"s1","num_turns":4,"structured_output":{"summary":"Did it."}}

@@ -129,8 +129,10 @@ P10. **Needs you.** A list at the top of everything waiting on the person,
      3. a `planned` task that can never start as things stand, with the
         reason (a task it needs was cancelled, its live check fails);
      4. pull requests ready to merge, as one line per group (P11);
-     5. a plan that is halted: imported and not approved, changed since
-        it was approved, or no longer loads. The line says which;
+     5. a plan that is halted. A plan never approved is listed as waiting
+        for the person's approval, in a neutral colour; a plan changed
+        since it was approved, or that no longer loads, is listed as
+        halted, in the blocked colour. The line says which;
      6. an attempt whose cleanup failed or was skipped, with the reason.
 
      When the list is empty the panel says so in one line.
@@ -161,7 +163,8 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      the text form of `hm queue` words it (`proposal: none`, `running`,
      `ready  <title>`, `declined  <reason>` or `did not run  <reason>`,
      whitespace collapsed); with no proposal, or one in an unknown
-     state, it shows none.
+     state, it shows none. The plan line of a plan never approved reads
+     `waiting for approval` followed by its review state.
 
      **Planning.** When `hm queue --json` lists planner runs in
      `planning`, a section headed `Planning` sits above the plans, also
@@ -283,8 +286,10 @@ P21. `hm queue --json` gains, with its version raised:
        repository or one plan); `supervisor_needed` (P19); `held`;
        `actions` (Hold or Release); `needs_you`, the list of P10 in
        order, each entry with its identity, kind, text and the actions
-       it offers; `ready`, the groups of P11 with their members and
-       lowest unmerged pull request;
+       it offers; a `halted` entry also carries `halted` (`not
+       approved`, `changed` or `does not load`), the same value as its
+       plan's `halted`; `ready`, the groups of P11 with their members
+       and lowest unmerged pull request;
      - per plan: its approval state as today plus why it is halted; when
        it was approved; `actions` (Approve, with the digest to pass
        back); `review`, for a plan that loads, is not finished and is

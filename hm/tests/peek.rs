@@ -525,6 +525,93 @@ fn follow_prints_turns_recorded_after_it_started() {
     assert!(seen.ends_with("ended: approved at c1\n"), "{seen}");
 }
 
+fn said(text: &str) -> String {
+    let item = json!({"type": "agent_message", "text": text});
+    format!("{}\n", json!({"type": "item.completed", "item": item}))
+}
+
+type Out = std::io::BufReader<std::process::ChildStdout>;
+
+/// `hm peek --follow` with the builder working, and the turn's events file.
+fn spawn_follow(h: &Harness) -> (std::process::Child, Out, PathBuf) {
+    write_run_json(h.dir(), "/nonexistent/repo", "base0");
+    std::fs::create_dir_all(h.dir().join("logs")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["peek", "--follow", "--run-dir"])
+        .arg(h.dir())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = Out::new(child.stdout.take().unwrap());
+    let file = format!("logs/builder-message-{}.events.jsonl", h.task);
+    (child, out, h.dir().join(file))
+}
+
+/// Lines from `out` into `seen` until one equals `until`.
+fn read_until(out: &mut Out, seen: &mut Vec<String>, until: &str) {
+    use std::io::BufRead;
+    while !seen.iter().any(|l| l == until) {
+        let mut l = String::new();
+        assert_ne!(
+            out.read_line(&mut l).unwrap(),
+            0,
+            "no {until:?} in {seen:?}"
+        );
+        seen.push(l.trim_end().to_string());
+    }
+}
+
+fn said_lines(seen: &[String]) -> Vec<&str> {
+    let all = seen.iter().map(|l| l.as_str());
+    all.filter(|l| l.starts_with("  said:")).collect()
+}
+
+#[test]
+fn follow_prints_each_step_line_once_in_order() {
+    use std::io::Write;
+    let mut h = Harness::new();
+    h.now = T;
+    let task = h.task;
+    let (mut child, mut rx, path) = spawn_follow(&h);
+    let mut seen = Vec::new();
+    read_until(&mut rx, &mut seen, "now: builder working on round 1");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let (third, pause) = (said("three"), std::time::Duration::from_millis(2500));
+    write!(file, "{}{}", said("one"), said("two")).unwrap();
+    std::thread::sleep(pause);
+    write!(file, "{}", &third[..10]).unwrap();
+    std::thread::sleep(pause);
+    write!(file, "{}", &third[10..]).unwrap();
+    read_until(&mut rx, &mut seen, "  said: three");
+
+    let g = h.claim(task);
+    h.accept(with_body(request("b1", task, g, "c1"), "first try"));
+    assert_eq!(h.gate(1, true), Ok(()));
+    let rr = h.outstanding().id;
+    let g = h.claim(rr);
+    let body = verdict("c1", true, json!([]), "Good.");
+    h.accept(with_body(approval("rev1", rr, g, "c1"), &body));
+    read_until(&mut rx, &mut seen, "ended: approved at c1");
+    assert!(child.wait().unwrap().success());
+    let want = ["  said: one", "  said: two", "  said: three"];
+    assert_eq!(seen[2], "now: builder working on round 1");
+    assert_eq!(said_lines(&seen[3..]), want, "{seen:?}");
+}
+
+#[test]
+fn follow_prints_the_lines_of_a_shorter_replacement_file() {
+    let h = Harness::new();
+    let (mut child, mut rx, path) = spawn_follow(&h);
+    std::fs::write(&path, format!("{}{}", said("old one"), said("old two"))).unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut rx, &mut seen, "  said: old two");
+    std::fs::write(&path, said("new one")).unwrap();
+    read_until(&mut rx, &mut seen, "  said: new one");
+    let _ = child.kill();
+    let want = ["  said: old one", "  said: old two", "  said: new one"];
+    assert_eq!(said_lines(&seen), want, "{seen:?}");
+}
+
 #[test]
 fn follow_is_refused_by_other_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_hm"))

@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -50,8 +50,8 @@ struct Finding {
 
 /// The thread's transcript, ending with a newline.
 pub fn transcript(run_dir: &Path) -> Result<String> {
-    let t = parts(run_dir, true)?;
-    let steps: String = t.steps.iter().map(|s| format!("{s}\n")).collect();
+    let t = parts(run_dir)?;
+    let steps: String = t.steps.iter().flatten().map(|s| format!("{s}\n")).collect();
     Ok(format!(
         "{}{}{}{steps}",
         t.heading,
@@ -66,7 +66,9 @@ struct Parts {
     heading: String,
     blocks: Vec<String>,
     state: String,
-    steps: Vec<String>,
+    /// The steps of the turn in progress; `None` when the file could not be read.
+    steps: Option<Vec<String>>,
+    steps_file: Option<PathBuf>,
 }
 
 fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
@@ -81,8 +83,7 @@ fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
     }
 }
 
-/// `with_steps` is false for `--follow`, which does not show step lines.
-fn parts(run_dir: &Path, with_steps: bool) -> Result<Parts> {
+fn parts(run_dir: &Path) -> Result<Parts> {
     let text = std::fs::read_to_string(run_dir.join("run.json"))
         .with_context(|| format!("{} is not a run folder", run_dir.display()))?;
     let run: Value = serde_json::from_str(&text).context("run.json")?;
@@ -191,27 +192,31 @@ fn parts(run_dir: &Path, with_steps: bool) -> Result<Parts> {
 
     let state = format!("{}\n", state_line(&thread, &events));
     let worktree = run.get("worktree").and_then(Value::as_str).unwrap_or("");
-    let steps = events_file(&thread, &state)
-        .filter(|_| with_steps)
-        .and_then(|f| std::fs::read(run_dir.join(f)).ok())
-        .map(|bytes| steps(&bytes, Some(Path::new(worktree))))
-        .unwrap_or_default();
+    let steps_file = events_file(&thread, &state).map(|f| run_dir.join(f));
+    let steps = steps_file
+        .as_ref()
+        .and_then(|f| std::fs::read(f).ok())
+        .map(|bytes| steps(&bytes, Some(Path::new(worktree))));
     Ok(Parts {
         heading,
         blocks,
         state,
         steps,
+        steps_file,
     })
 }
 
-/// Print the transcript, then each new block and changed state line, polling
-/// once a second, until a state line that starts with `ended:` is printed.
-/// The first read failing is an error; a later one is retried at the next poll.
+/// Print the transcript, then each new block, changed state line and new step
+/// line, polling once a second, until a state line that starts with `ended:`
+/// is printed. The first read failing is an error; a later one is retried at
+/// the next poll.
 pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
-    let mut now = parts(run_dir, false)?;
+    let mut now = parts(run_dir)?;
     out.write_all(now.heading.as_bytes())?;
     let mut printed = 0;
     let mut last = String::new();
+    let mut shown = 0;
+    let mut file: Option<PathBuf> = None;
     loop {
         let mut wrote = false;
         for block in &now.blocks[printed..] {
@@ -224,6 +229,17 @@ pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
             wrote = true;
             last = now.state.clone();
         }
+        if now.steps_file != file {
+            shown = 0;
+            file = now.steps_file.clone();
+        }
+        if let Some(list) = &now.steps {
+            for line in &list[if list.len() < shown { 0 } else { shown }..] {
+                writeln!(out, "{line}")?;
+                wrote = true;
+            }
+            shown = list.len();
+        }
         if wrote {
             out.flush()?;
         }
@@ -232,7 +248,7 @@ pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
         }
         now = loop {
             std::thread::sleep(POLL);
-            if let Ok(p) = parts(run_dir, false) {
+            if let Ok(p) = parts(run_dir) {
                 break p;
             }
         };

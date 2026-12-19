@@ -376,7 +376,7 @@ pub(crate) fn esc(text: &str) -> String {
 
 /// The text on one line: each line break (`\r\n`, `\n` or `\r`) becomes one
 /// space, and everything else, adjacent spaces included, is kept.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     esc(&text.replace("\r\n", " ").replace(['\n', '\r'], " "))
 }
 

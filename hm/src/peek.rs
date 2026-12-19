@@ -66,7 +66,6 @@ struct Parts {
     heading: String,
     blocks: Vec<String>,
     state: String,
-    /// The steps of the turn in progress; `None` when the file could not be read.
     steps: Option<Vec<String>>,
     steps_file: Option<PathBuf>,
 }
@@ -206,17 +205,15 @@ fn parts(run_dir: &Path) -> Result<Parts> {
     })
 }
 
-/// Print the transcript, then each new block, changed state line and new step
-/// line, polling once a second, until a state line that starts with `ended:`
-/// is printed. The first read failing is an error; a later one is retried at
-/// the next poll.
+/// Print the transcript, then each new block, changed state line and step line, polling
+/// once a second, until a state line that starts with `ended:` is printed.
+/// The first read failing is an error; a later one is retried at the next poll.
 pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
     let mut now = parts(run_dir)?;
     out.write_all(now.heading.as_bytes())?;
     let mut printed = 0;
     let mut last = String::new();
-    let mut shown = 0;
-    let mut file: Option<PathBuf> = None;
+    let (mut shown, mut file) = (0, None);
     loop {
         let mut wrote = false;
         for block in &now.blocks[printed..] {

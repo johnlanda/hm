@@ -318,10 +318,13 @@ export default class Hm extends View {
 
   planBlock(t, plan) {
     const review = reviewText(plan.review);
-    const status = `${plan.halted ?? "approved"}${review ? ` · ${review}` : ""}`;
+    const waiting = plan.halted === "not approved";
+    const label = waiting ? "waiting for approval" : (plan.halted ?? "approved");
+    const status = `${label}${review ? ` · ${review}` : ""}`;
+    const statusColour = waiting ? t.accent : plan.halted ? t.blocked : t.muted;
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
-      .child(div().flex_1().text_size(12).text_color(plan.halted ? t.blocked : t.muted)
+      .child(div().flex_1().text_size(12).text_color(statusColour)
         .child(status));
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
@@ -384,7 +387,7 @@ export default class Hm extends View {
         buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir ?? null, abandon: n.abandon === true }, [520, 340]), true));
       if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
-        .child(div().text_color(t.foreground).child(n.text))
+        .child(div().text_color(n.kind === "halted" && (n.halted === "changed" || n.halted === "does not load") ? t.blocked : t.foreground).child(n.text))
         .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).children(buttons)));
     });
     // The section is as tall as its rows as drawn, up to 220: the rows are a

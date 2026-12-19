@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"t-1"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Reading the diff**"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'git diff a b'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'git diff a b'","aggregated_output":"diff --git ...","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"WORKTREE/src/a.rs","kind":"update"},{"path":"WORKTREE/src/b.rs","kind":"add"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Checking the tests.\nThen the docs."}}
+{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}

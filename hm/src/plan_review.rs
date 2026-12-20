@@ -200,6 +200,7 @@ pub fn review_within(
     // Held until the record is written.
     let _lock = ReviewLock::take(&plan_dir, &key)?;
     discard_record(&plan_dir, &key)?;
+    let events = start_events(&plan_dir, &key);
     let record = |commit: Option<String>, outcome: Outcome| Record {
         version: 1,
         key: key.clone(),
@@ -269,11 +270,22 @@ pub fn review_within(
         ),
         plan: &plan,
         limit,
+        events,
     };
     let outcome = run.run();
     // A folder that cannot be removed must not discard the outcome.
     let _ = folder.remove();
     finish(record(Some(commit), outcome))
+}
+
+/// Create (truncating) `review-<key>.events.jsonl` and write its first line;
+/// None when either fails, which never changes the outcome.
+fn start_events(plan_dir: &Path, key: &str) -> Option<File> {
+    use std::io::Write;
+    let mut file = File::create(plan_dir.join(format!("review-{key}.events.jsonl"))).ok()?;
+    let first = json!({"type": "hm.review", "started_at": now()});
+    writeln!(file, "{first}").ok()?;
+    Some(file)
 }
 
 /// Delete the record of the key, so a review that dies leaves no earlier one.
@@ -369,10 +381,11 @@ struct Codex<'a> {
     prompt: &'a str,
     plan: &'a Plan,
     limit: Duration,
+    events: Option<File>,
 }
 
 impl Codex<'_> {
-    fn run(&self) -> Outcome {
+    fn run(mut self) -> Outcome {
         let did_not = |reason: String| Outcome::DidNotRun { reason };
         let schema = self.dir.join("review-schema.json");
         let answer = self.dir.join("review-answer.json");
@@ -398,7 +411,7 @@ impl Codex<'_> {
             .arg("--json")
             .arg(self.prompt)
             .current_dir(self.source);
-        let done = match proc::run_watched(cmd, self.limit) {
+        let done = match proc::run_watched_into(cmd, self.limit, self.events.take()) {
             Ok(d) => d,
             Err(e) => {
                 return did_not(format!(

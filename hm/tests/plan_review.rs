@@ -161,13 +161,12 @@ impl Env {
         let mut names: Vec<_> = std::fs::read_dir(self.plan_dir(id))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("review-") && !n.ends_with(".lock"))
+            .filter(|n| n.starts_with("review-") && n.ends_with(".json"))
             .collect();
         names.sort();
         names
             .iter()
             .map(|n| {
-                assert!(n.ends_with(".json"), "{n}");
                 serde_json::from_slice(&std::fs::read(self.plan_dir(id).join(n)).unwrap()).unwrap()
             })
             .collect()
@@ -256,6 +255,84 @@ fn a_done_review_is_stored_with_the_planned_commit() {
         assert!(prompt.contains(needle), "{needle}");
     }
     assert!(env.left_in_planning().is_empty());
+}
+
+const CODEX_EVENTS: &str = "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+     cat \"$d/answer\" > \"$out\"\n\
+     echo '{\"type\":\"one\"}'\necho '{\"type\":\"two\"}'\n";
+
+impl Env {
+    fn events(&self, id: &str) -> (PathBuf, Vec<String>) {
+        let key = self.records(id)[0]["key"].as_str().unwrap().to_string();
+        let path = self.plan_dir(id).join(format!("review-{key}.events.jsonl"));
+        let lines = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        (path, lines)
+    }
+}
+
+#[test]
+fn a_review_streams_its_codex_events_to_a_file() {
+    let env = Env::new("rev-events", None, None);
+    env.codex(CODEX_EVENTS);
+    let id = env.import(Some(&env.first), None);
+    assert!(env.review(&id).status.success());
+    let (_, lines) = env.events(&id);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let first: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(first["type"], "hm.review");
+    assert!(first["started_at"].is_number());
+    assert_eq!(lines[1], r#"{"type":"one"}"#);
+    assert_eq!(lines[2], r#"{"type":"two"}"#);
+    assert!(env.left_in_planning().is_empty());
+}
+
+#[test]
+fn a_second_review_replaces_the_events_file() {
+    let env = Env::new("rev-events2", None, None);
+    env.codex(CODEX_EVENTS);
+    let id = env.import(Some(&env.first), None);
+    assert!(env.review(&id).status.success());
+    env.codex(
+        &CODEX_EVENTS
+            .replace(r#""one""#, r#""uno""#)
+            .replace(r#""two""#, r#""dos""#),
+    );
+    assert!(env.review(&id).status.success());
+    let (_, lines) = env.events(&id);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let first: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(first["type"], "hm.review");
+    assert_eq!(lines[1], r#"{"type":"uno"}"#);
+    assert_eq!(lines[2], r#"{"type":"dos"}"#);
+}
+
+#[test]
+fn a_review_that_ends_early_leaves_only_the_first_line() {
+    let env = Env::new("rev-events3", None, None);
+    let id = env.import(Some("0000000000000000000000000000000000000001"), None);
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    let (_, lines) = env.events(&id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&lines[0]).unwrap()["type"],
+        "hm.review"
+    );
+}
+
+#[test]
+fn an_events_path_that_cannot_be_written_does_not_change_the_outcome() {
+    let env = Env::new("rev-events4", None, None);
+    let id = env.import(Some(&env.first), None);
+    assert!(env.review(&id).status.success());
+    let (path, _) = env.events(&id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(env.review(&id).status.success());
+    assert_eq!(env.records(&id)[0]["state"], "done");
 }
 
 #[test]

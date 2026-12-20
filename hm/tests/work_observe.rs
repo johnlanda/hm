@@ -3258,7 +3258,7 @@ fn a_plan_edited_after_approval_starts_nothing_and_ends_the_watch_with_status_on
     let p2 = s.another_plan(&[("c", "")]);
     let stored = s.stored_plan(&p2);
     let text = std::fs::read_to_string(&stored).unwrap();
-    std::fs::write(&stored, text + "# edited\n").unwrap();
+    common::write_editable(&stored, text + "# edited\n");
     let mut w = s.spawn_repo("w", &["--watch"], "1");
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(w.try_wait().unwrap().is_none(), "exited with a pr_open");
@@ -3339,7 +3339,7 @@ fn a_stacked_task_with_a_stored_reason_that_leaves_the_plan_ends_the_watch_with_
     assert_eq!(e.code, Some(1), "{}", e.err);
     assert_eq!(s.task("b").1.as_deref(), Some(why.as_str()));
     // `b` leaves the plan, which is approved again.
-    std::fs::write(s.stored_plan(&s.id), plan_text(&[("a", "")])).unwrap();
+    common::write_editable(s.stored_plan(&s.id), plan_text(&[("a", "")]));
     let o = s
         .hm(&["plan", "approve", &s.id, "--repo"])
         .arg(&s.repo)

@@ -554,6 +554,13 @@ mod tests {
         dir
     }
 
+    /// Hand-edit a file of an approved plan: make it writable, then write it.
+    fn write_editable(path: &Path, contents: impl AsRef<[u8]>) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
     /// Import the plan of the tests; returns its id and where it is stored.
     fn import(repo: &Path) -> (String, std::path::PathBuf) {
         let task = |k: &str| {
@@ -583,10 +590,10 @@ mod tests {
             Standing::Served(_)
         ));
         let text = std::fs::read_to_string(&stored).unwrap();
-        std::fs::write(&stored, text + "# edited\n").unwrap();
+        write_editable(&stored, text + "# edited\n");
         let (broken, stored) = import(&repo);
         approval::approve(&repo, &broken).unwrap();
-        std::fs::write(&stored, "not: [a plan").unwrap();
+        write_editable(&stored, "not: [a plan");
         let conn = approval::open(&repo).unwrap();
         let got: Vec<_> = lines(&conn, &repo)
             .unwrap()

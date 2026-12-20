@@ -520,11 +520,10 @@ fn an_edited_plan_is_refused_before_any_thread_starts() {
         .unwrap()
         .join(&id)
         .join("plan.yaml");
-    std::fs::write(
+    common::write_editable(
         &stored,
         plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]),
-    )
-    .unwrap();
+    );
     let f = s.work(&id);
     assert!(!f.ok);
     assert!(f.err.contains("not as approved"), "{}", f.err);
@@ -561,7 +560,7 @@ fn a_plan_that_is_not_approved_at_start_changes_nothing_and_leaves_attempts_open
     kill(first);
     assert_eq!(s.open_attempts(), 1);
     let edited = plan_text(None, &[("a", "pa", &[]), ("b", "pb", &[])]);
-    std::fs::write(stored_plan(&s, &id), &edited).unwrap();
+    common::write_editable(stored_plan(&s, &id), &edited);
     let f = s.work(&id);
     assert!(!f.ok);
     assert!(f.err.contains("approved"), "{}", f.err);
@@ -595,7 +594,7 @@ fn a_plan_edited_after_the_first_dispatch_stops_new_starts_but_outcomes_are_reco
     let mut w = s.spawn(&id, "first");
     s.wait_for_starts(2);
     let edited = plan_text(None, tasks) + "# edited\n";
-    std::fs::write(stored_plan(&s, &id), edited).unwrap();
+    common::write_editable(stored_plan(&s, &id), edited);
     // b's outcome is recorded, which triggers the failing verification, while
     // a is still open.
     let until = Instant::now() + Duration::from_secs(60);
@@ -743,7 +742,7 @@ fn a_running_threads_paths_are_those_it_started_with() {
         .unwrap()
         .join(&one)
         .join("plan.yaml");
-    std::fs::write(&stored, plan_text(None, &[("a", "elsewhere", &[])])).unwrap();
+    common::write_editable(&stored, plan_text(None, &[("a", "elsewhere", &[])]));
     let f = s.work(&two);
     assert!(!f.ok);
     assert!(f.err.contains("has changed since"), "{}", f.err);
@@ -876,11 +875,10 @@ fn a_different_stored_text_with_the_same_task_hash_is_not_an_edit() {
 #[test]
 fn an_attempt_with_no_task_hash_is_not_an_edit() {
     open_attempt_that_is_not_an_edit(|s, one| {
-        std::fs::write(
+        common::write_editable(
             stored_plan(s, one),
             plan_text(None, &[("a", "elsewhere", &[])]),
-        )
-        .unwrap();
+        );
         s.db()
             .execute("UPDATE attempts SET task_hash = NULL", [])
             .unwrap();
@@ -898,7 +896,7 @@ fn an_attempt_of_another_plan_is_left_open_when_the_selected_plan_is_not_approve
         .unwrap()
         .join(&two)
         .join("plan.yaml");
-    std::fs::write(&stored, plan_text(None, &[("b", "other", &[])])).unwrap();
+    common::write_editable(&stored, plan_text(None, &[("b", "other", &[])]));
     let f = s.work(&two);
     // Plan two is refused first: plan one's attempt stays open, not started.
     assert!(!f.ok);
@@ -1618,11 +1616,10 @@ fn queue_shows_a_running_task_with_a_stop_request_and_stop_refuses_other_states(
     // Nothing else changed.
     assert_eq!(s.task(&id, "a"), ("running".into(), None));
     // A plan edited meanwhile does not hide the running task.
-    std::fs::write(
+    common::write_editable(
         stored_plan(&s, &id),
         plan_text(None, &[("z", "pa", &[]), ("b", "pb", &[])]),
-    )
-    .unwrap();
+    );
     let o = s.stop(&id, "a");
     assert!(o.status.success(), "{o:?}");
 }
@@ -1801,7 +1798,7 @@ fn an_edited_plan_is_halted_alone_and_a_new_approval_is_picked_up() {
     let tasks1: &[(&str, &str, &[&str])] = &[("a", "pa", &[])];
     let p1 = s.plan(&plan_text(None, tasks1));
     let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
-    std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
+    common::write_editable(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n");
     let f = s.work_all();
     assert_eq!(f.code, Some(1), "{}", f.err);
     let why = format!("{p1} is not as approved: the plan file differs from the approved one");
@@ -1848,7 +1845,7 @@ fn a_finished_plan_is_never_halted_whatever_its_approval() {
     )
     .unwrap();
     drop(conn);
-    std::fs::write(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n").unwrap();
+    common::write_editable(stored_plan(&s, &p1), plan_text(None, tasks1) + "# edited\n");
     let f = s.work_all();
     assert_eq!(f.code, Some(1), "{}", f.err);
     assert_eq!(
@@ -1894,11 +1891,10 @@ fn a_plan_approved_and_then_edited_still_makes_the_status_one() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let (_, p2) = finished_and_second(&s);
     s.approve(&p2);
-    std::fs::write(
+    common::write_editable(
         stored_plan(&s, &p2),
         plan_text(None, &[("b", "pb", &[])]) + "# edited\n",
-    )
-    .unwrap();
+    );
     let f = s.work_all();
     assert_eq!(f.code, Some(1), "{}", f.err);
     assert!(
@@ -1915,7 +1911,7 @@ fn an_open_attempt_whose_plan_does_not_load_blocks_every_start_and_is_still_reco
     let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
     let start = git(&s.repo, &["rev-parse", "main"]);
     s.record(&p1, "a", &start);
-    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    common::write_editable(stored_plan(&s, &p1), "tasks: [");
     // The thread of a stays open until released.
     std::fs::write(s.p("hold"), "").unwrap();
     let mut w = s.spawn_repo("all", &[]);
@@ -1976,7 +1972,7 @@ fn an_unreadable_open_attempt_is_said_with_no_other_plan_and_under_a_hold() {
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let start = git(&s.repo, &["rev-parse", "main"]);
     s.record(&p1, "a", &start);
-    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    common::write_editable(stored_plan(&s, &p1), "tasks: [");
     let o = s.hm(&["hold", "--repo"]).arg(&s.repo).output().unwrap();
     assert!(o.status.success(), "{o:?}");
     std::fs::write(s.p("hold"), "").unwrap();
@@ -1996,7 +1992,7 @@ fn an_unreadable_open_attempt_is_said_even_when_no_slot_is_free() {
     let _p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
     let start = git(&s.repo, &["rev-parse", "main"]);
     s.record(&p1, "a", &start);
-    std::fs::write(stored_plan(&s, &p1), "tasks: [").unwrap();
+    common::write_editable(stored_plan(&s, &p1), "tasks: [");
     std::fs::write(s.p("hold"), "").unwrap();
     let mut w = s.spawn_repo("all", &[]);
     s.wait_for_starts(1);
@@ -2222,7 +2218,7 @@ impl Setup {
             .output()
             .unwrap();
         assert!(o.status.success(), "{o:?}");
-        std::fs::write(dir.join("plan.yaml"), &stall.plan_bytes).unwrap();
+        common::write_editable(dir.join("plan.yaml"), &stall.plan_bytes);
         self.db()
             .execute("UPDATE amendments SET installed = 0", [])
             .unwrap();

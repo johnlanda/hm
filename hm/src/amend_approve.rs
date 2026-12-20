@@ -193,5 +193,6 @@ pub fn install(repo: &Path, plan_id: &str, task: &str) -> Result<bool> {
     amendment::mark_installed(&tx, plan_id, task)?;
     work::raise_wake(&tx)?;
     tx.commit()?;
+    plan::protect(&dir);
     Ok(true)
 }

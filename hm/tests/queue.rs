@@ -276,7 +276,7 @@ impl Fx {
         let stored = self.repo.join(".git/hm/plans/p3/plan.yaml");
         let mut text = std::fs::read_to_string(&stored).unwrap();
         text.push_str("# edited\n");
-        std::fs::write(stored, text).unwrap();
+        common::write_editable(stored, text);
     }
 }
 
@@ -679,7 +679,7 @@ fn only_the_current_tasks_of_a_reapproved_plan_are_queued() {
     fx.ok(&["plan", "approve", &id]);
     fx.ok(&["cancel", &id, "b"]);
     let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
-    std::fs::write(&stored, plan_text(&[("a", &[])])).unwrap();
+    common::write_editable(&stored, plan_text(&[("a", &[])]));
     fx.ok(&["plan", "approve", &id]);
     // The cancelled row of `b` is not in the plan now: listed after its tasks.
     assert_eq!(
@@ -750,7 +750,7 @@ fn what_a_task_waits_on_does_not_depend_on_the_plan() {
     let id = imported(&fx, &[("a", &[]), ("b", &[])]);
     fx.ok(&["plan", "approve", &id]);
     let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
-    std::fs::write(&stored, plan_text(&[("a", &[]), ("b", &["a"])])).unwrap();
+    common::write_editable(&stored, plan_text(&[("a", &[]), ("b", &["a"])]));
     assert!(
         fx.ok(&["queue"])
             .ends_with("  a  planned\n  b  planned  needs a, which is planned\n")
@@ -849,7 +849,7 @@ fn a_renamed_task_is_listed_twice() {
     work::ensure_tasks(&mut fx.db(), &id, &plan).unwrap();
     fx.record(&id, "a");
     let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
-    std::fs::write(&stored, plan_text(&[("renamed", &[])])).unwrap();
+    common::write_editable(&stored, plan_text(&[("renamed", &[])]));
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
     let tasks = v["plans"][0]["tasks"].as_array().unwrap();
     let find = |k: &str| tasks.iter().find(|t| t["key"] == k).unwrap();
@@ -1107,7 +1107,7 @@ fn halted_names_why_a_plan_is_not_served_and_a_finished_plan_is_never_halted() {
     // p4 was approved and then its stored plan broke.
     let p4 = imported(&fx, &[("m", &[])]);
     fx.ok(&["plan", "approve", &p4]);
-    std::fs::write(fx.repo.join(".git/hm/plans/p4/plan.yaml"), "not: [a plan").unwrap();
+    common::write_editable(fx.repo.join(".git/hm/plans/p4/plan.yaml"), "not: [a plan");
     let v = queue_json(&fx);
     let plans = v["plans"].as_array().unwrap();
     let halted: Vec<_> = plans.iter().map(|p| p["halted"].clone()).collect();
@@ -1526,7 +1526,7 @@ fn a_pr_open_task_of_a_plan_that_does_not_load_needs_a_supervisor_on_an_older_da
         None,
         Some("https://github.com/org/repo/pull/1"),
     );
-    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    common::write_editable(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan");
     drop_late_attempt_columns(&fx);
     let v = queue_json(&fx);
     assert_eq!(v["plans"][0]["halted"], "does not load");
@@ -2021,7 +2021,7 @@ fn a_finished_plan_whose_configuration_changed_is_headed_finished() {
 fn a_finished_plan_that_does_not_load_is_headed_finished_with_the_load_error() {
     let fx = one_planned_task();
     fx.set("p1", "a", "merged", None, None);
-    std::fs::write(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan").unwrap();
+    common::write_editable(fx.repo.join(".git/hm/plans/p1/plan.yaml"), "not: [a plan");
     let text = fx.ok(&["queue"]);
     assert!(
         text.starts_with("p1  finished  the plan does not load: "),

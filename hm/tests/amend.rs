@@ -382,7 +382,7 @@ fn an_edited_plan_does_not_verify() {
     } else {
         fx.repo.join(".git/hm/plans/p1/plan.yaml")
     };
-    std::fs::write(&path, PLAN.replace("Title of a", "Edited")).unwrap();
+    common::write_editable(&path, PLAN.replace("Title of a", "Edited"));
     let e = err(proposal::resolve(&fx.repo, "p1", "a"));
     assert!(
         e.starts_with("the newest approval of p1 does not verify: "),
@@ -1268,7 +1268,7 @@ fn install_finishes_when_the_plan_is_already_amended() {
     let fx = Fx::new();
     let new = amended_plan();
     let file = amendment_row(&fx, new.as_bytes());
-    std::fs::write(&file, &new).unwrap();
+    common::write_editable(&file, &new);
     let w = wakes(&fx);
     assert!(hm::amend_approve::install(&fx.repo, "p1", "a").unwrap());
     assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
@@ -1280,7 +1280,7 @@ fn install_finishes_when_the_plan_is_already_amended() {
 fn install_refuses_a_plan_changed_by_something_else() {
     let fx = Fx::new();
     let file = amendment_row(&fx, amended_plan().as_bytes());
-    std::fs::write(&file, "other\n").unwrap();
+    common::write_editable(&file, "other\n");
     let w = wakes(&fx);
     let e = hm::amend_approve::install(&fx.repo, "p1", "a").unwrap_err();
     assert_eq!(
@@ -1344,6 +1344,36 @@ fn none() -> Expected {
 
 fn refat(fx: &Fx) -> String {
     git(&fx.repo, &["rev-parse", "refs/hm/amend/p1/a"])
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode()
+}
+
+#[test]
+fn an_installed_amendment_leaves_plan_yaml_read_only() {
+    let fx = Fx::new();
+    let (_, new) = reworded(&fx);
+    let file = plan_dir(&fx).join("plan.yaml");
+    // The plan was approved, so it is already read-only before the install.
+    assert_eq!(mode(&file) & 0o222, 0);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
+    assert_eq!(mode(&file) & 0o222, 0);
+    approval::verify(&fx.repo, "p1").unwrap();
+}
+
+#[test]
+fn install_makes_a_plan_that_already_holds_the_amendment_read_only() {
+    let fx = Fx::new();
+    let new = amended_plan();
+    let file = amendment_row(&fx, new.as_bytes());
+    common::write_editable(&file, &new);
+    assert_ne!(mode(&file) & 0o222, 0);
+    assert!(hm::amend_approve::install(&fx.repo, "p1", "a").unwrap());
+    assert_eq!(std::fs::read(&file).unwrap(), new.as_bytes());
+    assert_eq!(mode(&file) & 0o222, 0);
 }
 
 #[test]
@@ -1514,7 +1544,7 @@ fn broken(fx: &Fx, old: bool) -> (proposal::Stall, aa::Done, PathBuf) {
     let sql = "UPDATE amendments SET installed = 0";
     fx.db().execute(sql, []).unwrap();
     if old {
-        std::fs::write(&file, &s.plan_bytes).unwrap();
+        common::write_editable(&file, &s.plan_bytes);
     }
     (s, done, file)
 }
@@ -1550,7 +1580,7 @@ fn a_repair_with_the_amended_plan_only_marks_it() {
 fn a_repair_refuses_another_plan() {
     let fx = Fx::new();
     let (_, _, file) = broken(&fx, false);
-    std::fs::write(&file, "other\n").unwrap();
+    common::write_editable(&file, "other\n");
     let msg = "the plan p1 was changed by something else; nothing was written";
     refused(&fx, &none(), msg);
 }

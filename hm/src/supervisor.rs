@@ -291,11 +291,13 @@ pub fn run(
     // open for the next `hm work`.
     // Right after the lock: the record others read to decide whether to wait.
     let mut conn = approval::open(&repo)?;
+    let build = crate::build::current();
     work::write_supervisor(
         &mut conn,
         std::process::id(),
         plan_id.unwrap_or("repository"),
         watch,
+        build.as_deref(),
     )?;
     if let Some(id) = plan_id {
         approval::verify(&repo, id)?;

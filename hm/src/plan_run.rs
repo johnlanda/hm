@@ -37,6 +37,8 @@ pub struct Listed {
     pub started_at: i64,
     pub state: State,
     pub dismissed: bool,
+    /// The run's folder, as `list` found it.
+    pub dir: PathBuf,
 }
 
 /// A run in progress. The lock is held for as long as this exists.
@@ -238,6 +240,7 @@ fn read_listed(dir: &Path, id: String) -> Result<Option<Listed>> {
         goal,
         started_at,
         state,
+        dir: dir.to_path_buf(),
     }))
 }
 

@@ -50,7 +50,7 @@ struct Finding {
 
 /// The thread's transcript, ending with a newline.
 pub fn transcript(run_dir: &Path) -> Result<String> {
-    let t = parts(run_dir)?;
+    let t = read_parts(run_dir)?;
     let steps: String = t.steps.iter().flatten().map(|s| format!("{s}\n")).collect();
     Ok(format!(
         "{}{}{}{steps}",
@@ -62,12 +62,24 @@ pub fn transcript(run_dir: &Path) -> Result<String> {
 
 /// The transcript in pieces: each block is the text `hm peek` prints for one
 /// turn or gate result, and `state` is the last line.
-struct Parts {
-    heading: String,
-    blocks: Vec<String>,
-    state: String,
-    steps: Option<Vec<String>>,
-    steps_file: Option<PathBuf>,
+pub(crate) struct Parts {
+    pub(crate) heading: String,
+    pub(crate) blocks: Vec<String>,
+    pub(crate) state: String,
+    pub(crate) steps: Option<Vec<String>>,
+    pub(crate) steps_file: Option<PathBuf>,
+}
+
+/// The parts of whatever kind of folder `run_dir` is: a plan review, a
+/// planner run or a thread.
+fn read_parts(run_dir: &Path) -> Result<Parts> {
+    if crate::peek_plan::is_review(run_dir) {
+        crate::peek_plan::review(run_dir)
+    } else if crate::peek_plan::is_planner_run(run_dir) {
+        crate::peek_plan::planner_run(run_dir)
+    } else {
+        parts(run_dir)
+    }
 }
 
 fn events_file(t: &ThreadRow, state: &str) -> Option<String> {
@@ -209,7 +221,11 @@ fn parts(run_dir: &Path) -> Result<Parts> {
 /// once a second, until a state line that starts with `ended:` is printed.
 /// The first read failing is an error; a later one is retried at the next poll.
 pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
-    let mut now = parts(run_dir)?;
+    follow_with(|| read_parts(run_dir), out)
+}
+
+fn follow_with(read: impl Fn() -> Result<Parts>, out: &mut impl Write) -> Result<()> {
+    let mut now = read()?;
     out.write_all(now.heading.as_bytes())?;
     let mut printed = 0;
     let mut last = String::new();
@@ -245,7 +261,7 @@ pub fn follow(run_dir: &Path, out: &mut impl Write) -> Result<()> {
         }
         now = loop {
             std::thread::sleep(POLL);
-            if let Ok(p) = parts(run_dir) {
+            if let Ok(p) = read() {
                 break p;
             }
         };
@@ -400,7 +416,7 @@ fn indent(out: &mut String, text: &str) {
 }
 
 /// `YYYY-MM-DD HH:MM:SSZ` for seconds since the Unix epoch, in UTC.
-fn format_time(secs: i64) -> String {
+pub(crate) fn format_time(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Days since 1970-01-01 to a civil date (proleptic Gregorian).

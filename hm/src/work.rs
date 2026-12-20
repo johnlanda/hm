@@ -3345,6 +3345,24 @@ mod tests {
         .unwrap();
         assert!(!has_attempt_column(&c, "changed_paths").unwrap());
         assert_eq!(attempt_column(&c, "changed_paths").unwrap(), "NULL");
+        c.execute_batch(
+            "CREATE TABLE tasks (plan_id TEXT, key TEXT, state TEXT, reason TEXT, pr_url TEXT, merge_commit TEXT);
+             ALTER TABLE attempts ADD COLUMN number INTEGER;
+             ALTER TABLE attempts ADD COLUMN run_dir BLOB;
+             ALTER TABLE attempts ADD COLUMN approved_commit TEXT;
+             ALTER TABLE attempts ADD COLUMN publish_json TEXT;
+             ALTER TABLE attempts ADD COLUMN config_text TEXT;
+             ALTER TABLE attempts ADD COLUMN start_commit TEXT;
+             ALTER TABLE attempts ADD COLUMN outcome TEXT;
+             INSERT INTO tasks (plan_id, key, state) VALUES ('p', 'k', 'approved');
+             INSERT INTO attempts (plan_id, key, thread_id, number, run_dir, approved_commit,
+                                   publish_json, config_text, start_commit, outcome)
+             VALUES ('p', 'k', 't1', 1, x'2f78', 'abc', '{}', '', 'def', 'approved');",
+        )
+        .unwrap();
+        let seen = observable(&c).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].changed_paths, None);
         migrate(&mut c).unwrap();
         migrate(&mut c).unwrap();
         assert!(has_attempt_column(&c, "changed_paths").unwrap());

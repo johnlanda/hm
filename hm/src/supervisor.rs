@@ -872,10 +872,18 @@ impl Supervisor {
         if let Some(p) = &o.changed_paths {
             return p.clone();
         }
-        let read = git::changed_files(&self.repo, &o.start_commit, &o.approved_commit)
-            .and_then(|p| work::set_changed_paths(&mut self.conn, &o.thread_id, &p).map(|()| p));
-        match read {
-            Ok(p) => p,
+        match git::changed_files(&self.repo, &o.start_commit, &o.approved_commit) {
+            Ok(p) => {
+                // A failed write loses only the cache: the paths are used now
+                // and read again on the next pass.
+                if let Err(e) = work::set_changed_paths(&mut self.conn, &o.thread_id, &p) {
+                    eprintln!(
+                        "hm work: {}/{}: cannot store the files it changed: {e:#}",
+                        o.plan_id, o.key
+                    );
+                }
+                p
+            }
             Err(e) => {
                 if self.unread.insert(o.thread_id.clone()) {
                     eprintln!(

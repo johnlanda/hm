@@ -1820,10 +1820,16 @@ fn unreadable_commits_leave_the_declared_paths_and_say_so_once() {
             [],
         )
         .unwrap();
-    let p2 = s.plan(&plan_text(None, &[("b", "work.txt", &[])]));
+    // `c` declares what `a` declares and must still be held; `b` declares
+    // only the file `a` changed, which is not known now.
+    let p2 = s.plan(&plan_text(
+        None,
+        &[("c", "pa", &[]), ("b", "work.txt", &[])],
+    ));
     let f = s.work_all();
     assert!(f.code == Some(1) || f.ok, "{}", f.err);
     assert_eq!(s.task(&p2, "b").0, "approved", "{}", f.err);
+    assert_eq!(s.task(&p2, "c").0, "planned", "{}", f.err);
     let line = format!("hm work: {p1}/a: cannot read the files it changed: ");
     assert_eq!(f.err.matches(&line).count(), 1, "{}", f.err);
     assert!(f.err.contains("; its declared paths are used"), "{}", f.err);

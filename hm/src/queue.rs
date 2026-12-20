@@ -410,6 +410,7 @@ struct AttemptRow {
     outcome: Option<String>,
     parent_key: Option<String>,
     note: Option<String>,
+    changed: Option<Vec<String>>,
 }
 
 /// What `conn`, a connection already in a read transaction, holds; nothing for
@@ -496,8 +497,13 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
         } else {
             "NULL"
         };
+        let changed = if has_column("changed_paths") {
+            "changed_paths"
+        } else {
+            "NULL"
+        };
         let mut stmt = conn.prepare(&format!(
-            "SELECT plan_id, key, thread_id, run_dir, outcome, number, {parent}, {note}
+            "SELECT plan_id, key, thread_id, run_dir, outcome, number, {parent}, {note}, {changed}
              FROM attempts ORDER BY number, id"
         ))?;
         let rows = stmt.query_map([], |r| {
@@ -511,6 +517,9 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
                     number: r.get(5)?,
                     parent_key: r.get(6)?,
                     note: r.get(7)?,
+                    changed: r
+                        .get::<_, Option<String>>(8)?
+                        .and_then(|j| serde_json::from_str(&j).ok()),
                 },
             ))
         })?;
@@ -1063,15 +1072,22 @@ fn plans(
             let Some(task) = stored.tasks.iter().find(|t| t.key == row.key) else {
                 continue;
             };
+            let attempts = snap.attempts.get(&(id.clone(), row.key.clone()));
+            let mut paths = task.paths.clone();
+            if row.state != "running"
+                && let Some(c) = attempts
+                    .and_then(|a| a.iter().rfind(|a| a.outcome.as_deref() == Some("approved")))
+                    .and_then(|a| a.changed.as_ref())
+            {
+                paths.extend(c.iter().cloned());
+            }
             holders.push(work::Holder {
                 plan_id: id.clone(),
                 key: row.key.clone(),
-                parent: snap
-                    .attempts
-                    .get(&(id.clone(), row.key.clone()))
+                parent: attempts
                     .and_then(|a| a.first())
                     .and_then(|a| a.parent_key.clone()),
-                paths: task.paths.clone(),
+                paths,
             });
         }
     }

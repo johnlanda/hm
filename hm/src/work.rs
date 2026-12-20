@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     parent_key      TEXT,
     from_commit     TEXT,
     clean_note      TEXT,
+    changed_paths   TEXT,
     UNIQUE (plan_id, key, number)
 );
 CREATE TABLE IF NOT EXISTS stop_requests (
@@ -90,6 +91,13 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has(&tx, "clean_note")? {
             tx.execute_batch("ALTER TABLE attempts ADD COLUMN clean_note TEXT")?;
+        }
+        tx.commit()?;
+    }
+    if !has(conn, "changed_paths")? {
+        let tx = immediate(conn)?;
+        if !has(&tx, "changed_paths")? {
+            tx.execute_batch("ALTER TABLE attempts ADD COLUMN changed_paths TEXT")?;
         }
         tx.commit()?;
     }
@@ -1015,6 +1023,8 @@ pub struct Observed {
     /// The attempt's `start_commit` and the task it was started on, if any.
     pub start_commit: String,
     pub parent_key: Option<String>,
+    /// The files the approved commit changed; `None` when not read yet.
+    pub changed_paths: Option<Vec<String>>,
 }
 
 /// Store `reason` on a task that is still `approved`; whether it was.
@@ -1074,6 +1084,7 @@ fn has_attempt_column(conn: &Connection, column: &str) -> Result<bool> {
 /// is left out.
 pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let parent = attempt_column(conn, "parent_key")?;
+    let changed = attempt_column(conn, "changed_paths")?;
     // A database from before `config_json` was renamed has the old name.
     let config = if has_attempt_column(conn, "config_text")? {
         "a.config_text"
@@ -1083,7 +1094,7 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT t.plan_id, t.key, t.state, t.reason, t.pr_url, t.merge_commit,
                 a.thread_id, a.run_dir, a.approved_commit, a.publish_json,
-                {config}, a.start_commit, {parent}
+                {config}, a.start_commit, {parent}, {changed}
          FROM tasks t JOIN attempts a
            ON a.plan_id = t.plan_id AND a.key = t.key AND a.outcome = 'approved'
           AND a.approved_commit IS NOT NULL
@@ -1109,9 +1120,23 @@ pub fn observable(conn: &Connection) -> Result<Vec<Observed>> {
             config_text: r.get(10)?,
             start_commit: r.get(11)?,
             parent_key: r.get(12)?,
+            changed_paths: r
+                .get::<_, Option<String>>(13)?
+                .and_then(|j| serde_json::from_str(&j).ok()),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Store the files the approved commit of the attempt with this thread changed.
+pub fn set_changed_paths(conn: &mut Connection, thread_id: &str, paths: &[String]) -> Result<()> {
+    let tx = immediate(conn)?;
+    tx.execute(
+        "UPDATE attempts SET changed_paths = ?2 WHERE thread_id = ?1",
+        params![thread_id, serde_json::to_string(paths)?],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// For each `merged` task of the plan, and each `cancelled` task with no
@@ -3309,6 +3334,38 @@ mod tests {
         assert_eq!(note(&c), Some("second".to_string()));
         set_clean_note(&mut c, "t1", None).unwrap();
         assert_eq!(note(&c), None);
+    }
+
+    #[test]
+    fn the_changed_paths_column_is_added_by_migrate_and_reads_none_without_it() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, key TEXT NOT NULL, thread_id TEXT);",
+        )
+        .unwrap();
+        assert!(!has_attempt_column(&c, "changed_paths").unwrap());
+        assert_eq!(attempt_column(&c, "changed_paths").unwrap(), "NULL");
+        c.execute_batch(
+            "CREATE TABLE tasks (plan_id TEXT, key TEXT, state TEXT, reason TEXT, pr_url TEXT, merge_commit TEXT);
+             ALTER TABLE attempts ADD COLUMN number INTEGER;
+             ALTER TABLE attempts ADD COLUMN run_dir BLOB;
+             ALTER TABLE attempts ADD COLUMN approved_commit TEXT;
+             ALTER TABLE attempts ADD COLUMN publish_json TEXT;
+             ALTER TABLE attempts ADD COLUMN config_text TEXT;
+             ALTER TABLE attempts ADD COLUMN start_commit TEXT;
+             ALTER TABLE attempts ADD COLUMN outcome TEXT;
+             INSERT INTO tasks (plan_id, key, state) VALUES ('p', 'k', 'approved');
+             INSERT INTO attempts (plan_id, key, thread_id, number, run_dir, approved_commit,
+                                   publish_json, config_text, start_commit, outcome)
+             VALUES ('p', 'k', 't1', 1, x'2f78', 'abc', '{}', '', 'def', 'approved');",
+        )
+        .unwrap();
+        let seen = observable(&c).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].changed_paths, None);
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        assert!(has_attempt_column(&c, "changed_paths").unwrap());
     }
 
     /// A temporary run root, and task `a` running with an open attempt whose

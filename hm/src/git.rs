@@ -375,6 +375,22 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// The files that `commit` changes from `base`, renames counted as a removal
+/// and an addition. An error when a name is not valid UTF-8.
+pub fn changed_files(repo: &Path, base: &str, commit: &str) -> Result<Vec<String>> {
+    let raw = git_bytes(
+        repo,
+        &["diff", "--name-only", "--no-renames", "-z", base, commit],
+    )?;
+    raw.split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            String::from_utf8(n.to_vec())
+                .map_err(|_| anyhow::anyhow!("a changed file name is not valid UTF-8"))
+        })
+        .collect()
+}
+
 /// The tracked regular files of a commit as (path bytes, blob hash). Links
 /// and submodules are left out. Reads the tree only, so no attribute applies.
 pub fn tracked_files(repo: &Path, commit: &str) -> Result<Vec<(Vec<u8>, String)>> {

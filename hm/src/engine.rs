@@ -170,7 +170,7 @@ pub fn held_reason(summaries: &[String]) -> Option<String> {
     if summaries.is_empty() {
         return None;
     }
-    let list: Vec<String> = summaries
+    let list: Vec<_> = summaries
         .iter()
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
@@ -188,11 +188,9 @@ mod held_tests {
     fn held_reason_formats() {
         assert_eq!(held_reason(&[]), None);
         let p = "held: the reviewer filed a blocking finding outside the task; publish with hm pr or cancel: ";
-        assert_eq!(held_reason(&["a  b".into()]), Some(format!("{p}a b")));
-        assert_eq!(
-            held_reason(&["one\n two ".into(), "three".into()]),
-            Some(format!("{p}one two; three"))
-        );
+        assert_eq!(held_reason(&["a".into()]), Some(format!("{p}a")));
+        let two = ["one\n two ".to_string(), "three".to_string()];
+        assert_eq!(held_reason(&two), Some(format!("{p}one two; three")));
     }
 }
 

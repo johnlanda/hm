@@ -1983,28 +1983,16 @@ fn a_publish_entry_has_its_run_dir_and_the_publish_action() {
 fn a_held_publish_entry_also_offers_cancel() {
     let fx = one_planned_task();
     fx.record("p1", "a");
-    work::finish_attempt(
-        &mut fx.db(),
-        "p1-a-1",
-        Outcome::Approved,
-        Some("abc123"),
-        Some("held: the reviewer filed a blocking finding outside the task; x"),
-    )
-    .unwrap();
-    let v = queue_json(&fx);
-    assert_eq!(
-        entry(&v, "publish:p1:a")["actions"],
-        json!(["publish", "cancel"])
-    );
+    let (o, h) = (Outcome::Approved, Some("held: x"));
+    work::finish_attempt(&mut fx.db(), "p1-a-1", o, Some("abc"), h).unwrap();
+    let acts = |fx: &Fx| entry(&queue_json(fx), "publish:p1:a")["actions"].clone();
+    assert_eq!(acts(&fx), json!(["publish", "cancel"]));
     // Stopped after approval is not a hold.
+    let sql = "UPDATE tasks SET reason = ?1 WHERE key = 'a'";
     fx.db()
-        .execute(
-            "UPDATE tasks SET reason = ?1 WHERE key = 'a'",
-            [work::STOPPED_AFTER_APPROVAL],
-        )
+        .execute(sql, [work::STOPPED_AFTER_APPROVAL])
         .unwrap();
-    let v = queue_json(&fx);
-    assert_eq!(entry(&v, "publish:p1:a")["actions"], json!(["publish"]));
+    assert_eq!(acts(&fx), json!(["publish"]));
 }
 
 #[test]

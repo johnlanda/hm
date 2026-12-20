@@ -3719,38 +3719,18 @@ mod tests {
         assert_eq!(requests(&c), 0);
         let _ = std::fs::remove_dir_all(&root);
 
-        // The outside hold wins over the stop, and the request is cleared.
-        let (mut c, root, at) = running("heldstop");
-        request_stop(&mut c, "p3", "a").unwrap();
-        finish_attempt(
-            &mut c,
-            &at.thread_id,
-            Outcome::Approved,
-            Some("abc"),
-            Some("held: x"),
-        )
-        .unwrap();
-        assert_eq!(
-            state(&c, "a"),
-            ("approved".to_string(), Some("held: x".to_string()))
-        );
-        assert_eq!(requests(&c), 0);
-        let _ = std::fs::remove_dir_all(&root);
-
-        let (mut c, root, at) = running("heldonly");
-        finish_attempt(
-            &mut c,
-            &at.thread_id,
-            Outcome::Approved,
-            Some("abc"),
-            Some("held: y"),
-        )
-        .unwrap();
-        assert_eq!(
-            state(&c, "a"),
-            ("approved".to_string(), Some("held: y".to_string()))
-        );
-        let _ = std::fs::remove_dir_all(&root);
+        // The outside hold wins over the stop, with or without a request.
+        for (name, stop) in [("heldstop", true), ("heldonly", false)] {
+            let (mut c, root, at) = running(name);
+            if stop {
+                request_stop(&mut c, "p3", "a").unwrap();
+            }
+            let (t, h) = (&at.thread_id, Some("held: x"));
+            finish_attempt(&mut c, t, Outcome::Approved, Some("abc"), h).unwrap();
+            assert_eq!(state(&c, "a"), ("approved".into(), Some("held: x".into())));
+            assert_eq!(requests(&c), 0);
+            let _ = std::fs::remove_dir_all(&root);
+        }
 
         let (mut c, root, at) = running("stalled");
         request_stop(&mut c, "p3", "a").unwrap();

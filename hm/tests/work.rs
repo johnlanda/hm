@@ -1787,6 +1787,49 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
 }
 
 #[test]
+fn an_approved_task_holds_a_file_it_changed_outside_its_declared_paths() {
+    let s = Setup::new(&config(3, 3), 1, "NEVER");
+    // The builder always adds work.txt, which `a` does not declare.
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    let p2 = s.plan(&plan_text(None, &[("b", "work.txt", &[])]));
+    let again = s.work_all();
+    assert!(again.code == Some(1) || again.ok, "{}", again.err);
+    assert_eq!(s.task(&p2, "b").0, "planned", "{}", again.err);
+    let stored: String = s
+        .db()
+        .query_row(
+            "SELECT changed_paths FROM attempts WHERE plan_id = ?1",
+            [&p1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, r#"["work.txt"]"#);
+}
+
+#[test]
+fn unreadable_commits_leave_the_declared_paths_and_say_so_once() {
+    let s = Setup::new(&config(3, 3), 1, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    assert_eq!(s.work_all().code, Some(1));
+    s.db()
+        .execute(
+            "UPDATE attempts SET changed_paths = NULL, start_commit = 'nothere'",
+            [],
+        )
+        .unwrap();
+    let p2 = s.plan(&plan_text(None, &[("b", "work.txt", &[])]));
+    let f = s.work_all();
+    assert!(f.code == Some(1) || f.ok, "{}", f.err);
+    assert_eq!(s.task(&p2, "b").0, "approved", "{}", f.err);
+    let line = format!("hm work: {p1}/a: cannot read the files it changed: ");
+    assert_eq!(f.err.matches(&line).count(), 1, "{}", f.err);
+    assert!(f.err.contains("; its declared paths are used"), "{}", f.err);
+}
+
+#[test]
 fn held_starts_start_nothing_in_any_plan_and_the_report_lists_both() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));

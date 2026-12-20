@@ -242,6 +242,8 @@ struct Supervisor {
     /// Repository mode: the line last said for an open attempt whose paths
     /// cannot be read.
     blocked: Option<String>,
+    /// Threads whose changed files could not be read, said once each.
+    unread: BTreeSet<String>,
     view: PlanView,
     /// Threads whose clean failed on the latest pass, with the last line said.
     uncleaned: BTreeMap<String, String>,
@@ -327,6 +329,7 @@ pub fn run(
         halts: BTreeMap::new(),
         said: BTreeMap::new(),
         blocked: None,
+        unread: BTreeSet::new(),
         view: PlanView::default(),
         uncleaned: BTreeMap::new(),
         held: false,
@@ -843,12 +846,15 @@ impl Supervisor {
                         })
                 });
             match declared {
-                Ok(paths) => holders.push(work::Holder {
-                    plan_id: o.plan_id,
-                    key: o.key,
-                    parent: o.parent_key,
-                    paths,
-                }),
+                Ok(mut paths) => {
+                    paths.extend(self.changed_of(&o));
+                    holders.push(work::Holder {
+                        plan_id: o.plan_id,
+                        key: o.key,
+                        parent: o.parent_key,
+                        paths,
+                    })
+                }
                 Err(e) if self.one.is_none() => {
                     self.say_blocked(&o.thread_id, "unmerged", &e);
                     return Ok(None);
@@ -858,6 +864,28 @@ impl Supervisor {
         }
         self.blocked = None;
         Ok(Some(holders))
+    }
+
+    /// The files the approved commit of `o` changed: the stored ones, else read
+    /// and stored. Empty, with a line said once per thread, when unreadable.
+    fn changed_of(&mut self, o: &work::Observed) -> Vec<String> {
+        if let Some(p) = &o.changed_paths {
+            return p.clone();
+        }
+        let read = git::changed_files(&self.repo, &o.start_commit, &o.approved_commit)
+            .and_then(|p| work::set_changed_paths(&mut self.conn, &o.thread_id, &p).map(|()| p));
+        match read {
+            Ok(p) => p,
+            Err(e) => {
+                if self.unread.insert(o.thread_id.clone()) {
+                    eprintln!(
+                        "hm work: {}/{}: cannot read the files it changed: {e:#}; its declared paths are used",
+                        o.plan_id, o.key
+                    );
+                }
+                Vec::new()
+            }
+        }
     }
 
     /// Nothing of any plan starts while an open attempt may overlap it

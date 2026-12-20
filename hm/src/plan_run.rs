@@ -210,6 +210,13 @@ fn read_started_at(dir: &Path) -> Option<i64> {
     v.get("started_at")?.as_i64()
 }
 
+/// The name of a folder, also for a path such as `.` or `..`, which have
+/// none of their own.
+pub(crate) fn folder_name(dir: &Path) -> Option<String> {
+    let name = |p: &Path| p.file_name()?.to_str().map(str::to_string);
+    name(dir).or_else(|| name(&fs::canonicalize(dir).ok()?))
+}
+
 /// One run folder as `list` reads each entry; None when `run.json` is not readable.
 fn read_listed(dir: &Path, id: String) -> Result<Option<Listed>> {
     let Some(started_at) = read_started_at(dir) else {
@@ -237,11 +244,7 @@ fn read_listed(dir: &Path, id: String) -> Result<Option<Listed>> {
 /// The run in one folder, read as `list` reads it; an error when `run.json`
 /// is not readable.
 pub fn read_one(dir: &Path) -> Result<Listed> {
-    let id = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
+    let id = folder_name(dir).unwrap_or_default();
     read_listed(dir, id)?.ok_or_else(|| anyhow!("{} has no readable run.json", dir.display()))
 }
 

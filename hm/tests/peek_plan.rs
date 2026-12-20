@@ -303,3 +303,45 @@ fn a_plan_that_does_not_parse_is_an_error_naming_it() {
     assert_eq!(out, "");
     assert!(err.contains("plan.yaml"), "{err}");
 }
+
+fn peek_from(cwd: &Path, arg: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["peek", "--run-dir", arg])
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_relative_dot_names_the_folder() {
+    let root = TempDir::new("peek-plan-dot");
+    let (run, dir) = started(&root, "Goal");
+    let id = heading(&dir);
+    let want = format!("planner run {id}: Goal\n");
+    assert!(peek_from(&dir, ".").starts_with(&want));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert!(peek_from(&sub, "..").starts_with(&want));
+    drop(run);
+    let (plan_dir, _) = stored(&root);
+    let out = peek_from(&plan_dir, ".");
+    assert!(out.starts_with("plan review p7\n"), "{out}");
+}
+
+#[test]
+fn a_first_line_of_another_type_gives_started_unknown() {
+    let root = TempDir::new("peek-plan-type");
+    let (dir, key) = stored(&root);
+    std::fs::write(
+        dir.join(format!("review-{key}.events.jsonl")),
+        "{\"type\":\"other\",\"started_at\":3600}\n",
+    )
+    .unwrap();
+    let (_, out, _) = peek(&dir, false);
+    assert!(
+        out.starts_with("plan review p7\nstarted unknown\n"),
+        "{out}"
+    );
+}

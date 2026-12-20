@@ -18,9 +18,7 @@ pub(crate) fn is_review(dir: &Path) -> bool {
 
 /// A planner run folder: a folder named like a run id, with its goal.
 pub(crate) fn is_planner_run(dir: &Path) -> bool {
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(plan_run::is_run_id)
+    plan_run::folder_name(dir).is_some_and(|n| plan_run::is_run_id(&n))
         && dir.join("goal.md").exists()
 }
 
@@ -81,11 +79,10 @@ pub(crate) fn review(dir: &Path) -> Result<Parts> {
         .as_deref()
         .and_then(|b| b.split(|c| *c == b'\n').next())
         .and_then(|l| serde_json::from_slice::<Value>(l).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("hm.review"))
         .and_then(|v| v.get("started_at")?.as_i64())
         .map_or_else(|| "unknown".to_string(), format_time);
-    let id = dir
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let id = plan_run::folder_name(dir).unwrap_or_default();
     Ok(Parts {
         heading: format!("plan review {}\nstarted {started}\n\n", esc(&id)),
         blocks: Vec::new(),

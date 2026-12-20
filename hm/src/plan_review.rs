@@ -283,8 +283,7 @@ pub fn review_within(
 fn start_events(plan_dir: &Path, key: &str) -> Option<File> {
     use std::io::Write;
     let mut file = File::create(plan_dir.join(format!("review-{key}.events.jsonl"))).ok()?;
-    let first = json!({"type": "hm.review", "started_at": now()});
-    writeln!(file, "{first}").ok()?;
+    writeln!(file, r#"{{"type":"hm.review","started_at":{}}}"#, now()).ok()?;
     Some(file)
 }
 

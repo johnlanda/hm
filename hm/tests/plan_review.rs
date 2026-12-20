@@ -282,9 +282,7 @@ fn a_review_streams_its_codex_events_to_a_file() {
     assert!(env.review(&id).status.success());
     let (_, lines) = env.events(&id);
     assert_eq!(lines.len(), 3, "{lines:?}");
-    let first: Value = serde_json::from_str(&lines[0]).unwrap();
-    assert_eq!(first["type"], "hm.review");
-    assert!(first["started_at"].is_number());
+    assert_header(&lines[0]);
     assert_eq!(lines[1], r#"{"type":"one"}"#);
     assert_eq!(lines[2], r#"{"type":"two"}"#);
     assert!(env.left_in_planning().is_empty());
@@ -304,8 +302,7 @@ fn a_second_review_replaces_the_events_file() {
     assert!(env.review(&id).status.success());
     let (_, lines) = env.events(&id);
     assert_eq!(lines.len(), 3, "{lines:?}");
-    let first: Value = serde_json::from_str(&lines[0]).unwrap();
-    assert_eq!(first["type"], "hm.review");
+    assert_header(&lines[0]);
     assert_eq!(lines[1], r#"{"type":"uno"}"#);
     assert_eq!(lines[2], r#"{"type":"dos"}"#);
 }
@@ -317,10 +314,16 @@ fn a_review_that_ends_early_leaves_only_the_first_line() {
     assert_eq!(env.review(&id).status.code(), Some(1));
     let (_, lines) = env.events(&id);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(
-        serde_json::from_str::<Value>(&lines[0]).unwrap()["type"],
-        "hm.review"
-    );
+    assert_header(&lines[0]);
+}
+
+/// The first line exactly: `{"type":"hm.review","started_at":<number>}`.
+fn assert_header(line: &str) {
+    let n = line
+        .strip_prefix(r#"{"type":"hm.review","started_at":"#)
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(n.parse::<u64>().is_ok(), "{line}");
 }
 
 #[test]

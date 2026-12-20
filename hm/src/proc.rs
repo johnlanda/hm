@@ -65,8 +65,13 @@ pub fn run_watched(cmd: Command, limit: Duration) -> Result<Finished> {
 /// arrives. The file is created or truncated first; if that fails, no file is
 /// written. A failed write stops the writing only. Stderr is not written.
 pub fn run_watched_to(cmd: Command, limit: Duration, stdout_file: &Path) -> Result<Finished> {
+    run_watched_into(cmd, limit, File::create(stdout_file).ok())
+}
+
+/// `run_watched`, also writing the child's stdout to `file`, when given, as it
+/// arrives. A failed write stops the writing only. Stderr is not written.
+pub fn run_watched_into(cmd: Command, limit: Duration, file: Option<File>) -> Result<Finished> {
     let stop = stop_file();
-    let file = File::create(stdout_file).ok();
     run_inner_to(cmd, limit, stop.as_deref(), false, file)
 }
 

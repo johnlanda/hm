@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -313,6 +313,8 @@ pub struct Run<'a> {
     pub max_tasks: i64,
     /// One limit for every call, counted from the first.
     pub limit: Duration,
+    /// Where claude's events are appended as they arrive, if anywhere.
+    pub events: Option<&'a Path>,
 }
 
 /// Ask the planner and decide on its answer (rules G6, G9 and G12). A
@@ -326,6 +328,7 @@ pub fn run(run: &Run) -> Result<Outcome> {
         model: run.model,
         prompt: run.prompt,
         limit: run.limit,
+        events: run.events,
     };
     let turn = converse(&session, &answer_schema(), |text| {
         Ok(match answer(text, run.backlog, run.commit, run.max_tasks) {
@@ -349,6 +352,8 @@ pub struct Session<'a> {
     pub prompt: &'a str,
     /// One limit for every call, counted from the first.
     pub limit: Duration,
+    /// Where claude's events are appended as they arrive, if anywhere.
+    pub events: Option<&'a Path>,
 }
 
 /// What `decide` says about an answer.
@@ -396,8 +401,12 @@ pub fn converse<T>(
         if let Some(model) = run.model {
             cmd.args(["--model", model]);
         }
-        cmd.args(["--output-format", "json"])
-            .args(["--tools", "Read,Grep,Glob"])
+        if run.events.is_some() {
+            cmd.args(["--output-format", "stream-json", "--verbose"]);
+        } else {
+            cmd.args(["--output-format", "json"]);
+        }
+        cmd.args(["--tools", "Read,Grep,Glob"])
             .arg("--strict-mcp-config")
             .arg("--settings")
             .arg(&settings)
@@ -409,7 +418,13 @@ pub fn converse<T>(
         if let Some(id) = &session {
             cmd.args(["--resume", id]);
         }
-        let done = proc::run_watched(cmd, left)?;
+        let done = match run.events {
+            None => proc::run_watched(cmd, left)?,
+            Some(path) => {
+                let file = OpenOptions::new().create(true).append(true).open(path).ok();
+                proc::run_watched_into(cmd, left, file)?
+            }
+        };
         if done.stopped {
             return Err(crate::engine::Stopped.into());
         }
@@ -423,8 +438,16 @@ pub fn converse<T>(
                 proc::tail(done.stderr.trim(), 500)
             );
         }
-        let out: Value =
-            serde_json::from_str(&done.stdout).context("claude did not return JSON")?;
+        let out: Value = if run.events.is_some() {
+            done.stdout
+                .lines()
+                .rev()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+                .context("claude did not return JSON")?
+        } else {
+            serde_json::from_str(&done.stdout).context("claude did not return JSON")?
+        };
         if out
             .get("is_error")
             .and_then(Value::as_bool)
@@ -506,6 +529,7 @@ pub fn plan_goal(
     goal_bytes: &[u8],
     repo: &Path,
     path: Option<&OsStr>,
+    events: Option<&Path>,
     on_stored: impl FnOnce(&str),
 ) -> Result<Planned> {
     let goal = crate::goal::read(goal_bytes).map_err(|e| anyhow!(e))?;
@@ -550,6 +574,7 @@ pub fn plan_goal(
         commit: &commit,
         max_tasks: config.work.max_tasks,
         limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
+        events,
     });
     folder.remove()?;
     match result? {

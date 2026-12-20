@@ -4,7 +4,7 @@ mod common;
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::TempDir;
@@ -77,6 +77,22 @@ impl Setup {
             commit: COMMIT,
             max_tasks: 8,
             limit,
+            events: None,
+        })
+    }
+
+    fn run_events(&self, events: &Path) -> anyhow::Result<Outcome> {
+        let path = format!("{}:/usr/bin:/bin", self.root.0.join("bin").display());
+        planner::run(&Run {
+            path: Some(OsStr::new(&path)),
+            dir: &self.dir,
+            model: Some("m1"),
+            prompt: "FIRST PROMPT",
+            backlog: &[1, 2],
+            commit: COMMIT,
+            max_tasks: 8,
+            limit: Duration::from_secs(30),
+            events: Some(events),
         })
     }
 }
@@ -89,7 +105,9 @@ fn task(key: &str, backlog: &str) -> String {
 
 /// What `claude -p --output-format json` prints for a structured answer.
 fn reply(session: &str, structured: &str) -> String {
-    format!(r#"{{"session_id":"{session}","result":"","structured_output":{structured}}}"#)
+    format!(
+        r#"{{"type":"result","session_id":"{session}","result":"","structured_output":{structured}}}"#
+    )
 }
 
 #[test]
@@ -141,6 +159,55 @@ fn a_valid_answer_the_first_time() {
     // No settings source, so a tracked project file adds nothing.
     let i = args.iter().position(|a| *a == "--setting-sources").unwrap();
     assert_eq!(args[i + 1], "");
+}
+
+/// What a streaming claude prints: an assistant line, then the result line.
+fn streamed(session: &str, structured: &str) -> String {
+    format!(
+        "{}\n{}\n",
+        r#"{"type":"assistant","message":"thinking"}"#,
+        reply(session, structured)
+    )
+}
+
+#[test]
+fn events_are_streamed_to_the_file_and_the_result_line_decides() {
+    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let s = Setup::answering("events", &[&streamed("s1", &ok)]);
+    let file = s.root.0.join("events.jsonl");
+    let out = s.run_events(&file).unwrap();
+    assert!(matches!(out, Outcome::Plan(_)), "{out:?}");
+    let args = s.read("args1");
+    let args: Vec<&str> = args.lines().collect();
+    let i = args.iter().position(|a| *a == "--output-format").unwrap();
+    assert_eq!(args[i + 1], "stream-json");
+    assert!(args.contains(&"--verbose"));
+    assert!(!args.contains(&"json"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), s.read("answer1"));
+}
+
+#[test]
+fn events_of_every_call_are_appended_in_order() {
+    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let s = Setup::answering("events-two", &[&streamed("s7", &bad), &streamed("s7", &ok)]);
+    let file = s.root.0.join("events.jsonl");
+    let out = s.run_events(&file).unwrap();
+    assert!(matches!(out, Outcome::Plan(_)), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{}{}", s.read("answer1"), s.read("answer2"))
+    );
+}
+
+#[test]
+fn an_events_file_that_cannot_be_opened_does_not_fail_the_run() {
+    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let s = Setup::answering("events-bad", &[&streamed("s1", &ok)]);
+    let file = s.root.0.join("no-such-folder/events.jsonl");
+    let out = s.run_events(&file).unwrap();
+    assert!(matches!(out, Outcome::Plan(_)), "{out:?}");
+    assert!(!file.exists());
 }
 
 #[test]
@@ -257,6 +324,7 @@ fn converse_sends_a_rejection_back_and_returns_the_accepted_answer() {
         model: None,
         prompt: "FIRST PROMPT",
         limit: Duration::from_secs(30),
+        events: None,
     };
     let schema = serde_json::json!({"type": "object", "title": "my-own-schema"});
     let mut seen = 0;

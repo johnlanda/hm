@@ -113,7 +113,10 @@ P8a. **A held lock.** A supervisor that is about to exit records that it
 The panel shows one repository: the one the focused terminal is in.
 
 P9. **Header.** The repository's name; whether a supervisor is running,
-    and if it serves one plan only, which; whether starts are held.
+    and if it serves one plan only, which; whether starts are held. When
+    the `supervisor` object has `stale: true` (it runs an older build of
+    `hm`), the header also shows "supervisor runs an older build of hm:
+    restart it" in the attention colour. A missing `stale` shows nothing.
 
 P10. **Needs you.** A list at the top of everything waiting on the person,
      and nothing else. `hm` builds the list; the panel draws it. One line
@@ -282,8 +285,9 @@ P20. The panel never merges, edits a plan or the configuration, skips the
 
 P21. `hm queue --json` gains, with its version raised:
 
-     - for the repository: `supervisor` (none, or its scope: the
-       repository or one plan); `supervisor_needed` (P19); `held`;
+     - for the repository: `supervisor` (none, or an object with its
+       scope: the repository or one plan, and `stale`, true when it runs
+       an older build of `hm`; the header says so, P9); `supervisor_needed` (P19); `held`;
        `actions` (Hold or Release); `needs_you`, the list of P10 in
        order, each entry with its identity, kind, text and the actions
        it offers; a `halted` entry also carries `halted` (`not

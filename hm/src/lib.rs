@@ -11,6 +11,7 @@ pub mod amend_runs;
 pub mod amendment;
 pub mod approval;
 pub mod backlog;
+pub mod build;
 pub mod clean;
 pub mod config;
 pub mod engine;

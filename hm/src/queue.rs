@@ -17,6 +17,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
 use crate::amendment;
+use crate::build;
 use crate::model::Kind;
 use crate::needs;
 use crate::notes::task_issues;
@@ -131,6 +132,8 @@ pub struct SupervisorInfo {
     pub plan: Option<String>,
     pub watch: bool,
     pub pid: u32,
+    /// Its recorded build is missing or not this executable's.
+    pub stale: bool,
 }
 
 /// One thing that waits on the person, as `hm queue` lists it.
@@ -600,6 +603,7 @@ fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
         plan: (!repository).then_some(r.scope),
         watch: r.watch,
         pid: r.pid,
+        stale: r.build.is_none() || r.build != build::current(),
     }))
 }
 
@@ -1274,6 +1278,7 @@ pub fn to_json(q: &Queue) -> Value {
             "plan": s.plan,
             "watch": s.watch,
             "pid": s.pid,
+            "stale": s.stale,
         })),
         "supervisor_waiting": q.supervisor_waiting,
         "supervisor_needed": q.supervisor_needed,
@@ -1390,6 +1395,9 @@ pub fn to_text(q: &Queue) -> String {
         Some(_) => out.push_str("supervisor: repository\n"),
         None if q.supervisor_needed => out.push_str("supervisor needed: run hm work --watch\n"),
         None => {}
+    }
+    if q.supervisor.as_ref().is_some_and(|s| s.stale) {
+        out.push_str("supervisor runs an older build of hm: restart it\n");
     }
     if !q.planning.is_empty() {
         let one = crate::notes::one_line;

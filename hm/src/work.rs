@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     reason       TEXT,
     pr_url       TEXT,
     merge_commit TEXT,
+    conflict_base TEXT,
     PRIMARY KEY (plan_id, key)
 );
 CREATE TABLE IF NOT EXISTS attempts (
@@ -123,6 +124,24 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
                  SELECT plan_id, key, state, reason, pr_url, merge_commit FROM tasks_old;
                  DROP TABLE tasks_old;",
             )?;
+        }
+        tx.commit()?;
+    }
+    // True when there is no `tasks` table to add it to.
+    let has_conflict = |conn: &Connection| -> Result<bool> {
+        // A table with no columns listed does not exist.
+        let (columns, named): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(name = 'conflict_base'), 0)
+             FROM pragma_table_info('tasks')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(columns == 0 || named > 0)
+    };
+    if !has_conflict(conn)? {
+        let tx = immediate(conn)?;
+        if !has_conflict(&tx)? {
+            tx.execute_batch("ALTER TABLE tasks ADD COLUMN conflict_base TEXT")?;
         }
         tx.commit()?;
     }
@@ -1056,6 +1075,25 @@ pub fn set_reason_if_planned(
         "UPDATE tasks SET reason = ?3 WHERE plan_id = ?1 AND key = ?2 AND state = 'planned'
            AND reason IS NOT ?3",
         params![plan_id, key, reason],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Record the base branch a `pr_open` task's pull request conflicts with, or
+/// clear it with `None`; only while the task is `pr_open` and the value
+/// differs. Whether it wrote.
+pub fn set_conflict(
+    conn: &mut Connection,
+    plan_id: &str,
+    key: &str,
+    base: Option<&str>,
+) -> Result<bool> {
+    let tx = immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE tasks SET conflict_base = ?3 WHERE plan_id = ?1 AND key = ?2
+           AND state = 'pr_open' AND conflict_base IS NOT ?3",
+        params![plan_id, key, base],
     )?;
     tx.commit()?;
     Ok(changed == 1)
@@ -3073,6 +3111,37 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("k".to_string(), None));
+    }
+
+    #[test]
+    fn migrate_adds_conflict_base_once_and_set_conflict_writes_only_changes() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE tasks (
+                 plan_id TEXT NOT NULL, key TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK (state IN
+                   ('planned','running','approved','pushing','pr_open','merged','needs_person','cancelling','cancelled')),
+                 reason TEXT, pr_url TEXT, merge_commit TEXT,
+                 PRIMARY KEY (plan_id, key));
+             INSERT INTO tasks (plan_id, key, state) VALUES ('p', 'k', 'pr_open'), ('p', 'm', 'merged');",
+        )
+        .unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'conflict_base'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(set_conflict(&mut c, "p", "k", Some("main")).unwrap());
+        assert!(!set_conflict(&mut c, "p", "k", Some("main")).unwrap());
+        assert!(!set_conflict(&mut c, "p", "m", Some("main")).unwrap());
+        assert!(set_conflict(&mut c, "p", "k", None).unwrap());
+        assert!(!set_conflict(&mut c, "p", "k", None).unwrap());
     }
 
     #[test]

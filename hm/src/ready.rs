@@ -14,6 +14,8 @@ pub struct TaskFacts<'a> {
     /// The `parent_key` of the task's first attempt.
     pub parent: Option<&'a str>,
     pub has_attempt: bool,
+    /// GitHub reports the task's open pull request as conflicting.
+    pub conflicting: bool,
 }
 
 /// A ready group: the member keys from the bottom up, and the pull request
@@ -36,7 +38,7 @@ pub fn ready_groups(tasks: &[TaskFacts], stack: bool) -> Vec<ReadyGroup> {
     if !stack {
         return tasks
             .iter()
-            .filter(|t| t.state == "pr_open")
+            .filter(|t| t.state == "pr_open" && !t.conflicting)
             .filter_map(|t| group(&[t]))
             .collect();
     }
@@ -48,7 +50,7 @@ pub fn ready_groups(tasks: &[TaskFacts], stack: bool) -> Vec<ReadyGroup> {
     let mut out = Vec::new();
     for bottom in tasks
         .iter()
-        .filter(|t| t.state == "pr_open" && on_nothing(t))
+        .filter(|t| t.state == "pr_open" && !t.conflicting && on_nothing(t))
     {
         let mut members = vec![bottom];
         while let Some(next) = tasks
@@ -57,7 +59,9 @@ pub fn ready_groups(tasks: &[TaskFacts], stack: bool) -> Vec<ReadyGroup> {
         {
             members.push(next);
         }
-        let all_open = members.iter().all(|m| m.state == "pr_open");
+        let all_open = members
+            .iter()
+            .all(|m| m.state == "pr_open" && !m.conflicting);
         let will_join = |t: &TaskFacts| {
             matches!(t.state, "planned" | "running" | "approved" | "pushing")
                 && (members.iter().any(|m| on(t, m.key))
@@ -96,7 +100,13 @@ mod tests {
             }),
             parent,
             has_attempt: state != "planned" || parent.is_some(),
+            conflicting: false,
         }
+    }
+
+    fn conflicting<'a>(mut f: TaskFacts<'a>) -> TaskFacts<'a> {
+        f.conflicting = true;
+        f
     }
 
     fn keys(g: &[ReadyGroup]) -> Vec<Vec<&str>> {
@@ -217,6 +227,27 @@ mod tests {
             true,
         );
         assert!(g.is_empty());
+    }
+
+    #[test]
+    fn a_conflicting_task_alone_makes_no_group() {
+        let none = n(&[]);
+        for stack in [true, false] {
+            let g = ready_groups(&[conflicting(t("a", &none, "pr_open", None))], stack);
+            assert!(g.is_empty(), "stack {stack}");
+        }
+    }
+
+    #[test]
+    fn a_stack_with_a_conflicting_member_makes_no_group() {
+        let (none, a) = (n(&[]), n(&["a"]));
+        for (low, high) in [(true, false), (false, true)] {
+            let mut a_t = t("a", &none, "pr_open", None);
+            let mut b_t = t("b", &a, "pr_open", Some("a"));
+            a_t.conflicting = low;
+            b_t.conflicting = high;
+            assert!(ready_groups(&[a_t, b_t], true).is_empty());
+        }
     }
 
     #[test]

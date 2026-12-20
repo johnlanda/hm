@@ -374,6 +374,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                     "blocking_per_round",
                     "cleaned",
                     "cleanup",
+                    "conflicts_with",
                     "key",
                     "parent",
                     "pr_url",
@@ -401,7 +402,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[2],
         json!({"key": "c", "title": "Title of c", "state": "needs_person",
-               "waits_on": "stalled", "pr_url": null, "thread": "p1-c-1",
+               "waits_on": "stalled", "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
                "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
                "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"], "proposal": null})
@@ -409,7 +410,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[0],
         json!({"key": "a", "title": "Title of a", "state": "merged",
-               "waits_on": "https://github.com/org/repo/pull/1",
+               "waits_on": "https://github.com/org/repo/pull/1", "conflicts_with": null,
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
                "reason": null, "parent": null, "attempt": null, "starts_used": 0,
@@ -2196,4 +2197,47 @@ fn a_plan_names_the_folder_of_its_review_while_one_is_running_or_recorded() {
     let v = queue_json(&fx);
     assert_eq!(v["plans"][0]["finished"], true);
     assert_eq!(v["plans"][0]["review_dir"], Value::Null);
+}
+
+#[test]
+fn a_conflicting_pr_open_task_waits_on_a_person_and_is_not_ready() {
+    let fx = Fx::new();
+    fx.scenario();
+    assert_eq!(queue_json(&fx)["ready"].as_array().unwrap().len(), 1);
+    // A stale value on `a`, which is merged, is ignored.
+    fx.db()
+        .execute(
+            "UPDATE tasks SET conflict_base = 'main' WHERE plan_id = 'p1' AND key IN ('a', 'b')",
+            [],
+        )
+        .unwrap();
+    let line = "b of p1: pull request conflicts with main; cancel it and plan it again";
+    let v = queue_json(&fx);
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    let task = |k: &str| tasks.iter().find(|t| t["key"] == k).unwrap();
+    assert_eq!(task("b")["conflicts_with"], "main");
+    assert_eq!(
+        task("b")["waits_on"],
+        "pull request conflicts with main; cancel it and plan it again"
+    );
+    assert_eq!(task("a")["conflicts_with"], Value::Null);
+    assert!(v["ready"].as_array().unwrap().is_empty(), "{v}");
+    let needs = v["needs_you"].as_array().unwrap();
+    assert!(needs.iter().all(|n| n["kind"] != "ready"), "{v}");
+    let need = needs.iter().find(|n| n["id"] == "conflict:p1:b").unwrap();
+    assert_eq!(need["kind"], "conflict");
+    assert_eq!(need["text"], line);
+    assert_eq!(need["key"], "b");
+    assert_eq!(need["thread"], Value::Null);
+    assert!(
+        task("b")["actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cancel"))
+    );
+    assert_eq!(need["actions"], json!(["cancel"]));
+    assert!(needs.iter().all(|n| n["id"] != "conflict:p1:a"));
+    let text = fx.ok(&["queue"]);
+    assert!(text.lines().any(|l| l == format!("  {line}")), "{text}");
+    assert!(!text.contains("ready to merge"), "{text}");
 }

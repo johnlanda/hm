@@ -1989,7 +1989,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         // The head of a request merged by rebase, accepted for its tree.
         let mut rebased = None;
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
-        if let (true, Some((state, base, head, merge_oid))) = (stacked, &view)
+        if let (true, Some((state, base, head, merge_oid, _))) = (stacked, &view)
             && in_repo
             // A cancelling task's open request is closed first, and a closed
             // one is recorded without waiting for the destination.
@@ -2116,6 +2116,21 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
             Observation::Merged { commit } => ("merged", None, Some(commit)),
             Observation::NeedsPerson { reason } => ("needs_person", Some(reason), None),
         };
+        if seen == Observation::PrOpen {
+            let base = view.as_ref().map(|v| v.1.as_str());
+            let wrote = match (view.as_ref().and_then(|v| v.4.as_deref()), base) {
+                (Some("CONFLICTING"), Some(b)) => {
+                    work::set_conflict(conn, &t.plan_id, &t.key, Some(b))?
+                        .then(|| format!("its pull request conflicts with {b}"))
+                }
+                (Some("MERGEABLE"), _) => work::set_conflict(conn, &t.plan_id, &t.key, None)?
+                    .then(|| "its pull request no longer conflicts".to_string()),
+                _ => None,
+            };
+            if let Some(what) = wrote {
+                println!("hm work: {} of {}: {what}", t.key, t.plan_id);
+            }
+        }
         if t.state == state
             && t.pr_url.as_deref() == Some(&url)
             && t.reason.as_ref() == reason
@@ -2259,8 +2274,9 @@ fn close(gh: &OsString, repo: &Path, url: &str) -> bool {
     }
 }
 
-/// The state, base branch, head and merge commit that `gh pr view` reported.
-type View = (String, String, String, Option<String>);
+/// The state, base branch, head, merge commit and mergeable value that
+/// `gh pr view` reported.
+type View = (String, String, String, Option<String>, Option<String>);
 
 /// What `gh pr view` says about `url`, or `None` when it cannot say. With
 /// `closing`, a pull request closed without a merge and otherwise as expected
@@ -2280,7 +2296,7 @@ fn look(
 ) -> Option<Observation> {
     let mut cmd = Command::new(gh);
     cmd.args(["pr", "view", url, "--json"])
-        .arg("state,baseRefName,headRefOid,mergeCommit")
+        .arg("state,baseRefName,headRefOid,mergeCommit,mergeable")
         .current_dir(repo);
     git::clear_repo_env(&mut cmd);
     let done = match proc::run(cmd, GH_LIMIT) {
@@ -2306,7 +2322,14 @@ fn look(
     let base = text(&json["baseRefName"])?;
     let head = text(&json["headRefOid"])?;
     let merge_oid = text(&json["mergeCommit"]["oid"]).filter(|c| !c.is_empty());
-    *view = Some((state.clone(), base.clone(), head.clone(), merge_oid));
+    let mergeable = text(&json["mergeable"]);
+    *view = Some((
+        state.clone(),
+        base.clone(),
+        head.clone(),
+        merge_oid,
+        mergeable,
+    ));
     let mut problems = Vec::new();
     let prefix = format!("https://github.com/{}/pull/", dest.repo);
     if !url.starts_with(&prefix) {

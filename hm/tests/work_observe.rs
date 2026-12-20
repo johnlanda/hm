@@ -281,15 +281,40 @@ impl Setup {
 
     /// What `gh pr view` prints from now on.
     fn view(&self, state: &str, base: &str, head: &str, merge: Option<&str>) {
+        self.view_mergeable(state, base, head, merge, None);
+    }
+
+    /// Like `view`, with the `mergeable` value GitHub reports.
+    fn view_mergeable(
+        &self,
+        state: &str,
+        base: &str,
+        head: &str,
+        merge: Option<&str>,
+        mergeable: Option<&str>,
+    ) {
         let merge = merge.map_or("null".to_string(), |m| format!("{{\"oid\":\"{m}\"}}"));
+        let mergeable = mergeable.map_or(String::new(), |m| format!(",\"mergeable\":\"{m}\""));
         std::fs::write(
             self.p("view"),
             format!(
                 "{{\"state\":\"{state}\",\"baseRefName\":\"{base}\",\"headRefOid\":\"{head}\",\
-                 \"mergeCommit\":{merge}}}"
+                 \"mergeCommit\":{merge}{mergeable}}}"
             ),
         )
         .unwrap();
+    }
+
+    /// The base the task's pull request is recorded as conflicting with.
+    fn conflict(&self, key: &str) -> Option<String> {
+        approval::open(&self.repo)
+            .unwrap()
+            .query_row(
+                "SELECT conflict_base FROM tasks WHERE plan_id = ?1 AND key = ?2",
+                [&self.id, key],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     fn started(&self) -> Vec<String> {
@@ -397,7 +422,7 @@ fn a_merged_pull_request_lets_the_dependent_task_start_from_its_merge_commit() {
     let repo = std::fs::canonicalize(&s.repo).unwrap();
     assert!(
         calls.contains(&format!(
-            "cwd={}\npr view {URL} --json state,baseRefName,headRefOid,mergeCommit\n",
+            "cwd={}\npr view {URL} --json state,baseRefName,headRefOid,mergeCommit,mergeable\n",
             repo.display()
         )),
         "{calls}"
@@ -1461,6 +1486,57 @@ fn a_stacked_pull_request_is_accepted_on_the_lower_branch_only_while_open() {
             .unwrap()
             .contains(&format!("base branch is {lower}, not main"))
     );
+}
+
+#[test]
+fn a_conflicting_open_pull_request_stores_its_base_and_mergeable_clears_it() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view_mergeable("OPEN", "main", &head, None, Some("CONFLICTING"));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    assert_eq!(s.conflict("a").as_deref(), Some("main"));
+    assert!(
+        w.out.contains(&format!(
+            "hm work: a of {}: its pull request conflicts with main",
+            s.id
+        )),
+        "{}",
+        w.out
+    );
+    // UNKNOWN, or no value at all, leaves what is stored.
+    s.view_mergeable("OPEN", "main", &head, None, Some("UNKNOWN"));
+    assert!(s.work().ok);
+    assert_eq!(s.conflict("a").as_deref(), Some("main"));
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    assert_eq!(s.conflict("a").as_deref(), Some("main"));
+    s.view_mergeable("OPEN", "main", &head, None, Some("MERGEABLE"));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    assert_eq!(s.conflict("a"), None);
+    assert!(
+        w.out.contains(&format!(
+            "hm work: a of {}: its pull request no longer conflicts",
+            s.id
+        )),
+        "{}",
+        w.out
+    );
+}
+
+#[test]
+fn a_stacked_child_conflicting_with_its_unmerged_parent_branch_stores_that_branch() {
+    let s = both_open();
+    let head = s.approved_commit("b");
+    let lower = format!("hm/{}", s.thread("a"));
+    s.view_mergeable("OPEN", &lower, &head, None, Some("CONFLICTING"));
+    assert!(s.work().ok);
+    assert_eq!(s.state("b"), "pr_open");
+    assert_eq!(s.conflict("b"), Some(lower));
 }
 
 impl Setup {

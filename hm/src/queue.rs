@@ -53,6 +53,9 @@ pub struct QueuedTask {
     pub title: Option<String>,
     pub state: String,
     pub waits_on: Option<String>,
+    /// For a `pr_open` task whose pull request GitHub reports as conflicting:
+    /// the base branch it conflicts with.
+    pub conflicts_with: Option<String>,
     pub pr_url: Option<String>,
     pub thread: Option<String>,
     pub run_dir: Option<String>,
@@ -166,10 +169,11 @@ pub struct Need {
 }
 
 /// The order of the kinds in the list.
-const NEED_KINDS: [&str; 6] = [
+const NEED_KINDS: [&str; 7] = [
     "needs_person",
     "publish",
     "blocked",
+    "conflict",
     "ready",
     "halted",
     "cleanup",
@@ -399,6 +403,8 @@ struct Snapshot {
     approved_at: HashMap<String, i64>,
     /// The row id of each plan's newest approval.
     approval_ids: HashMap<String, i64>,
+    /// The tasks with a recorded conflict, by the base they conflict with.
+    conflicts: HashMap<(String, String), String>,
     /// The tasks with a stop request.
     stops: Vec<(String, String)>,
 }
@@ -449,6 +455,25 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
             let (plan_id, task, url) = row?;
             s.plan_ids.push(plan_id.clone());
             s.rows.entry(plan_id).or_default().push((task, url));
+        }
+        // A database made before the column existed has none.
+        let has_conflict: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'conflict_base')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_conflict {
+            let mut stmt = conn.prepare(
+                "SELECT plan_id, key, conflict_base FROM tasks
+                 WHERE state = 'pr_open' AND conflict_base IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get(2)?))
+            })?;
+            for row in rows {
+                let (k, base) = row?;
+                s.conflicts.insert(k, base);
+            }
         }
     }
     if has("approvals") {
@@ -856,6 +881,39 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
         ));
     }
     for (i, p) in plans.iter().enumerate() {
+        for (j, t) in p.tasks.iter().enumerate() {
+            let (true, Some(base)) = (t.state == "pr_open", &t.conflicts_with) else {
+                continue;
+            };
+            out.push((
+                NEED_KINDS
+                    .iter()
+                    .position(|k| *k == "conflict")
+                    .unwrap_or(0),
+                i,
+                j,
+                Need {
+                    id: format!("conflict:{}:{}", p.id, t.key),
+                    kind: "conflict",
+                    text: format!(
+                        "{} of {}: pull request conflicts with {base}; cancel it and plan it again",
+                        t.key, p.id
+                    ),
+                    plan: p.id.clone(),
+                    key: Some(t.key.clone()),
+                    thread: None,
+                    actions: if t.actions.contains(&"cancel") {
+                        vec!["cancel"]
+                    } else {
+                        Vec::new()
+                    },
+                    run_dir: None,
+                    abandon: None,
+                    proposal: None,
+                    halted: None,
+                },
+            ));
+        }
         for g in &p.ready {
             let bottom = g.members.first().cloned().unwrap_or_default();
             let j = position(&p.id, Some(&bottom)).1;
@@ -1173,6 +1231,13 @@ fn plans(
                 {
                     Some("stop requested".to_string())
                 }
+                _ if row.state == "pr_open"
+                    && snap.conflicts.contains_key(&(id.clone(), row.key.clone())) =>
+                {
+                    snap.conflicts.get(&(id.clone(), row.key.clone())).map(|b| {
+                        format!("pull request conflicts with {b}; cancel it and plan it again")
+                    })
+                }
                 _ => row.reason.clone().or_else(|| pr_url.clone()),
             })
             .collect();
@@ -1277,6 +1342,9 @@ fn plans(
                     .flatten()
                     .map_or(0, |a| a.attempt);
                 let starts_used = all.iter().filter(|a| a.number > after).count() as i64;
+                let conflict = (row.state == "pr_open")
+                    .then(|| snap.conflicts.get(&(id.clone(), row.key.clone())).cloned())
+                    .flatten();
                 QueuedTask {
                     actions,
                     proposal,
@@ -1284,6 +1352,7 @@ fn plans(
                     title,
                     state: row.state,
                     waits_on,
+                    conflicts_with: conflict,
                     pr_url,
                     thread: attempt.map(|a| a.thread.clone()),
                     run_dir: dir.map(|d| d.to_string_lossy().into_owned()),
@@ -1310,6 +1379,7 @@ fn plans(
                             pr_url: t.pr_url.as_deref(),
                             parent: t.parent.as_deref(),
                             has_attempt: t.attempt.is_some(),
+                            conflicting: t.conflicts_with.is_some(),
                         })
                     })
                     .collect();
@@ -1440,6 +1510,7 @@ fn task_json(t: &QueuedTask) -> Value {
         "title": t.title,
         "state": t.state,
         "waits_on": t.waits_on,
+        "conflicts_with": t.conflicts_with,
         "pr_url": t.pr_url,
         "thread": t.thread,
         "run_dir": t.run_dir,

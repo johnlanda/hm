@@ -304,13 +304,15 @@ export default class Hm extends View {
     const proposal = proposalText(k.proposal);
     const rounds = k.blocking_per_round?.length ? `blocking per round: ${k.blocking_per_round.join(" → ")}` : null;
     const detail = [k.reason, k.waits_on, rounds].filter(Boolean).join(" · ");
+    const conflicts = typeof k.conflicts_with === "string" && k.conflicts_with !== "";
+    const dot = conflicts ? t.blocked : stateColor(t, k.state);
     return v_flex().id(`task-${id}`).px(10).py(6).gap(3).hover((s) => s.bg(t.hover))
       .child(h_flex().items_center().gap(7)
-        .child(div().w(7).h(7).rounded(4).flex_none().bg(stateColor(t, k.state)))
+        .child(div().w(7).h(7).rounded(4).flex_none().bg(dot))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(k.key))
-        .child(div().flex_none().text_size(12).text_color(stateColor(t, k.state)).child(stateLabel(k.state))))
+        .child(div().flex_none().text_size(12).text_color(dot).child(stateLabel(k.state))))
       .when(!!k.title, (el) => el.child(div().pl(14).truncate().text_size(12).text_color(t.muted).child(k.title ?? "")))
-      .when(!!detail, (el) => el.child(div().pl(14).text_size(12).text_color(t.dim).child(detail)))
+      .when(!!detail, (el) => el.child(div().pl(14).text_size(12).text_color(conflicts ? t.blocked : t.dim).child(detail)))
       .when(!!proposal, (el) => el.child(div().pl(14).text_size(12).text_color(t.dim).child(proposal)))
       .children((k.cleanup ?? []).map((c) => div().pl(14).text_size(12).text_color(t.dim).child(`not cleaned: ${c.thread}${c.note ? ` ${c.note}` : ""}`)))
       .when(buttons.length > 0, (el) => el.child(h_flex().pl(14).pt(2).gap(6).children(buttons)));
@@ -392,7 +394,7 @@ export default class Hm extends View {
         buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir ?? null, abandon: n.abandon === true }, [520, 340]), true));
       if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
-        .child(div().text_color(n.kind === "halted" && (n.halted === "changed" || n.halted === "does not load") ? t.blocked : t.foreground).child(n.text))
+        .child(div().text_color(n.kind === "conflict" || (n.kind === "halted" && (n.halted === "changed" || n.halted === "does not load")) ? t.blocked : t.foreground).child(n.text))
         .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).children(buttons)));
     });
     // The section is as tall as its rows as drawn, up to 220: the rows are a

@@ -812,6 +812,7 @@ pub fn finish_attempt(
     thread: &str,
     outcome: Outcome,
     approved_commit: Option<&str>,
+    held: Option<&str>,
 ) -> Result<()> {
     if (outcome == Outcome::Approved) != approved_commit.is_some() {
         bail!("an approved attempt has an approved commit and a stalled one has none");
@@ -842,6 +843,7 @@ pub fn finish_attempt(
     // change for a person instead of letting it be published.
     let stopped = clear_stop(&tx, &plan_id, &key)?;
     let (state, reason) = match outcome {
+        Outcome::Approved if held.is_some() => ("approved", held),
         Outcome::Approved if stopped => ("approved", Some(STOPPED_AFTER_APPROVAL)),
         Outcome::Approved => ("approved", None),
         Outcome::Stalled => ("needs_person", Some("stalled")),
@@ -2329,7 +2331,7 @@ mod tests {
         record_attempt(&mut c, &new("a", newer, 2)).unwrap();
         refused(&mut c, new("a", newer, 2));
         // starts used up, though the task is planned again
-        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None, None).unwrap();
         c.execute("UPDATE tasks SET state = 'planned' WHERE key = 'a'", [])
             .unwrap();
         refused(&mut c, new("a", newer, 1));
@@ -2381,21 +2383,21 @@ mod tests {
     fn finish_attempt_both_outcomes_and_repeats() {
         let (mut c, _, id) = setup();
         record_attempt(&mut c, &new("a", id, 2)).unwrap();
-        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1")).unwrap();
-        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1")).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1"), None).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("c1"), None).unwrap();
         assert_eq!(state(&c, "a"), ("approved".into(), None));
-        assert!(finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).is_err());
+        assert!(finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None, None).is_err());
         assert!(open_attempts(&c).unwrap().is_empty());
         c.execute("UPDATE tasks SET state = 'merged' WHERE key = 'a'", [])
             .unwrap();
         record_attempt(&mut c, &new("b", id, 2)).unwrap();
-        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None).unwrap();
-        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None, None).unwrap();
+        finish_attempt(&mut c, "p3-b-1", Outcome::Stalled, None, None).unwrap();
         assert_eq!(
             state(&c, "b"),
             ("needs_person".into(), Some("stalled".into()))
         );
-        assert!(finish_attempt(&mut c, "nope", Outcome::Stalled, None).is_err());
+        assert!(finish_attempt(&mut c, "nope", Outcome::Stalled, None, None).is_err());
     }
 
     #[test]
@@ -2447,7 +2449,7 @@ mod tests {
         assert!(cancel(&mut c, "p3", "a").is_err());
         assert_eq!(state(&c, "a").0, "running");
         assert_eq!(state(&c, "b").0, "planned");
-        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None, None).unwrap();
         cancel(&mut c, "p3", "a").unwrap();
         assert_eq!(state(&c, "a").0, "cancelled");
         assert_eq!(state(&c, "b"), ("planned".into(), None));
@@ -2834,7 +2836,7 @@ mod tests {
         record_attempt(&mut c, &n).unwrap();
         // Running: nothing.
         assert_eq!(begin_push(&mut c, &run).unwrap(), None);
-        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("abc")).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Approved, Some("abc"), None).unwrap();
         c.execute("UPDATE tasks SET reason = 'old' WHERE key = 'a'", [])
             .unwrap();
         let some = |was| Some(("p3".to_string(), "a".to_string(), was));
@@ -2872,7 +2874,7 @@ mod tests {
         let mut n = new("a", id, 2);
         n.run_root = &root;
         record_attempt(&mut c, &n).unwrap();
-        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None, None).unwrap();
         cancel(&mut c, "p3", "a").unwrap();
         let err = begin_push(&mut c, &run).unwrap_err();
         assert_eq!(
@@ -2896,7 +2898,14 @@ mod tests {
             n.run_root = &root;
             n.parent_key = parent;
             record_attempt(&mut c, &n).unwrap();
-            finish_attempt(&mut c, &format!("p3-{k}-1"), Outcome::Approved, Some("abc")).unwrap();
+            finish_attempt(
+                &mut c,
+                &format!("p3-{k}-1"),
+                Outcome::Approved,
+                Some("abc"),
+                None,
+            )
+            .unwrap();
         }
         (c, run, root)
     }
@@ -2985,7 +2994,7 @@ mod tests {
     fn check_continue_needs_a_start_left() {
         let (mut c, _, id) = setup();
         record_attempt(&mut c, &new("a", id, 2)).unwrap();
-        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None).unwrap();
+        finish_attempt(&mut c, "p3-a-1", Outcome::Stalled, None, None).unwrap();
         assert_eq!(check_continue(&c, "p3", "a", id, 2).unwrap(), "p3-a-1");
         // The only start is used when the limit is 1.
         let err = check_continue(&c, "p3", "a", id, 1).unwrap_err();
@@ -3170,7 +3179,7 @@ mod tests {
         let a = record_attempt(&mut c, &n).unwrap();
         assert_eq!(a.parent_key.as_deref(), Some("up"));
         assert_eq!(open_attempts(&c).unwrap(), vec![a.clone()]);
-        finish_attempt(&mut c, &a.thread_id, Outcome::Approved, Some("def")).unwrap();
+        finish_attempt(&mut c, &a.thread_id, Outcome::Approved, Some("def"), None).unwrap();
         let seen = observable(&c).unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].parent_key.as_deref(), Some("up"));
@@ -3699,7 +3708,7 @@ mod tests {
     fn an_approval_after_a_stop_is_held_and_a_stall_clears_the_request() {
         let (mut c, root, at) = running("held");
         request_stop(&mut c, "p3", "a").unwrap();
-        finish_attempt(&mut c, &at.thread_id, Outcome::Approved, Some("abc")).unwrap();
+        finish_attempt(&mut c, &at.thread_id, Outcome::Approved, Some("abc"), None).unwrap();
         assert_eq!(
             state(&c, "a"),
             (
@@ -3708,6 +3717,39 @@ mod tests {
             )
         );
         assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // The outside hold wins over the stop, and the request is cleared.
+        let (mut c, root, at) = running("heldstop");
+        request_stop(&mut c, "p3", "a").unwrap();
+        finish_attempt(
+            &mut c,
+            &at.thread_id,
+            Outcome::Approved,
+            Some("abc"),
+            Some("held: x"),
+        )
+        .unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            ("approved".to_string(), Some("held: x".to_string()))
+        );
+        assert_eq!(requests(&c), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (mut c, root, at) = running("heldonly");
+        finish_attempt(
+            &mut c,
+            &at.thread_id,
+            Outcome::Approved,
+            Some("abc"),
+            Some("held: y"),
+        )
+        .unwrap();
+        assert_eq!(
+            state(&c, "a"),
+            ("approved".to_string(), Some("held: y".to_string()))
+        );
         let _ = std::fs::remove_dir_all(&root);
 
         let (mut c, root, at) = running("stalled");

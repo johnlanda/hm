@@ -550,7 +550,7 @@ impl Supervisor {
             self.slots.remove(thread);
             return Ok(());
         }
-        if let Some((outcome, commit)) = read_outcome(&attempt)? {
+        if let Some((outcome, commit, held)) = read_outcome(&attempt)? {
             if let (Outcome::Approved, Some(c)) = (outcome, commit.as_deref()) {
                 let config = Config::parse(&attempt.config_text, "the recorded configuration")?;
                 let paths = protected::touched(&self.repo, &attempt.start_commit, c, &config.gate)?;
@@ -565,7 +565,13 @@ impl Supervisor {
                     return Ok(());
                 }
             }
-            work::finish_attempt(&mut self.conn, thread, outcome, commit.as_deref())?;
+            work::finish_attempt(
+                &mut self.conn,
+                thread,
+                outcome,
+                commit.as_deref(),
+                held.as_deref(),
+            )?;
             self.drop_amend_ref(&attempt);
             eprintln!("hm work: {thread} is {}", outcome_name(outcome));
             self.slots.remove(thread);
@@ -2388,7 +2394,9 @@ fn outcome_name(o: Outcome) -> &'static str {
 
 /// The thread's outcome in its run database, if it has one. A missing folder,
 /// database or thread row has none; nothing is created.
-fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
+type OutcomeRead = (Outcome, Option<String>, Option<String>);
+
+fn read_outcome(a: &Attempt) -> Result<Option<OutcomeRead>> {
     let db = a.run_dir.join("run.db");
     if !db.is_file() {
         return Ok(None);
@@ -2403,7 +2411,32 @@ fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
             let commit = thread
                 .approved_commit
                 .ok_or_else(|| anyhow!("{} is approved with no commit", a.thread_id))?;
-            Some((Outcome::Approved, Some(commit)))
+            // A reviewer omits an issue it already filed from later verdicts,
+            // so every round's verdict is read.
+            let mut bodies = store.feedback_bodies(&a.thread_id)?;
+            bodies.extend(
+                store
+                    .outstanding(&a.thread_id)?
+                    .filter(|m| m.kind == crate::model::Kind::Notice)
+                    .map(|m| m.body),
+            );
+            let mut seen = std::collections::HashSet::new();
+            let mut summaries = Vec::new();
+            for body in bodies {
+                let Ok(v) = serde_json::from_str::<crate::engine::Verdict>(&body) else {
+                    continue;
+                };
+                for i in v.issues {
+                    if i.is_outside() && i.severity == "blocking" && seen.insert(i.id.clone()) {
+                        summaries.push(i.summary);
+                    }
+                }
+            }
+            Some((
+                Outcome::Approved,
+                Some(commit),
+                crate::engine::held_reason(&summaries),
+            ))
         }
         Phase::Stalled => {
             let unsound = store.outstanding(&a.thread_id)?.is_some_and(|m| {
@@ -2415,7 +2448,7 @@ fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
             } else {
                 Outcome::Stalled
             };
-            Some((outcome, None))
+            Some((outcome, None, None))
         }
         Phase::Open | Phase::Gating => None,
     })
@@ -2539,5 +2572,104 @@ mod tests {
         for bad in ["0", "-1", "x", ""] {
             assert!(poll_interval(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    fn verdict(issues: &[(&str, &str, &str, &str)]) -> String {
+        let issues: Vec<_> = issues
+            .iter()
+            .map(|(id, sev, scope, summary)| {
+                serde_json::json!({"id": id, "severity": sev, "scope": scope, "summary": summary})
+            })
+            .collect();
+        serde_json::json!({"commit": "c", "approach_sound": true, "issues": issues,
+            "summary": "s"})
+        .to_string()
+    }
+
+    /// The held reason read for an approved thread whose `review.feedback`
+    /// bodies are `rounds` and whose approving notice is `notice`.
+    fn held(name: &str, rounds: &[String], notice: &str) -> Option<String> {
+        let dir = std::env::temp_dir().join(format!("hm-held-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("run.db");
+        drop(Store::open(&db).unwrap());
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let msg = |kind: &str, body: &str| {
+            c.execute(
+                "INSERT INTO messages (thread_id, kind, to_agent, reason, body, status, created_at)
+                 VALUES ('t', ?1, 'x', 'none', ?2, 'acked', 0)",
+                [kind, body],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        c.execute(
+            "INSERT INTO threads VALUES ('t', 'approved', 1, 0, 'x', NULL, 'b', 'r', 0, NULL, NULL,
+             NULL, 'abc', 'r', 0, 5, 3, 3)",
+            [],
+        )
+        .unwrap();
+        for r in rounds {
+            msg("review.feedback", r);
+        }
+        let id = msg("notice", notice);
+        c.execute("UPDATE threads SET outstanding = ?1", [id])
+            .unwrap();
+        drop(c);
+        let a = Attempt {
+            plan_id: "p".into(),
+            key: "a".into(),
+            number: 1,
+            thread_id: "t".into(),
+            run_dir: dir.clone(),
+            start_commit: String::new(),
+            task_text: String::new(),
+            task_hash: None,
+            config_text: String::new(),
+            publish_json: String::new(),
+            approval_id: 1,
+            parent_key: None,
+            from_commit: None,
+        };
+        let out = read_outcome(&a).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.0, Outcome::Approved);
+        out.2
+    }
+
+    fn reason(summaries: &[&str]) -> Option<String> {
+        let s: Vec<String> = summaries.iter().map(|s| s.to_string()).collect();
+        crate::engine::held_reason(&s)
+    }
+
+    #[test]
+    fn an_outside_blocking_issue_of_any_round_holds_the_approval() {
+        let clean = verdict(&[]);
+        // 1: filed in round 1, omitted from the approving verdict.
+        let r1 = verdict(&[("o", "blocking", "outside", "bad\nthing")]);
+        assert_eq!(
+            held("one", &[r1, clean.clone()], &clean),
+            reason(&["bad thing"])
+        );
+        // 2: minor outside issues do not hold.
+        let minor = verdict(&[("o", "minor", "outside", "meh")]);
+        assert_eq!(held("two", &[minor], &clean), None);
+        // 3: minor in round 1, blocking in round 2 beside a task issue.
+        let r1 = verdict(&[("o", "minor", "outside", "first")]);
+        let r2 = verdict(&[
+            ("o", "blocking", "outside", "second"),
+            ("t", "blocking", "task", "fix"),
+        ]);
+        assert_eq!(held("three", &[r1, r2], &clean), reason(&["second"]));
+        // 5: only in the approving notice.
+        let n = verdict(&[("o", "blocking", "outside", "late")]);
+        assert_eq!(held("five", &[], &n), reason(&["late"]));
+        // 4: the same id in two rounds is listed once, with the first summary.
+        let r1 = verdict(&[("o", "blocking", "outside", "one")]);
+        let r2 = verdict(&[("o", "blocking", "outside", "two")]);
+        assert_eq!(held("four", &[r1, r2], &clean), reason(&["one"]));
+        // A body that does not parse adds nothing.
+        assert_eq!(held("junk", &["not json".into()], "text"), None);
     }
 }

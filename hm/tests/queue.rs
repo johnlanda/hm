@@ -255,7 +255,7 @@ impl Fx {
         drop(conn);
         self.record("p1", "c");
         self.record("p1", "h");
-        work::finish_attempt(&mut self.db(), "p1-c-1", Outcome::Stalled, None).unwrap();
+        work::finish_attempt(&mut self.db(), "p1-c-1", Outcome::Stalled, None, None).unwrap();
         self.reviewed_thread();
         self.set(
             "p1",
@@ -1263,10 +1263,10 @@ fn a_continued_stacked_task_reports_its_reason_parent_and_starts() {
         .unwrap();
     };
     record();
-    work::finish_attempt(&mut fx.db(), "p1-b-1", Outcome::Stalled, None).unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-b-1", Outcome::Stalled, None, None).unwrap();
     fx.set(&id, "b", "planned", None, None);
     record();
-    work::finish_attempt(&mut fx.db(), "p1-b-2", Outcome::Stalled, None).unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-b-2", Outcome::Stalled, None, None).unwrap();
     let v = queue_json(&fx);
     let b = &v["plans"][0]["tasks"][1];
     assert_eq!(b["state"], "needs_person");
@@ -1305,7 +1305,14 @@ fn an_amended_task_counts_only_the_starts_after_the_amendment() {
             },
         )
         .unwrap();
-        work::finish_attempt(&mut fx.db(), &format!("{id}-a-{n}"), Outcome::Stalled, None).unwrap();
+        work::finish_attempt(
+            &mut fx.db(),
+            &format!("{id}-a-{n}"),
+            Outcome::Stalled,
+            None,
+            None,
+        )
+        .unwrap();
         if n == 1 {
             hm::amendment::insert(
                 &fx.db(),
@@ -1345,7 +1352,7 @@ fn uncleaned() -> Fx {
     )
     .unwrap();
     fx.record(&id, "a");
-    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None).unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None, None).unwrap();
     fx.set(&id, "a", "planned", None, None);
     fx.record(&id, "a");
     fx.record(&id, "b");
@@ -1937,7 +1944,14 @@ fn approve_is_offered_for_a_plan_that_is_not_approved_and_loads() {
 fn a_publish_entry_has_its_run_dir_and_the_publish_action() {
     let fx = one_planned_task();
     fx.record("p1", "a");
-    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Approved, Some("abc123")).unwrap();
+    work::finish_attempt(
+        &mut fx.db(),
+        "p1-a-1",
+        Outcome::Approved,
+        Some("abc123"),
+        None,
+    )
+    .unwrap();
     let v = queue_json(&fx);
     let n = entry(&v, "publish:p1:a");
     assert_eq!(n["actions"], json!(["publish"]));
@@ -1963,6 +1977,34 @@ fn a_publish_entry_has_its_run_dir_and_the_publish_action() {
     assert_eq!(entry(&v, "blocked:p1:f")["actions"], json!(["cancel"]));
     assert_eq!(entry(&v, "halted:p2")["actions"], json!([]));
     assert_eq!(entry(&v, "ready:p1:b")["actions"], json!([]));
+}
+
+#[test]
+fn a_held_publish_entry_also_offers_cancel() {
+    let fx = one_planned_task();
+    fx.record("p1", "a");
+    work::finish_attempt(
+        &mut fx.db(),
+        "p1-a-1",
+        Outcome::Approved,
+        Some("abc123"),
+        Some("held: the reviewer filed a blocking finding outside the task; x"),
+    )
+    .unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(
+        entry(&v, "publish:p1:a")["actions"],
+        json!(["publish", "cancel"])
+    );
+    // Stopped after approval is not a hold.
+    fx.db()
+        .execute(
+            "UPDATE tasks SET reason = ?1 WHERE key = 'a'",
+            [work::STOPPED_AFTER_APPROVAL],
+        )
+        .unwrap();
+    let v = queue_json(&fx);
+    assert_eq!(entry(&v, "publish:p1:a")["actions"], json!(["publish"]));
 }
 
 #[test]
@@ -2052,7 +2094,7 @@ fn a_cleanup_entry_waits_while_a_task_stacked_on_it_is_open() {
 fn the_continue_that_is_listed_is_accepted_and_none_is_listed_once_the_starts_are_used() {
     let fx = one_planned_task();
     fx.record("p1", "a");
-    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None).unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Stalled, None, None).unwrap();
     let v = queue_json(&fx);
     assert_eq!(task_actions(&v, "p1", "a"), json!(["cancel", "continue"]));
     let o = fx.hm(&["continue", "p1", "a"]).output().unwrap();
@@ -2060,7 +2102,7 @@ fn the_continue_that_is_listed_is_accepted_and_none_is_listed_once_the_starts_ar
     assert_eq!(fx.state("p1", "a"), ("planned".into(), None));
     // The second start is the last one.
     fx.record("p1", "a");
-    work::finish_attempt(&mut fx.db(), "p1-a-2", Outcome::Stalled, None).unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-a-2", Outcome::Stalled, None, None).unwrap();
     let v = queue_json(&fx);
     assert_eq!(task_actions(&v, "p1", "a"), json!(["cancel"]));
     let o = fx.hm(&["continue", "p1", "a"]).output().unwrap();

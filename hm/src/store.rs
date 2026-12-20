@@ -453,6 +453,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The bodies of the thread's `review.feedback` messages, oldest first.
+    pub fn feedback_bodies(&self, thread_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .messages(thread_id)?
+            .into_iter()
+            .filter(|m| m.kind == crate::model::Kind::ReviewFeedback)
+            .map(|m| m.body)
+            .collect())
+    }
+
     /// The message the thread is waiting on, if any.
     pub fn outstanding(&self, thread_id: &str) -> Result<Option<Message>> {
         match self.thread(thread_id)?.outstanding {

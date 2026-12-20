@@ -164,6 +164,38 @@ impl Verdict {
     }
 }
 
+/// The reason an approved task is held when the reviewer filed blocking
+/// findings outside the task; `None` when there are none.
+pub fn held_reason(summaries: &[String]) -> Option<String> {
+    if summaries.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = summaries
+        .iter()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    Some(format!(
+        "held: the reviewer filed a blocking finding outside the task; publish with hm pr or cancel: {}",
+        list.join("; ")
+    ))
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held_reason;
+
+    #[test]
+    fn held_reason_formats() {
+        assert_eq!(held_reason(&[]), None);
+        let p = "held: the reviewer filed a blocking finding outside the task; publish with hm pr or cancel: ";
+        assert_eq!(held_reason(&["a  b".into()]), Some(format!("{p}a b")));
+        assert_eq!(
+            held_reason(&["one\n two ".into(), "three".into()]),
+            Some(format!("{p}one two; three"))
+        );
+    }
+}
+
 pub struct BuilderInput<'a> {
     pub worktree: &'a Path,
     /// The task, gate feedback or review feedback being answered.

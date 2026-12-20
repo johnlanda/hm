@@ -821,7 +821,13 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                 run_dir = task
                     .and_then(|t| t.run_dir.clone())
                     .or_else(|| l.run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()));
-                vec!["publish"]
+                if l.reason.starts_with("held: ")
+                    && task.is_some_and(|t| t.actions.contains(&"cancel"))
+                {
+                    vec!["publish", "cancel"]
+                } else {
+                    vec!["publish"]
+                }
             }
             "cleanup" => {
                 let thread = l.thread.as_deref().unwrap_or_default();

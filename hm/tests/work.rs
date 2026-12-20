@@ -1283,7 +1283,7 @@ impl Setup {
             },
         )
         .unwrap();
-        work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None).unwrap();
+        work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None, None).unwrap();
         let tip = match branch {
             Branch::Built => git(&self.repo, &["commit-tree", &tree, "-p", &x, "-m", "y"]),
             Branch::Unrelated | Branch::Missing => main,

@@ -498,6 +498,7 @@ fn run_planner(
             model: config.plan.model.as_deref(),
             prompt: &prompt,
             limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
+            events: None,
         },
         &amend::answer_schema(),
         |text| {

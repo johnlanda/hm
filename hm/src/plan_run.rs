@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! <run root>/plan-runs/<id>/
-//!   goal.md  log  lock  run.json  outcome.json  dismissed
+//!   goal.md  log  lock  run.json  outcome.json  dismissed  events.jsonl
 //! ```
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -155,6 +155,11 @@ impl PlanRun {
         self.dir.join("log")
     }
 
+    /// The file the planner's claude events are appended to.
+    pub fn events_path(&self) -> PathBuf {
+        self.dir.join("events.jsonl")
+    }
+
     pub fn finish(&self, ended: &Ended) -> Result<()> {
         let value = match ended {
             Ended::Stored { plan } => json!({"version": 1, "state": "stored", "plan": plan}),
@@ -281,6 +286,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the lock of {} was not released", dir.display());
+    }
+
+    #[test]
+    fn events_path_is_in_the_run_folder() {
+        let r = root("events-path");
+        let id = create(&r, b"Goal.").unwrap();
+        let run = begin(&r, &id).unwrap();
+        assert_eq!(
+            run.events_path(),
+            r.join("plan-runs").join(&id).join("events.jsonl")
+        );
+        release(run);
+        let _ = fs::remove_dir_all(&r);
     }
 
     fn root(name: &str) -> PathBuf {

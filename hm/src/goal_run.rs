@@ -30,7 +30,7 @@ pub fn execute(
             finish_errors.borrow_mut().push(format!("{e:#}"));
         }
     };
-    let planned = planner::plan_goal(goal, repo, path, |id| {
+    let planned = planner::plan_goal(goal, repo, path, Some(&run.events_path()), |id| {
         let _ = writeln!(out, "{id}");
         let _ = out.flush();
         finish(Ended::Stored {

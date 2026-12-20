@@ -268,7 +268,8 @@ const SUPERVISOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS supervisor (
     pid     INTEGER NOT NULL,
     scope   TEXT NOT NULL,
     watch   INTEGER NOT NULL,
-    leaving INTEGER NOT NULL
+    leaving INTEGER NOT NULL,
+    build   TEXT
 )";
 
 /// Add 1 to the wake counter inside `tx`, the transaction of a change that
@@ -301,16 +302,37 @@ pub struct SupervisorRecord {
     pub scope: String,
     pub watch: bool,
     pub leaving: bool,
+    /// The identity of the executable it runs (`build::current`); none from an
+    /// older hm.
+    pub build: Option<String>,
+}
+
+fn supervisor_has_build(conn: &Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('supervisor') WHERE name = 'build'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 /// Write the record of this supervisor, with `leaving` 0, replacing any other.
-pub fn write_supervisor(conn: &mut Connection, pid: u32, scope: &str, watch: bool) -> Result<()> {
+pub fn write_supervisor(
+    conn: &mut Connection,
+    pid: u32,
+    scope: &str,
+    watch: bool,
+    build: Option<&str>,
+) -> Result<()> {
     let tx = immediate(conn)?;
     tx.execute_batch(SUPERVISOR_TABLE)?;
+    if !supervisor_has_build(&tx)? {
+        tx.execute_batch("ALTER TABLE supervisor ADD COLUMN build TEXT")?;
+    }
     tx.execute(
-        "INSERT OR REPLACE INTO supervisor (id, pid, scope, watch, leaving)
-         VALUES (1, ?1, ?2, ?3, 0)",
-        params![pid, scope, watch],
+        "INSERT OR REPLACE INTO supervisor (id, pid, scope, watch, leaving, build)
+         VALUES (1, ?1, ?2, ?3, 0, ?4)",
+        params![pid, scope, watch, build],
     )?;
     Ok(tx.commit()?)
 }
@@ -320,19 +342,21 @@ pub fn read_supervisor(conn: &Connection) -> Result<Option<SupervisorRecord>> {
     if !has_table(conn, "supervisor")? {
         return Ok(None);
     }
+    let sql = if supervisor_has_build(conn)? {
+        "SELECT pid, scope, watch, leaving, build FROM supervisor WHERE id = 1"
+    } else {
+        "SELECT pid, scope, watch, leaving, NULL FROM supervisor WHERE id = 1"
+    };
     Ok(conn
-        .query_row(
-            "SELECT pid, scope, watch, leaving FROM supervisor WHERE id = 1",
-            [],
-            |r| {
-                Ok(SupervisorRecord {
-                    pid: r.get(0)?,
-                    scope: r.get(1)?,
-                    watch: r.get::<_, i64>(2)? != 0,
-                    leaving: r.get::<_, i64>(3)? != 0,
-                })
-            },
-        )
+        .query_row(sql, [], |r| {
+            Ok(SupervisorRecord {
+                pid: r.get(0)?,
+                scope: r.get(1)?,
+                watch: r.get::<_, i64>(2)? != 0,
+                leaving: r.get::<_, i64>(3)? != 0,
+                build: r.get(4)?,
+            })
+        })
         .optional()?)
 }
 
@@ -3422,6 +3446,40 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_the_build_column_reads_no_build() {
+        let c = conn();
+        c.execute_batch(
+            "CREATE TABLE supervisor (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL,
+             scope TEXT NOT NULL, watch INTEGER NOT NULL, leaving INTEGER NOT NULL);
+             INSERT INTO supervisor VALUES (1, 7, 'repository', 0, 0);",
+        )
+        .unwrap();
+        assert_eq!(read_supervisor(&c).unwrap().unwrap().build, None);
+    }
+
+    #[test]
+    fn the_build_round_trips_and_a_table_without_the_column_gains_it() {
+        let mut c = conn();
+        write_supervisor(&mut c, 7, "repository", true, Some("12-3.000000004")).unwrap();
+        assert_eq!(
+            read_supervisor(&c).unwrap().unwrap().build.as_deref(),
+            Some("12-3.000000004")
+        );
+        write_supervisor(&mut c, 7, "repository", true, None).unwrap();
+        assert_eq!(read_supervisor(&c).unwrap().unwrap().build, None);
+
+        let mut old = conn();
+        old.execute_batch(
+            "CREATE TABLE supervisor (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL,
+             scope TEXT NOT NULL, watch INTEGER NOT NULL, leaving INTEGER NOT NULL);",
+        )
+        .unwrap();
+        write_supervisor(&mut old, 8, "p1", false, Some("1-2.000000003")).unwrap();
+        let r = read_supervisor(&old).unwrap().unwrap();
+        assert_eq!((r.pid, r.build.as_deref()), (8, Some("1-2.000000003")));
+    }
+
+    #[test]
     fn continue_and_release_raise_the_counter_on_success_only() {
         let (mut c, id) = stalled(1, "stalled", "stalled");
         let (mut r, rid) = stalled(1, "stalled", "stalled");
@@ -3513,7 +3571,7 @@ mod tests {
     #[test]
     fn leaving_is_recorded_only_if_the_counter_did_not_move() {
         let mut c = conn();
-        write_supervisor(&mut c, 7, "repository", false).unwrap();
+        write_supervisor(&mut c, 7, "repository", false, None).unwrap();
         let seen = wake_count(&c).unwrap();
         set_held(&mut c, false).unwrap();
         assert!(!record_leaving(&mut c, seen).unwrap());

@@ -1089,6 +1089,51 @@ fn one_planned_task() -> Fx {
     fx
 }
 
+/// The identity of the `hm` binary under test.
+fn me() -> Option<String> {
+    hm::build::identity_of(Path::new(env!("CARGO_BIN_EXE_hm")))
+}
+
+/// With the lock held and a record of this build, of another, of none, and a
+/// table from before the column.
+#[test]
+fn a_supervisor_of_another_or_no_build_is_stale() {
+    let fx = one_planned_task();
+    let stale_line = "supervisor runs an older build of hm: restart it";
+    let text_lines =
+        |fx: &Fx| -> Vec<String> { fx.ok(&["queue"]).lines().map(str::to_string).collect() };
+
+    // No supervisor reported: no stale, no line, whatever the record says.
+    work::write_supervisor(&mut fx.db(), 7, "repository", true, None).unwrap();
+    assert_eq!(queue_json(&fx)["supervisor"], Value::Null);
+    assert!(!text_lines(&fx).iter().any(|l| l == stale_line));
+
+    let _lock = hold(&fx, "work.lock");
+    work::write_supervisor(&mut fx.db(), 7, "repository", true, me().as_deref()).unwrap();
+    assert_eq!(queue_json(&fx)["supervisor"]["stale"], false);
+    assert!(!text_lines(&fx).iter().any(|l| l == stale_line));
+
+    work::write_supervisor(&mut fx.db(), 7, "repository", true, Some("0-0.000000000")).unwrap();
+    assert_eq!(queue_json(&fx)["supervisor"]["stale"], true);
+    let lines = text_lines(&fx);
+    assert_eq!(lines[0], "supervisor: repository");
+    assert_eq!(lines[1], stale_line);
+
+    work::write_supervisor(&mut fx.db(), 7, "repository", true, None).unwrap();
+    assert_eq!(queue_json(&fx)["supervisor"]["stale"], true);
+
+    fx.db()
+        .execute_batch(
+            "DROP TABLE supervisor;
+             CREATE TABLE supervisor (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL,
+               scope TEXT NOT NULL, watch INTEGER NOT NULL, leaving INTEGER NOT NULL);
+             INSERT INTO supervisor VALUES (1, 7, 'repository', 1, 0);",
+        )
+        .unwrap();
+    assert_eq!(queue_json(&fx)["supervisor"]["stale"], true);
+    assert_eq!(text_lines(&fx)[1], stale_line);
+}
+
 /// Take the exclusive lock `name` of `hm/` from this process.
 fn hold(fx: &Fx, name: &str) -> std::fs::File {
     let file = std::fs::File::options()
@@ -1378,7 +1423,7 @@ fn a_supervisor_that_holds_the_lock_is_reported_from_its_record() {
     let v = queue_json(&fx);
     assert_eq!(v["supervisor"], Value::Null);
     assert_eq!(v["supervisor_needed"], true);
-    work::write_supervisor(&mut fx.db(), 4242, "repository", true).unwrap();
+    work::write_supervisor(&mut fx.db(), 4242, "repository", true, me().as_deref()).unwrap();
     // The lock is free: the record of a supervisor that is gone says nothing.
     let v = queue_json(&fx);
     assert_eq!(v["supervisor"], Value::Null);
@@ -1387,25 +1432,25 @@ fn a_supervisor_that_holds_the_lock_is_reported_from_its_record() {
     let v = queue_json(&fx);
     assert_eq!(
         v["supervisor"],
-        json!({"scope": "repository", "plan": null, "watch": true, "pid": 4242})
+        json!({"scope": "repository", "plan": null, "watch": true, "pid": 4242, "stale": false})
     );
     assert_eq!(v["supervisor_needed"], false);
     assert_eq!(v["supervisor_waiting"], false);
     // A repository supervisor with no --watch is not enough.
-    work::write_supervisor(&mut fx.db(), 4242, "repository", false).unwrap();
+    work::write_supervisor(&mut fx.db(), 4242, "repository", false, me().as_deref()).unwrap();
     let v = queue_json(&fx);
     assert_eq!(v["supervisor"]["watch"], false);
     assert_eq!(v["supervisor_needed"], true);
     // Nor is one that serves a single plan.
-    work::write_supervisor(&mut fx.db(), 4242, "p1", true).unwrap();
+    work::write_supervisor(&mut fx.db(), 4242, "p1", true, me().as_deref()).unwrap();
     let v = queue_json(&fx);
     assert_eq!(
         v["supervisor"],
-        json!({"scope": "plan", "plan": "p1", "watch": true, "pid": 4242})
+        json!({"scope": "plan", "plan": "p1", "watch": true, "pid": 4242, "stale": false})
     );
     assert_eq!(v["supervisor_needed"], true);
     // One that is leaving is not reported.
-    work::write_supervisor(&mut fx.db(), 4242, "repository", true).unwrap();
+    work::write_supervisor(&mut fx.db(), 4242, "repository", true, me().as_deref()).unwrap();
     let mut db = fx.db();
     let wake = work::wake_count(&db).unwrap();
     assert!(work::record_leaving(&mut db, wake).unwrap());
@@ -1434,7 +1479,7 @@ fn a_supervisor_is_needed_right_after_approval_before_any_row_exists() {
 fn a_supervisor_is_needed_while_a_single_plan_supervisor_runs_the_only_task() {
     let fx = one_planned_task();
     fx.record("p1", "a");
-    work::write_supervisor(&mut fx.db(), 4242, "p1", false).unwrap();
+    work::write_supervisor(&mut fx.db(), 4242, "p1", false, None).unwrap();
     let _lock = hold(&fx, "work.lock");
     let v = queue_json(&fx);
     assert_eq!(v["plans"][0]["tasks"][0]["state"], "running");
@@ -1598,9 +1643,9 @@ fn the_text_says_which_supervisor_runs_or_that_one_is_needed() {
     let first = |fx: &Fx| fx.ok(&["queue"]).lines().next().unwrap().to_string();
     assert_eq!(first(&fx), "supervisor needed: run hm work --watch");
     let lock = hold(&fx, "work.lock");
-    work::write_supervisor(&mut fx.db(), 7, "repository", true).unwrap();
+    work::write_supervisor(&mut fx.db(), 7, "repository", true, me().as_deref()).unwrap();
     assert_eq!(first(&fx), "supervisor: repository");
-    work::write_supervisor(&mut fx.db(), 7, "p1", true).unwrap();
+    work::write_supervisor(&mut fx.db(), 7, "p1", true, me().as_deref()).unwrap();
     assert_eq!(first(&fx), "supervisor: plan p1");
     drop(lock);
     // Nothing is needed once the only task waits for a person.

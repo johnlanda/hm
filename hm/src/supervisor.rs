@@ -681,11 +681,11 @@ impl Supervisor {
             // per iteration, before anything else decides to return: an
             // unreadable one stops every start, held or not.
             let open = work::open_attempts(&self.conn)?;
-            let mut open_paths: Option<Vec<Vec<String>>> = None;
+            let mut holders: Option<Vec<work::Holder>> = None;
             let mut blocked = false;
             if self.one.is_none() {
-                match self.open_paths(&open)? {
-                    Some(p) => open_paths = Some(p),
+                match self.holders(&open)? {
+                    Some(p) => holders = Some(p),
                     None => blocked = true,
                 }
             }
@@ -773,14 +773,15 @@ impl Supervisor {
                 {
                     r.state = "waiting".to_string();
                 }
-                if open_paths.is_none() {
-                    match self.open_paths(&open)? {
-                        Some(p) => open_paths = Some(p),
+                if holders.is_none() {
+                    match self.holders(&open)? {
+                        Some(p) => holders = Some(p),
                         None => return Ok(()),
                     }
                 }
-                let paths = open_paths.as_deref().unwrap_or_default();
-                let ready = work::next_ready(&snap.plan, &rows, paths, snap.config.work.stack);
+                let held_by = holders.as_deref().unwrap_or_default();
+                let ready =
+                    work::next_ready(&plan_id, &snap.plan, &rows, held_by, snap.config.work.stack);
                 let Some(key) = ready.key else {
                     continue;
                 };
@@ -800,33 +801,71 @@ impl Supervisor {
         }
     }
 
-    /// The paths of every open attempt. In repository mode `None` when one
-    /// cannot be read (said once per change); for a single plan the error.
-    fn open_paths(&mut self, open: &[Attempt]) -> Result<Option<Vec<Vec<String>>>> {
-        let mut paths = Vec::new();
+    /// Every task whose change is not in its destination yet, with its paths:
+    /// each open attempt, and each `approved`, `pushing` or `pr_open` task
+    /// with its declared paths. In repository mode `None` when one cannot be
+    /// read (said once per change); for a single plan the error.
+    fn holders(&mut self, open: &[Attempt]) -> Result<Option<Vec<work::Holder>>> {
+        let mut holders = Vec::new();
         for a in open {
             match self.paths_of(a) {
-                Ok(p) => paths.push(p),
+                Ok(paths) => holders.push(work::Holder {
+                    plan_id: a.plan_id.clone(),
+                    key: a.key.clone(),
+                    parent: a.parent_key.clone(),
+                    paths,
+                }),
                 Err(e) if self.one.is_none() => {
-                    self.say_blocked(a, &e);
+                    self.say_blocked(&a.thread_id, "open", &e);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        for o in work::observable(&self.conn)? {
+            if !matches!(o.state.as_str(), "approved" | "pushing" | "pr_open") {
+                continue;
+            }
+            let declared = plan::load_stored(&o.plan_id, &self.repo)
+                .with_context(|| format!("plan {} has {} task {}", o.plan_id, o.state, o.key))
+                .and_then(|p| {
+                    p.tasks
+                        .into_iter()
+                        .find(|t| t.key == o.key)
+                        .map(|t| t.paths)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "task {} of attempt {} is not in {}",
+                                o.key,
+                                o.thread_id,
+                                o.plan_id
+                            )
+                        })
+                });
+            match declared {
+                Ok(paths) => holders.push(work::Holder {
+                    plan_id: o.plan_id,
+                    key: o.key,
+                    parent: o.parent_key,
+                    paths,
+                }),
+                Err(e) if self.one.is_none() => {
+                    self.say_blocked(&o.thread_id, "unmerged", &e);
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
             }
         }
         self.blocked = None;
-        Ok(Some(paths))
+        Ok(Some(holders))
     }
 
     /// Nothing of any plan starts while an open attempt may overlap it
     /// without our knowing: say so once per change.
-    fn say_blocked(&mut self, a: &Attempt, why: &anyhow::Error) {
+    fn say_blocked(&mut self, thread: &str, what: &str, why: &anyhow::Error) {
         let why = format!("{why:#}");
         let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-        let line = format!(
-            "hm work: nothing starts while {} is open: {why}",
-            a.thread_id
-        );
+        let line = format!("hm work: nothing starts while {thread} is {what}: {why}");
         if self.blocked.as_ref() != Some(&line) {
             eprintln!("{line}");
             self.blocked = Some(line);
@@ -1741,7 +1780,7 @@ impl Supervisor {
         };
         let rows = work::task_rows(&self.conn, plan_id, &plan)?;
         let stack = config::load(&self.repo)?.is_some_and(|c| c.work.stack);
-        let ready = work::next_ready(&plan, &rows, &[], stack);
+        let ready = work::next_ready(plan_id, &plan, &rows, &[], stack);
         let held = work::is_held(&self.conn)?;
         for r in &rows {
             let waiting = ready

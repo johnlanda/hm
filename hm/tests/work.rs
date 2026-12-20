@@ -420,27 +420,27 @@ fn tasks_with_overlapping_paths_do_not_run_together() {
     ));
     let f = s.work(&id);
     assert!(f.ok, "{}", f.err);
-    assert_eq!(lines_of(&f), ["a  approved", "b  approved", "c  approved"]);
-    // a and c together, b after a: never three, and b never beside a.
+    // b overlaps a, which is approved and not merged: it stays planned.
+    assert_eq!(lines_of(&f), ["a  approved", "b  planned", "c  approved"]);
     assert_eq!(s.max_running(), 2, "{:?}", s.lines("counts"));
-    let starts = s.lines("starts");
-    let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
-    assert!(at("-a-") < at("-b-"));
-    // Each line is the set of threads live when a builder started: a and b
-    // are never in one, which is the conflicting pair.
+    assert_eq!(s.lines("starts").len(), 2);
     let together = s.lines("together");
-    assert_eq!(together.len(), 3);
-    assert!(
-        together
-            .iter()
-            .all(|l| !(l.contains("-a-") && l.contains("-b-"))),
-        "{together:?}"
-    );
     assert!(
         together
             .iter()
             .any(|l| l.contains("-a-") && l.contains("-c-"))
     );
+    // Once a is merged, b starts.
+    s.db()
+        .execute(
+            "UPDATE tasks SET state = 'merged' WHERE plan_id = ?1 AND key = 'a'",
+            [&id],
+        )
+        .unwrap();
+    let f = s.work(&id);
+    assert!(f.code == Some(1) || f.ok, "{}", f.err);
+    assert_eq!(s.task(&id, "b").0, "approved");
+    assert_eq!(s.lines("starts").len(), 3);
 }
 
 #[test]
@@ -1759,17 +1759,31 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
     let starts = s.lines("starts");
     let together = s.lines("together");
     let at = |t: &str| starts.iter().position(|s| s.contains(t)).unwrap();
-    // c, later in the plan, started beside a; b only once a was done.
-    assert!(at(&c) < at(&b), "{starts:?}");
+    // c, later in the plan, started beside a; b stays planned while a is
+    // approved and not merged.
+    assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(together[at(&c)].contains(&a), "{together:?}");
-    assert!(!together[at(&b)].contains(&a), "{together:?}");
     assert_eq!(
         lines_of(&f),
         plan_lines(&[
             (&p1, "approved", &["a  approved"]),
-            (&p2, "approved", &["b  approved", "c  approved"]),
+            (&p2, "approved", &["b  planned", "c  approved"]),
         ])
     );
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.task(&p2, "b").0, "planned");
+    assert_eq!(s.task(&p2, "c").0, "approved");
+    // Cancelled, a no longer holds: b starts.
+    s.db()
+        .execute(
+            "UPDATE tasks SET state = 'cancelled' WHERE plan_id = ?1 AND key = 'a'",
+            [&p1],
+        )
+        .unwrap();
+    let again = s.work_all();
+    assert!(again.code == Some(1) || again.ok, "{}", again.err);
+    assert_eq!(s.task(&p2, "b").0, "approved");
+    assert_eq!(s.lines("starts").len(), 3);
 }
 
 #[test]
@@ -1935,19 +1949,22 @@ fn an_open_attempt_whose_plan_does_not_load_blocks_every_start_and_is_still_reco
         "{}",
         f.err
     );
-    // The outcome was recorded, and then the other plan went on.
+    // The outcome was recorded; a is approved and not merged, so it still
+    // holds its paths, which cannot be read, and nothing else starts.
     assert_eq!(s.task(&p1, "a").0, "approved");
     assert_eq!(s.open_attempts(), 0);
-    assert_eq!(
-        s.lines("starts"),
-        [format!("{p1}-a-1"), format!("{p2}-b-1")]
+    assert_eq!(s.lines("starts"), [format!("{p1}-a-1")]);
+    assert_ne!(s.task_state(&p2, "b"), "approved");
+    assert!(
+        f.err.contains(&format!(
+            "hm work: nothing starts while {p1}-a-1 is unmerged: "
+        )),
+        "{}",
+        f.err
     );
     let out = lines_of(&f);
     assert!(out[0].starts_with(&format!("{p1}  halted  ")), "{out:?}");
-    assert_eq!(
-        out[1..],
-        ["  a  approved", &format!("{p2}  approved"), "  b  approved"]
-    );
+    assert_eq!(out[1], "  a  approved");
 }
 
 #[test]

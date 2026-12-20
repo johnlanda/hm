@@ -366,6 +366,7 @@ export default class Hm extends View {
     if (d.supervisor?.scope === "repository") parts.push([t.muted, "supervisor running"]);
     else if (d.supervisor?.scope === "plan") parts.push([t.muted, `supervisor: plan ${d.supervisor.plan} only`]);
     else if (!d.supervisor && !d.supervisor_needed) parts.push([t.muted, "no supervisor"]);
+    if (d.supervisor?.stale === true) parts.push([t.blocked, "supervisor runs an older build of hm: restart it"]);
     if (d.supervisor_needed) parts.push([t.blocked, "supervisor needed: run hm work --watch"]);
     if (d.supervisor_waiting) parts.push([t.muted, "a supervisor is waiting"]);
     if (d.held) parts.push([t.blocked, "starts held"]);

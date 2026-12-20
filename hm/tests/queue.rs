@@ -1305,14 +1305,8 @@ fn an_amended_task_counts_only_the_starts_after_the_amendment() {
             },
         )
         .unwrap();
-        work::finish_attempt(
-            &mut fx.db(),
-            &format!("{id}-a-{n}"),
-            Outcome::Stalled,
-            None,
-            None,
-        )
-        .unwrap();
+        let t = format!("{id}-a-{n}");
+        work::finish_attempt(&mut fx.db(), &t, Outcome::Stalled, None, None).unwrap();
         if n == 1 {
             hm::amendment::insert(
                 &fx.db(),
@@ -1944,14 +1938,7 @@ fn approve_is_offered_for_a_plan_that_is_not_approved_and_loads() {
 fn a_publish_entry_has_its_run_dir_and_the_publish_action() {
     let fx = one_planned_task();
     fx.record("p1", "a");
-    work::finish_attempt(
-        &mut fx.db(),
-        "p1-a-1",
-        Outcome::Approved,
-        Some("abc123"),
-        None,
-    )
-    .unwrap();
+    work::finish_attempt(&mut fx.db(), "p1-a-1", Outcome::Approved, Some("abc"), None).unwrap();
     let v = queue_json(&fx);
     let n = entry(&v, "publish:p1:a");
     assert_eq!(n["actions"], json!(["publish"]));

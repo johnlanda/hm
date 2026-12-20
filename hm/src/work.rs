@@ -2898,14 +2898,8 @@ mod tests {
             n.run_root = &root;
             n.parent_key = parent;
             record_attempt(&mut c, &n).unwrap();
-            finish_attempt(
-                &mut c,
-                &format!("p3-{k}-1"),
-                Outcome::Approved,
-                Some("abc"),
-                None,
-            )
-            .unwrap();
+            let t = format!("p3-{k}-1");
+            finish_attempt(&mut c, &t, Outcome::Approved, Some("abc"), None).unwrap();
         }
         (c, run, root)
     }

@@ -170,13 +170,10 @@ pub fn held_reason(summaries: &[String]) -> Option<String> {
     if summaries.is_empty() {
         return None;
     }
-    let list: Vec<_> = summaries
-        .iter()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
+    let one = |s: &String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let list = summaries.iter().map(one).collect::<Vec<_>>().join("; ");
     Some(format!(
-        "held: the reviewer filed a blocking finding outside the task; publish with hm pr or cancel: {}",
-        list.join("; ")
+        "held: the reviewer filed a blocking finding outside the task; publish with hm pr or cancel: {list}"
     ))
 }
 

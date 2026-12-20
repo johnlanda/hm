@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 /// How a run ended.
@@ -210,6 +210,44 @@ fn read_started_at(dir: &Path) -> Option<i64> {
     v.get("started_at")?.as_i64()
 }
 
+/// The name of a folder, also for a path such as `.` or `..`, which have
+/// none of their own.
+pub(crate) fn folder_name(dir: &Path) -> Option<String> {
+    let name = |p: &Path| p.file_name()?.to_str().map(str::to_string);
+    name(dir).or_else(|| name(&fs::canonicalize(dir).ok()?))
+}
+
+/// One run folder as `list` reads each entry; None when `run.json` is not readable.
+fn read_listed(dir: &Path, id: String) -> Result<Option<Listed>> {
+    let Some(started_at) = read_started_at(dir) else {
+        return Ok(None);
+    };
+    let goal =
+        String::from_utf8_lossy(&fs::read(dir.join("goal.md")).unwrap_or_default()).into_owned();
+    let first = goal.split('\n').next().unwrap_or("");
+    let goal_first_line = first.strip_suffix('\r').unwrap_or(first).to_string();
+    let state = if locked(dir)? {
+        State::Running
+    } else {
+        State::Ended(read_outcome(dir))
+    };
+    Ok(Some(Listed {
+        dismissed: dir.join("dismissed").exists(),
+        id,
+        goal_first_line,
+        goal,
+        started_at,
+        state,
+    }))
+}
+
+/// The run in one folder, read as `list` reads it; an error when `run.json`
+/// is not readable.
+pub fn read_one(dir: &Path) -> Result<Listed> {
+    let id = folder_name(dir).unwrap_or_default();
+    read_listed(dir, id)?.ok_or_else(|| anyhow!("{} has no readable run.json", dir.display()))
+}
+
 pub fn list(run_root: &Path) -> Result<Vec<Listed>> {
     let runs = runs_dir(run_root);
     let entries = match fs::read_dir(&runs) {
@@ -227,26 +265,9 @@ pub fn list(run_root: &Path) -> Result<Vec<Listed>> {
         if !is_run_id(&id) {
             continue;
         }
-        let Some(started_at) = read_started_at(&dir) else {
-            continue;
-        };
-        let goal = String::from_utf8_lossy(&fs::read(dir.join("goal.md")).unwrap_or_default())
-            .into_owned();
-        let first = goal.split('\n').next().unwrap_or("");
-        let goal_first_line = first.strip_suffix('\r').unwrap_or(first).to_string();
-        let state = if locked(&dir)? {
-            State::Running
-        } else {
-            State::Ended(read_outcome(&dir))
-        };
-        out.push(Listed {
-            dismissed: dir.join("dismissed").exists(),
-            id,
-            goal_first_line,
-            goal,
-            started_at,
-            state,
-        });
+        if let Some(listed) = read_listed(&dir, id)? {
+            out.push(listed);
+        }
     }
     out.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
     Ok(out)

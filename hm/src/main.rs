@@ -232,9 +232,11 @@ USAGE
   hm log    --run-dir <path>   Print the event log as JSON lines.
   hm peek   --run-dir <path> [--follow]
                                Print the builder and reviewer turns of the
-                               thread as a transcript. --follow keeps printing
-                               new turns once a second until the thread ends.
-                               Writes nothing.
+                               thread as a transcript; or, given a planner run
+                               folder (plan-runs/<id>) or a stored plan folder
+                               (hm/plans/<id>), the run or the plan review.
+                               --follow keeps printing new turns once a second
+                               until it ends. Writes nothing.
   hm check  --run-dir <path>   Check the stored state against the invariants.
 
   hm backlog list  [--repo <path>] [--all] [--json]

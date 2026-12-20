@@ -371,6 +371,22 @@ pub fn stored_dir(repo: &Path, id: &str) -> Result<PathBuf> {
     Ok(plans_dir(repo)?.join(id))
 }
 
+/// Remove the write bits from the stored `plan.yaml` and `goal.md` of `dir`.
+///
+/// The approval is what matters. This guard is best effort against accidental
+/// edits and is not a security boundary, so a failed chmod must not fail the
+/// approval: errors are ignored.
+pub fn protect(dir: &Path) {
+    for name in ["plan.yaml", "goal.md"] {
+        let file = dir.join(name);
+        if let Ok(meta) = fs::metadata(&file) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() & !0o222);
+            let _ = fs::set_permissions(&file, perms);
+        }
+    }
+}
+
 /// What a plan's goal file contributes to a review key.
 pub enum GoalState {
     NoGoal,

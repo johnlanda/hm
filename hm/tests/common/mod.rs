@@ -8,6 +8,16 @@ use hm::invariants;
 use hm::model::*;
 use hm::store::Store;
 
+/// Hand-edit a file of an approved plan: make it writable, then write it.
+pub fn write_editable(path: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = path.as_ref();
+    if path.exists() {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::write(path, contents).unwrap();
+}
+
 pub const TID: &str = "t1";
 pub const LEASE: i64 = 100;
 pub const DEADLINE: i64 = 10_000;

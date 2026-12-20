@@ -334,6 +334,9 @@ pub fn approve_expecting(repo: &Path, id: &str, expected: &Expected) -> Result<A
     };
     let mut conn = open(repo)?;
     insert(&mut conn, &loaded, &mut approval)?;
+    if let Ok(dir) = plan::stored_dir(repo, id) {
+        plan::protect(&dir);
+    }
     Ok(Approved {
         approval,
         tasks: loaded.tasks.len(),

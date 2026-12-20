@@ -673,7 +673,7 @@ fn approve_then_verify_and_each_change_is_named() {
     // The stored plan is edited.
     let plan = s.stored_plan(&id);
     let original = std::fs::read_to_string(&plan).unwrap();
-    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    common::write_editable(&plan, original.replace("Title of a", "Another title"));
     let e = format!("{:#}", s.verify(&id).unwrap_err());
     assert!(e.contains("plan file"), "{e}");
     assert!(
@@ -809,7 +809,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     let original = std::fs::read_to_string(&plan).unwrap();
 
     // Edited: refused, and the previous approval stands.
-    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    common::write_editable(&plan, original.replace("Title of a", "Another title"));
     let o = s.approve(&id);
     assert!(!o.status.success(), "{o:?}");
     assert!(err(&o).contains("has changed"), "{}", err(&o));
@@ -822,7 +822,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     // Removed: refused the same way.
     let a_at = original.find("  - key: a").unwrap();
     let b_at = original.find("  - key: b").unwrap();
-    std::fs::write(&plan, format!("{}{}", &original[..a_at], &original[b_at..])).unwrap();
+    common::write_editable(&plan, format!("{}{}", &original[..a_at], &original[b_at..]));
     let o = s.approve(&id);
     assert!(!o.status.success(), "{o:?}");
     assert!(err(&o).contains("not in the plan"), "{}", err(&o));
@@ -833,7 +833,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     );
 
     // Unchanged again: approved.
-    std::fs::write(&plan, original).unwrap();
+    common::write_editable(&plan, original);
     assert!(s.approve(&id).status.success());
     assert_eq!(approvals(&conn), 2);
 
@@ -847,7 +847,7 @@ fn approve_refuses_when_a_started_task_was_edited_or_removed() {
     conn.execute("UPDATE attempts SET task_hash = NULL", [])
         .unwrap();
     let original = std::fs::read_to_string(&plan).unwrap();
-    std::fs::write(&plan, original.replace("Title of a", "Another title")).unwrap();
+    common::write_editable(&plan, original.replace("Title of a", "Another title"));
     assert!(s.approve(&id).status.success());
     assert_eq!(approvals(&conn), 4);
 }
@@ -1004,7 +1004,7 @@ fn preview_fails_without_json_for_a_bad_plan_or_no_publish() {
     let s = Setup::new();
     s.init_publish();
     let id = s.plan_import();
-    std::fs::write(s.stored_plan(&id), "version: 2\ntasks: []\n").unwrap();
+    common::write_editable(s.stored_plan(&id), "version: 2\ntasks: []\n");
     let o = preview_of(&s, &id);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(out(&o), "");
@@ -1090,6 +1090,26 @@ fn stored_goal(s: &Setup, id: &str) -> PathBuf {
     s.stored_plan(id).with_file_name("goal.md")
 }
 
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode()
+}
+
+#[test]
+fn approval_removes_the_write_bits_of_the_stored_plan_and_goal() {
+    let s = Setup::new();
+    s.init_publish();
+    let id = import_with(&s, Some(b"Do the thing.\n"), ["", ""]);
+    // Unapproved: still writable.
+    assert_ne!(mode(&s.stored_plan(&id)) & 0o200, 0);
+    assert_ne!(mode(&stored_goal(&s, &id)) & 0o200, 0);
+    let o = s.approve(&id);
+    assert!(o.status.success(), "{o:?} {}", err(&o));
+    assert_eq!(mode(&s.stored_plan(&id)) & 0o222, 0);
+    assert_eq!(mode(&stored_goal(&s, &id)) & 0o222, 0);
+    s.verify(&id).unwrap();
+}
+
 #[test]
 fn preview_shows_the_goal_only_when_the_plan_declares_one() {
     let s = Setup::new();
@@ -1098,11 +1118,11 @@ fn preview_shows_the_goal_only_when_the_plan_declares_one() {
     assert_eq!(preview_json(&s, &id)["goal"], "Do the thing.\n");
 
     let id = import_with(&s, None, ["", ""]);
-    std::fs::write(stored_goal(&s, &id), "stray").unwrap();
+    common::write_editable(stored_goal(&s, &id), "stray");
     assert_eq!(preview_json(&s, &id)["goal"], serde_json::Value::Null);
 
     let id = import_with(&s, Some(b"fine"), ["", ""]);
-    std::fs::write(stored_goal(&s, &id), [0x66, 0xff]).unwrap();
+    common::write_editable(stored_goal(&s, &id), [0x66, 0xff]);
     assert_eq!(preview_json(&s, &id)["goal"], serde_json::Value::Null);
     let id = import_with(&s, Some(b"fine"), ["", ""]);
     std::fs::remove_file(stored_goal(&s, &id)).unwrap();
@@ -1234,7 +1254,7 @@ fn preview_shows_the_stored_review_for_the_current_key() {
     );
     drop(lock);
 
-    std::fs::write(dir.join("goal.md"), "edited").unwrap();
+    common::write_editable(dir.join("goal.md"), "edited");
     assert_eq!(
         preview_json(&s, &id)["review"],
         serde_json::json!({"state": "none"})

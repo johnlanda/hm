@@ -301,6 +301,12 @@ P21. `hm queue --json` gains, with its version raised:
        `review did not run`, `review: 2 blocking of 5`, `review: 4
        findings, none blocking`, `review: 1 finding, none blocking` or
        `review: no findings`;
+     - per plan, `review_dir`: the absolute folder of the stored plan
+       when the plan is not finished and its review is running or has a
+       record, approved or not, else null; it is the folder for
+       `hm peek --run-dir`;
+     - per planning entry, `run_dir`: the absolute folder of the planner
+       run, also the folder for `hm peek --run-dir`;
      - per task: `reason` apart from `waits_on`; `parent` (the task it is
        stacked on); `starts_used` and `starts_allowed`; the newest
        attempt's number; `actions`;

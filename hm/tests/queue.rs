@@ -361,6 +361,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                 "halted",
                 "id",
                 "review",
+                "review_dir",
                 "tasks"
             ]
         );
@@ -2056,4 +2057,66 @@ fn a_held_planned_task_and_a_task_that_only_waits_give_no_entry() {
     assert_eq!(queue_json(&fx)["needs_you"], json!([]));
     let text = fx.ok(&["queue"]);
     assert!(!text.contains("Needs you:"), "{text}");
+}
+
+// ------------------------------------------------- folders for `hm peek`
+
+#[test]
+fn a_running_planner_run_names_its_folder() {
+    let fx = Fx::new();
+    let home = fx.root.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let common = hm::git::common_dir(&fx.repo).unwrap();
+    let hash = hm::git::hash_bytes(&fx.repo, common.as_os_str().as_encoded_bytes()).unwrap();
+    let run_root = home.join(".hm-runs").join(&hash[..12]);
+    let id = hm::plan_run::create(&run_root, b"Goal").unwrap();
+    let _run = hm::plan_run::begin(&run_root, &id).unwrap();
+    let mut cmd = fx.hm(&["queue", "--json"]);
+    let o = cmd.env("HOME", &home).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["planning"][0]["state"], "running");
+    let want = std::path::absolute(run_root.join("plan-runs").join(&id)).unwrap();
+    assert_eq!(v["planning"][0]["run_dir"], want.to_str().unwrap());
+}
+
+#[test]
+fn a_plan_names_the_folder_of_its_review_while_one_is_running_or_recorded() {
+    use hm::plan_review::{Outcome as ReviewOutcome, Record, ReviewLock, key, write_record};
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    let review_dir = |fx: &Fx| queue_json(fx)["plans"][0]["review_dir"].clone();
+    assert_eq!(review_dir(&fx), Value::Null);
+    let (loaded, bytes) = plan::load_stored_bytes(&id, &fx.repo).unwrap();
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    let want = json!(std::path::absolute(&dir).unwrap().to_str().unwrap());
+    let k = key(&bytes, &plan::goal_state(&loaded, &dir)).unwrap();
+    let lock = ReviewLock::take(&dir, &k).unwrap();
+    assert_eq!(review_dir(&fx), want);
+    drop(lock);
+    write_record(
+        &dir,
+        &Record {
+            version: 1,
+            key: k,
+            commit: None,
+            reviewed_at: 5,
+            outcome: ReviewOutcome::Done { findings: vec![] },
+        },
+    )
+    .unwrap();
+    assert_eq!(review_dir(&fx), want);
+    fx.ok(&["plan", "approve", &id]);
+    assert_eq!(review_dir(&fx), want);
+    // A finished plan has none.
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    fx.set(&id, "a", "merged", None, None);
+    let v = queue_json(&fx);
+    assert_eq!(v["plans"][0]["finished"], true);
+    assert_eq!(v["plans"][0]["review_dir"], Value::Null);
 }

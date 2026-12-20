@@ -115,6 +115,10 @@ pub struct QueuedPlan {
     /// For a loading, unfinished plan that is not approved: the state of the
     /// review of the stored plan.
     pub review: Option<PlanReview>,
+    /// The stored plan's folder, absolute, when the plan is not finished and
+    /// has a review running or a review record; the folder for
+    /// `hm peek --run-dir`.
+    pub review_dir: Option<String>,
     pub tasks: Vec<QueuedTask>,
     /// `approve`, when `hm plan approve` would be offered for the plan.
     pub actions: Vec<&'static str>,
@@ -199,6 +203,11 @@ fn planning(repo: &Path) -> Vec<plan_run::Listed> {
     runs
 }
 
+/// A folder made absolute, as a string; None when that fails.
+fn abs_string(p: &Path) -> Option<String> {
+    std::path::absolute(p).ok()?.to_str().map(str::to_string)
+}
+
 fn planning_json(r: &plan_run::Listed) -> Value {
     let mut v = json!({
         "id": r.id,
@@ -206,6 +215,7 @@ fn planning_json(r: &plan_run::Listed) -> Value {
         "goal_text": r.goal,
         "started_at": r.started_at,
         "actions": [],
+        "run_dir": abs_string(&r.dir),
     });
     match &r.state {
         plan_run::State::Running => v["state"] = json!("running"),
@@ -987,6 +997,18 @@ fn review_state(repo: &Path, id: &str) -> PlanReview {
     }
 }
 
+/// The stored folder of a plan whose review is running or has a record.
+fn review_dir(repo: &Path, id: &str) -> Option<String> {
+    use crate::plan_review::{Status, key, status};
+    let (loaded, bytes) = plan::load_stored_bytes(id, repo).ok()?;
+    let dir = plan::stored_dir(repo, id).ok()?;
+    let k = key(&bytes, &plan::goal_state(&loaded, &dir)).ok()?;
+    match status(&dir, &k) {
+        Status::None => None,
+        _ => abs_string(&dir),
+    }
+}
+
 /// Every plan that is stored or has rows in the work database, in plan order.
 /// Reads only.
 fn plans(
@@ -1237,8 +1259,12 @@ fn plans(
             !finished && approval != Approval::Approved && approval::preview(repo, &id).is_ok();
         let review = (!finished && approval != Approval::Approved && loaded.is_ok())
             .then(|| review_state(repo, &id));
+        let review_dir = (!finished && loaded.is_ok())
+            .then(|| review_dir(repo, &id))
+            .flatten();
         out.push(QueuedPlan {
             review,
+            review_dir,
             actions: if approve { vec!["approve"] } else { Vec::new() },
             ready,
             approval,
@@ -1311,6 +1337,7 @@ pub fn to_json(q: &Queue) -> Value {
             "finished": p.finished,
             "approved_at": p.approved_at,
             "approval_id": p.approval_id,
+            "review_dir": p.review_dir,
             "review": p.review.as_ref().map(|r| match r {
                 PlanReview::None => json!({"state": "none"}),
                 PlanReview::Running => json!({"state": "running"}),
@@ -1673,6 +1700,7 @@ mod tests {
             started_at: 7,
             state,
             dismissed: false,
+            dir: PathBuf::from(format!("/runs/plan-runs/{id}")),
         }
     }
 
@@ -1699,12 +1727,14 @@ mod tests {
             to_json(&q)["planning"],
             json!([
                 {"id": "run-1-1", "goal": "goal  run-1-1", "goal_text": "goal  run-1-1\nmore",
-                 "started_at": 7, "state": "running", "actions": []},
+                 "started_at": 7, "state": "running", "actions": [],
+                 "run_dir": "/runs/plan-runs/run-1-1"},
                 {"id": "run-2-2", "goal": "goal  run-2-2", "goal_text": "goal  run-2-2\nmore",
                  "started_at": 7, "state": "questions", "questions": ["a\nb"],
-                 "actions": ["dismiss"]},
+                 "actions": ["dismiss"], "run_dir": "/runs/plan-runs/run-2-2"},
                 {"id": "run-3-3", "goal": "goal  run-3-3", "goal_text": "goal  run-3-3\nmore",
-                 "started_at": 7, "state": "failed", "reason": "x\ny", "actions": ["dismiss"]},
+                 "started_at": 7, "state": "failed", "reason": "x\ny", "actions": ["dismiss"],
+                 "run_dir": "/runs/plan-runs/run-3-3"},
             ])
         );
         let one = crate::notes::one_line;

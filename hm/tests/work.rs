@@ -2347,3 +2347,92 @@ fn hm_work_refuses_a_plan_between_the_steps_of_an_amendment_before_its_first_pas
     );
     assert!(!s.attempt_two_of_a());
 }
+
+impl Setup {
+    /// `(action, plan_id, key)` of the `actions` rows, oldest first, leaving
+    /// out the `plan_approve` rows that setting a plan up makes.
+    fn actions(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        let db = self.db();
+        let mut stmt = db
+            .prepare(
+                "SELECT action, plan_id, key FROM actions
+                 WHERE action != 'plan_approve' ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// A plan whose one task `a` was built and approved: its id and run folder.
+    fn approved_run(&self) -> (String, PathBuf) {
+        let id = self.plan(&plan_text(None, &[("a", "pa", &[])]));
+        let f = self.work_all();
+        assert_eq!(f.code, Some(1), "{}", f.err);
+        let dir = self.runs().join(format!("{id}-a-1"));
+        (id, dir)
+    }
+}
+
+#[test]
+fn hold_then_release_and_stop_each_add_a_timed_row() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    for cmd in ["hold", "release"] {
+        let o = s.hm(&[cmd, "--repo"]).arg(&s.repo).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    s.record(&id, "a", &git(&s.repo, &["rev-parse", "HEAD"]));
+    std::fs::create_dir_all(s.runs().join(format!("{id}-a-1"))).unwrap();
+    let o = s.stop(&id, "a");
+    assert!(o.status.success(), "{o:?}");
+    let row = |a: &str, p: Option<&str>, k: Option<&str>| {
+        (a.to_string(), p.map(String::from), k.map(String::from))
+    };
+    assert_eq!(
+        s.actions(),
+        vec![
+            row("hold", None, None),
+            row("release", None, None),
+            row("stop", Some(&id), Some("a")),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_command_records_nothing() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    let o = s.stop("nosuchplan", "a");
+    assert!(!o.status.success());
+    assert!(s.actions().is_empty());
+}
+
+#[test]
+fn hm_pr_records_a_row_unless_dry_run_or_started_by_the_supervisor() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let (id, dir) = s.approved_run();
+    let pr = |extra: &[&str], supervisor: bool| {
+        let mut cmd = s.hm(&["pr", "--run-dir"]);
+        cmd.arg(&dir).args(extra);
+        if supervisor {
+            cmd.env("HM_SUPERVISOR", "1");
+        }
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    pr(&["--dry-run"], false);
+    assert!(s.actions().is_empty());
+    pr(&[], true);
+    assert_eq!(s.task(&id, "a").0, "pr_open");
+    assert!(s.actions().is_empty());
+
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let (id, dir) = s.approved_run();
+    let o = s.hm(&["pr", "--run-dir"]).arg(&dir).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        s.actions(),
+        vec![("pr".into(), Some(id), Some("a".to_string()))]
+    );
+}

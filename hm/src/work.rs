@@ -1862,14 +1862,16 @@ pub fn stack_skip<'a>(
     let Some(need) = task.needs.iter().find(|n| state(n) != Some("merged")) else {
         return skip;
     };
-    let mut cur = Some(need.clone());
-    for _ in 0..=holders.len() {
-        let Some(key) = cur.take() else { break };
-        cur = holders
+    skip.push(need.clone());
+    for _ in 0..holders.len() {
+        let below = holders
             .iter()
-            .find(|h| h.plan_id == plan_id && h.key == key)
+            .find(|h| h.plan_id == plan_id && skip.last() == Some(&h.key))
             .and_then(|h| h.parent.clone());
-        skip.push(key);
+        match below {
+            Some(key) => skip.push(key),
+            None => break,
+        }
     }
     skip
 }

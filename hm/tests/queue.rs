@@ -458,31 +458,25 @@ fn a_planned_task_waits_on_a_pr_open_task_of_another_plan_that_overlaps() {
         work::ensure_tasks(&mut fx.db(), id, &plan::load_stored(id, &fx.repo).unwrap()).unwrap();
     }
     fx.record(&p1, "a");
-    fx.set(
-        &p1,
-        "a",
-        "pr_open",
-        None,
-        Some("https://github.com/org/repo/pull/1"),
-    );
-    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
-    let plans = v["plans"].as_array().unwrap();
-    let tasks = plans.iter().find(|p| p["id"] == p2.as_str()).unwrap()["tasks"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        tasks[0]["waits_on"],
-        format!("waits for {p1}/a, which changes the same paths")
-    );
-    assert_eq!(tasks[1]["waits_on"], Value::Null);
-    // Merged, it no longer holds.
-    fx.set(&p1, "a", "merged", None, None);
-    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
-    let plans = v["plans"].as_array().unwrap();
-    let tasks = plans.iter().find(|p| p["id"] == p2.as_str()).unwrap()["tasks"]
-        .as_array()
-        .unwrap();
-    assert_eq!(tasks[0]["waits_on"], Value::Null);
+    // The waits of p2's `a` and `b` while p1's `a` is in `state`.
+    let waits = |state: &str| {
+        let url = (state == "pr_open").then_some("https://github.com/org/repo/pull/1");
+        fx.set(&p1, "a", state, None, url);
+        let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+        let plans = v["plans"].as_array().unwrap();
+        let tasks = plans.iter().find(|p| p["id"] == p2.as_str()).unwrap()["tasks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tasks[1]["waits_on"], Value::Null, "{state}");
+        tasks[0]["waits_on"].clone()
+    };
+    let held = json!(format!("waits for {p1}/a, which changes the same paths"));
+    for state in ["running", "approved", "pushing", "pr_open"] {
+        assert_eq!(waits(state), held, "{state}");
+    }
+    for state in ["needs_person", "cancelling", "merged", "cancelled"] {
+        assert_eq!(waits(state), Value::Null, "{state}");
+    }
 }
 
 /// The `cleaned` field of task `key` of p1.

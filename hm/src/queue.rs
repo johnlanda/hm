@@ -1040,12 +1040,17 @@ fn plans(
     // Every task of any plan that holds its paths: running, approved, pushing
     // or pr_open, with its declared paths. One whose plan does not load or no
     // longer lists it is left out.
+    // Each stored plan is loaded once, for the holders and for the display.
+    let mut stored_plans: HashMap<String, Result<plan::Plan>> = ids
+        .iter()
+        .map(|id| (id.clone(), plan::load_stored(id, repo)))
+        .collect();
     let mut holders: Vec<work::Holder> = Vec::new();
     for id in &ids {
         let Some(rows) = snap.rows.get(id) else {
             continue;
         };
-        let Ok(stored) = plan::load_stored(id, repo) else {
+        let Some(Ok(stored)) = stored_plans.get(id) else {
             continue;
         };
         for (row, _) in rows {
@@ -1072,7 +1077,9 @@ fn plans(
     }
     let mut out = Vec::new();
     for id in ids {
-        let loaded = plan::load_stored(&id, repo);
+        let loaded = stored_plans
+            .remove(&id)
+            .unwrap_or_else(|| plan::load_stored(&id, repo));
         let (approval, standing) = if loaded.is_err() {
             (Approval::Changed, Some("does not load"))
         } else if !snap.approved.contains(&id) {

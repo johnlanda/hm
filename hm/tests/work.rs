@@ -1763,6 +1763,14 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
     // approved and not merged.
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(together[at(&c)].contains(&a), "{together:?}");
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[
+            (&p1, "approved", &["a  approved"]),
+            (&p2, "approved", &["b  planned", "c  approved"]),
+        ])
+    );
+    assert_eq!(s.task(&p1, "a").0, "approved");
     assert_eq!(s.task(&p2, "b").0, "planned");
     assert_eq!(s.task(&p2, "c").0, "approved");
     // Cancelled, a no longer holds: b starts.

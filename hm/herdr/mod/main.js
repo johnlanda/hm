@@ -333,6 +333,8 @@ export default class Hm extends View {
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(status))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
+    if (typeof plan.review_dir === "string" && plan.review_dir !== "")
+      head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", plan.review_dir, "--follow"] })));
     if ((plan.actions ?? []).includes("approve")) {
       if (plan.review?.state === "running") head.child(this.disabledButton(t, `approve-${plan.id}`, "Review running"));
       else head.child(this.button(t, `approve-${plan.id}`, needsAnyway(plan.review) ? "Approve anyway…" : "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
@@ -348,6 +350,8 @@ export default class Hm extends View {
       return h_flex().id(`planning-${r.id}`).px(10).py(4).items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(goal))
         .child(div().flex_none().text_size(12).text_color(r.state === "failed" ? t.blocked : r.state === "running" ? t.working : t.muted).child(right))
+        .when(typeof r.run_dir === "string" && r.run_dir !== "", (el) => el.child(this.button(t, `planning-peek-${r.id}`, "Peek",
+          () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", r.run_dir, "--follow"] }))))
         .when((r.actions ?? []).includes("dismiss"), (el) => el.child(this.button(t, `planning-details-${r.id}`, "Details…",
           () => this.dialogFor("planning", { run: r.id, state: r.state, questions: r.questions ?? [], reason: r.reason ?? null, goal_text: r.goal_text ?? "" }, [620, 460]))));
     });

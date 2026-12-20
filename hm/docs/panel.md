@@ -174,8 +174,13 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      changes only when the panel redraws or refreshes. A run that may be
      dismissed has a `Details…` button; its dialog shows the questions or
      the reason and the goal text, and its `Dismiss` button runs
-     `hm plan dismiss <id>`. There is no log view, stop button or button
-     that starts the planner.
+     `hm plan dismiss <id>`. A run with a `run_dir` has a `Peek` button
+     that opens a pane below running `hm peek --run-dir <run_dir>
+     --follow`, with the `run_dir` exactly as given. There is no stop
+     button or button that starts the planner. An unfinished plan whose
+     review is running or recorded (`review_dir` given) has a `Peek` button
+     in its line, running the same command with the `review_dir`, also
+     once the plan is approved.
 
 P13. **Notifications.** Each line of the "Needs you" list has an identity
      that is stable across snapshots (repository, kind, and the plan,
@@ -256,7 +261,7 @@ P17. **Which actions are offered** is decided by `hm`, not by the panel:
      and can be previewed.
 
 P18. Actions that only look need no dialog: view a pull request, follow a
-     thread's log, refresh. Nor does starting the supervisor
+     thread's log, peek at a run, refresh. Nor does starting the supervisor
      (`hm work --repo <dir> --watch` in a new pane), which decides
      nothing: it serves only what is already approved.
 

@@ -447,6 +447,44 @@ fn a_planned_task_waits_on_a_running_need() {
     assert_eq!(tasks[1]["waits_on"], "needs a, which is running");
 }
 
+#[test]
+fn a_planned_task_waits_on_a_pr_open_task_of_another_plan_that_overlaps() {
+    let fx = Fx::new();
+    // Both plans have a task `a` with the path `pa`.
+    let p1 = imported(&fx, &[("a", &[])]);
+    let p2 = imported(&fx, &[("a", &[]), ("b", &[])]);
+    for id in [&p1, &p2] {
+        fx.ok(&["plan", "approve", id]);
+        work::ensure_tasks(&mut fx.db(), id, &plan::load_stored(id, &fx.repo).unwrap()).unwrap();
+    }
+    fx.record(&p1, "a");
+    fx.set(
+        &p1,
+        "a",
+        "pr_open",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let plans = v["plans"].as_array().unwrap();
+    let tasks = plans.iter().find(|p| p["id"] == p2.as_str()).unwrap()["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        tasks[0]["waits_on"],
+        format!("waits for {p1}/a, which changes the same paths")
+    );
+    assert_eq!(tasks[1]["waits_on"], Value::Null);
+    // Merged, it no longer holds.
+    fx.set(&p1, "a", "merged", None, None);
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let plans = v["plans"].as_array().unwrap();
+    let tasks = plans.iter().find(|p| p["id"] == p2.as_str()).unwrap()["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tasks[0]["waits_on"], Value::Null);
+}
+
 /// The `cleaned` field of task `key` of p1.
 fn cleaned_of(fx: &Fx, key: &str) -> Value {
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();

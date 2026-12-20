@@ -1037,6 +1037,39 @@ fn plans(
             &memory
         }
     };
+    // Every task of any plan that holds its paths: running, approved, pushing
+    // or pr_open, with its declared paths. One whose plan does not load or no
+    // longer lists it is left out.
+    let mut holders: Vec<work::Holder> = Vec::new();
+    for id in &ids {
+        let Some(rows) = snap.rows.get(id) else {
+            continue;
+        };
+        let Ok(stored) = plan::load_stored(id, repo) else {
+            continue;
+        };
+        for (row, _) in rows {
+            if !matches!(
+                row.state.as_str(),
+                "running" | "approved" | "pushing" | "pr_open"
+            ) {
+                continue;
+            }
+            let Some(task) = stored.tasks.iter().find(|t| t.key == row.key) else {
+                continue;
+            };
+            holders.push(work::Holder {
+                plan_id: id.clone(),
+                key: row.key.clone(),
+                parent: snap
+                    .attempts
+                    .get(&(id.clone(), row.key.clone()))
+                    .and_then(|a| a.first())
+                    .and_then(|a| a.parent_key.clone()),
+                paths: task.paths.clone(),
+            });
+        }
+    }
     let mut out = Vec::new();
     for id in ids {
         let loaded = plan::load_stored(&id, repo);
@@ -1087,9 +1120,9 @@ fn plans(
             .collect();
         // A planned task waits on a needed task that is not merged: derived
         // from the plan and the states, never stored.
-        let needs_of = |key: &str| {
+        let task_of = |key: &str| {
             let p = loaded.as_ref().ok()?;
-            Some(&p.tasks.iter().find(|t| t.key == key)?.needs)
+            p.tasks.iter().find(|t| t.key == key)
         };
         let stack = crate::config::load(repo)
             .ok()
@@ -1097,17 +1130,20 @@ fn plans(
             .is_some_and(|c| c.work.stack);
         let waits: Vec<Option<String>> = listed
             .iter()
-            .map(|(_, (row, pr_url))| match needs_of(&row.key) {
-                Some(needs) if row.state == "planned" => {
+            .map(|(_, (row, pr_url))| match task_of(&row.key) {
+                Some(task) if row.state == "planned" => {
                     let state = |k: &str| states.get(k).copied();
-                    let waiting = if stack && work::stackable(needs, state) {
+                    let waiting = if stack && work::stackable(&task.needs, state) {
                         None
                     } else {
-                        work::blocked_by_needs(needs, state)
+                        work::blocked_by_needs(&task.needs, state)
                     };
                     // What `hm work` stored when it left the task planned
-                    // comes first; what the needs say is the fallback.
-                    row.reason.clone().or(waiting)
+                    // comes first, then the needs, then an overlap.
+                    row.reason.clone().or(waiting).or_else(|| {
+                        let skip = work::stack_skip(&id, task, stack, state, &holders);
+                        work::overlap_wait(&id, task, &holders, &skip)
+                    })
                 }
                 _ if row.state == "running"
                     && snap.stops.contains(&(id.clone(), row.key.clone())) =>

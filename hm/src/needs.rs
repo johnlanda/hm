@@ -264,7 +264,7 @@ pub fn work_remains(
             })
             .collect();
         let stack = stack.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        let ready = work::next_ready(plan, &rows, &[], *stack).key;
+        let ready = work::next_ready(plan_id, plan, &rows, &[], *stack).key;
         if ready.is_some_and(|k| rows.iter().any(|r| r.key == k && r.reason.is_none())) {
             return Ok(true);
         }

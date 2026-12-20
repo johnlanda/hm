@@ -1814,9 +1814,75 @@ pub fn stackable<'a>(needs: &[String], state: impl Fn(&str) -> Option<&'a str>) 
     matches!((unmerged.next(), unmerged.next()), (Some(n), None) if state(n) == Some("pr_open"))
 }
 
+/// A task whose change is not in its destination yet, with the paths it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub plan_id: String,
+    pub key: String,
+    /// The `parent_key` of its attempt.
+    pub parent: Option<String>,
+    pub paths: Vec<String>,
+}
+
+/// Why `task` of plan `plan_id` must wait for a holder: the first holder, in
+/// order, that is not the task itself nor a task of the same plan in `skip`,
+/// and whose paths overlap the task's.
+pub fn overlap_wait(
+    plan_id: &str,
+    task: &plan::Task,
+    holders: &[Holder],
+    skip: &[String],
+) -> Option<String> {
+    holders
+        .iter()
+        .filter(|h| h.plan_id != plan_id || (h.key != task.key && !skip.contains(&h.key)))
+        .find(|h| overlaps(&task.paths, &h.paths))
+        .map(|h| {
+            format!(
+                "waits for {}/{}, which changes the same paths",
+                h.plan_id, h.key
+            )
+        })
+}
+
+/// The tasks a stacked task may share paths with: its one unmerged need and
+/// the tasks below it, found by following `parent` within the plan. Empty
+/// when the task is not stacked.
+pub fn stack_skip<'a>(
+    plan_id: &str,
+    task: &plan::Task,
+    stack: bool,
+    state: impl Fn(&str) -> Option<&'a str> + Copy,
+    holders: &[Holder],
+) -> Vec<String> {
+    let mut skip = Vec::new();
+    if !(stack && stackable(&task.needs, state)) {
+        return skip;
+    }
+    let Some(need) = task.needs.iter().find(|n| state(n) != Some("merged")) else {
+        return skip;
+    };
+    let mut cur = Some(need.clone());
+    for _ in 0..=holders.len() {
+        let Some(key) = cur.take() else { break };
+        cur = holders
+            .iter()
+            .find(|h| h.plan_id == plan_id && h.key == key)
+            .and_then(|h| h.parent.clone());
+        skip.push(key);
+    }
+    skip
+}
+
 /// With `stack`, a task is also ready when every task it needs is `merged`
 /// but one, which is `pr_open` (rule S1).
-pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>], stack: bool) -> Ready {
+pub fn next_ready(
+    plan_id: &str,
+    plan: &Plan,
+    rows: &[TaskRow],
+    holders: &[Holder],
+    stack: bool,
+) -> Ready {
     let state = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.state.as_str());
     let mut chosen: Option<String> = None;
     let mut waiting = Vec::new();
@@ -1828,8 +1894,13 @@ pub fn next_ready(plan: &Plan, rows: &[TaskRow], open_paths: &[Vec<String>], sta
         let stacked = stack && stackable(&t.needs, state);
         let reason = if let Some(why) = blocked_by_needs(&t.needs, state).filter(|_| !stacked) {
             Some(why)
-        } else if open_paths.iter().any(|p| overlaps(&t.paths, p)) {
-            Some("its paths overlap an open attempt".to_string())
+        } else if let Some(why) = overlap_wait(
+            plan_id,
+            t,
+            holders,
+            &stack_skip(plan_id, t, stack, state, holders),
+        ) {
+            Some(why)
         } else {
             chosen
                 .as_ref()
@@ -1921,7 +1992,18 @@ mod tests {
         assert!(startable(None));
         assert!(startable(Some("ready, but a goes first")));
         assert!(!startable(Some("needs a, which is planned")));
-        assert!(!startable(Some("its paths overlap an open attempt")));
+        assert!(!startable(Some(
+            "waits for p2/o, which changes the same paths"
+        )));
+    }
+
+    fn hold(plan_id: &str, key: &str, parent: Option<&str>, paths: &[&str]) -> Holder {
+        Holder {
+            plan_id: plan_id.to_string(),
+            key: key.to_string(),
+            parent: parent.map(str::to_string),
+            paths: s(paths),
+        }
     }
 
     fn plan_of(spec: &[(&str, &[&str], &[&str])]) -> Plan {
@@ -2305,7 +2387,7 @@ mod tests {
         assert_eq!(state(&c, "a").0, "cancelled");
         assert_eq!(state(&c, "b"), ("planned".into(), None));
         let rows = task_rows(&c, "p3", &plan).unwrap();
-        let r = next_ready(&plan, &rows, &[], false);
+        let r = next_ready("p3", &plan, &rows, &[], false);
         assert_eq!(r.key, None);
         assert_eq!(
             r.waiting,
@@ -2460,20 +2542,22 @@ mod tests {
             row("d", "planned"),
             row("e", "planned"),
         ];
-        let r = next_ready(&plan, &rows, &[s(&["x"])], false);
+        let open = [hold("p1", "a", None, &["x"])];
+        let r = next_ready("p1", &plan, &rows, &open, false);
         assert_eq!(r.key.as_deref(), Some("c"));
         let why = |k: &str| r.waiting.iter().find(|w| w.0 == k).unwrap().1.clone();
         assert_eq!(why("b"), "needs a, which is running");
-        assert_eq!(why("d"), "its paths overlap an open attempt");
+        assert_eq!(why("d"), "waits for p1/a, which changes the same paths");
         assert_eq!(why("e"), "ready, but c goes first");
         assert_eq!(r.waiting.len(), 3);
         let rows = [row("a", "merged"), row("b", "planned")];
         assert_eq!(
-            next_ready(&plan, &rows, &[], false).key.as_deref(),
+            next_ready("p1", &plan, &rows, &[], false).key.as_deref(),
             Some("b")
         );
         let rows = [row("a", "planned")];
-        assert!(next_ready(&plan, &rows, &[s(&["x"])], false).key.is_none());
+        let other = [hold("p2", "o", None, &["x"])];
+        assert!(next_ready("p1", &plan, &rows, &other, false).key.is_none());
     }
 
     #[test]
@@ -2485,7 +2569,7 @@ mod tests {
         ]);
         let ready = |a: &str, c: &str, stack: bool| {
             let rows = [row("a", a), row("c", c), row("b", "planned")];
-            next_ready(&plan, &rows, &[], stack).key
+            next_ready("p1", &plan, &rows, &[], stack).key
         };
         assert_eq!(ready("pr_open", "merged", true).as_deref(), Some("b"));
         assert_eq!(ready("merged", "pr_open", true).as_deref(), Some("b"));
@@ -2495,15 +2579,90 @@ mod tests {
         }
         assert_eq!(ready("pr_open", "merged", false), None);
         let rows = [row("a", "pr_open"), row("c", "merged"), row("b", "planned")];
-        let r = next_ready(&plan, &rows, &[], false);
+        let r = next_ready("p1", &plan, &rows, &[], false);
         assert_eq!(r.waiting[0].1, "needs a, which is pr_open");
         let sole = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &["a"])]);
         let rows = [row("a", "pr_open"), row("b", "planned")];
         assert_eq!(
-            next_ready(&sole, &rows, &[], true).key.as_deref(),
+            next_ready("p1", &sole, &rows, &[], true).key.as_deref(),
             Some("b")
         );
-        assert_eq!(next_ready(&sole, &rows, &[], false).key, None);
+        assert_eq!(next_ready("p1", &sole, &rows, &[], false).key, None);
+    }
+
+    #[test]
+    fn a_planned_task_waits_for_an_overlapping_holder_of_any_plan() {
+        let plan = plan_of(&[("n", &["x/f"], &[])]);
+        let rows = [row("n", "planned")];
+        let exact = "waits for p2/o, which changes the same paths";
+        // A task needing nothing is held by an overlapping holder of another
+        // plan, and by a running one of its own.
+        let h = [hold("p2", "o", None, &["x"])];
+        let r = next_ready("p1", &plan, &rows, &h, false);
+        assert_eq!(r.waiting, vec![("n".to_string(), exact.to_string())]);
+        let own = [hold("p1", "o", None, &["x"])];
+        let r = next_ready("p1", &plan, &rows, &own, false);
+        assert_eq!(
+            r.waiting[0].1,
+            "waits for p1/o, which changes the same paths"
+        );
+        // A disjoint holder, and the task itself, do not hold it.
+        let r = next_ready("p1", &plan, &rows, &[hold("p2", "o", None, &["y"])], false);
+        assert_eq!(r.key.as_deref(), Some("n"));
+        let me = [hold("p1", "n", None, &["x"])];
+        assert_eq!(
+            next_ready("p1", &plan, &rows, &me, false).key.as_deref(),
+            Some("n")
+        );
+        // The first overlapping holder in order is named.
+        let two = [hold("p3", "q", None, &["x"]), hold("p2", "o", None, &["x"])];
+        let r = next_ready("p1", &plan, &rows, &two, false);
+        assert_eq!(
+            r.waiting[0].1,
+            "waits for p3/q, which changes the same paths"
+        );
+    }
+
+    #[test]
+    fn a_stacked_task_is_not_held_by_its_need_nor_the_tasks_below_it() {
+        let plan = plan_of(&[
+            ("a", &["x"], &[]),
+            ("b", &["x"], &["a"]),
+            ("c", &["x"], &["b"]),
+        ]);
+        let rows = [
+            row("a", "pr_open"),
+            row("b", "pr_open"),
+            row("c", "planned"),
+        ];
+        let chain = [
+            hold("p1", "a", None, &["x"]),
+            hold("p1", "b", Some("a"), &["x"]),
+        ];
+        assert_eq!(
+            next_ready("p1", &plan, &rows, &chain, true).key.as_deref(),
+            Some("c")
+        );
+        // Without stacking the need does not allow it, and an unrelated task
+        // of the same plan still holds.
+        let r = next_ready("p1", &plan, &rows, &chain, false);
+        assert_eq!(r.waiting[0].1, "needs b, which is pr_open");
+        let other = [hold("p1", "a", None, &["x"]), hold("p1", "z", None, &["x"])];
+        let rows = [row("a", "merged"), row("b", "pr_open"), row("c", "planned")];
+        let r = next_ready("p1", &plan, &rows, &other, true);
+        assert_eq!(
+            r.waiting[0].1,
+            "waits for p1/a, which changes the same paths"
+        );
+        // A cyclic parent chain ends.
+        let cyc = [
+            hold("p1", "b", Some("a"), &["x"]),
+            hold("p1", "a", Some("b"), &["x"]),
+        ];
+        assert_eq!(
+            next_ready("p1", &plan, &rows, &cyc, true).key.as_deref(),
+            Some("c")
+        );
     }
 
     #[test]

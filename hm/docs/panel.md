@@ -93,14 +93,16 @@ P7. **No lost wake-up.** `hm plan approve`, `hm continue` and `hm release`
 P8. **Exit status and report.** The final report lists each plan, then its
     tasks, as `hm queue` does, and names every halted plan with the
     reason. In repository mode it exits 0 only if no plan is halted and
-    the list of P10 has no line of kinds 1, 2, 3, 6 or 7 (a `conflict` or
-    `ready` line does not count); otherwise it
+    the list of P10 has no line of kinds 1, 2, 3, 6 or 7 (a `conflict`,
+    `ready` or `merge` line does not count); otherwise it
     exits nonzero, even if another plan finished. Without `--watch` it
     does for all plans what `hm work <plan>` does today for one: it
     supervises what it starts until nothing is running, and does not
     wait for merges. Starting it again resumes observation: a pull
     request that was reopened or merged meanwhile is recorded on the
-    next pass.
+    next pass. `hm work --watch` stays up while a pull request is open,
+    because `needs::work_remains` counts any `pr_open` task; a `merge`
+    line (P10) does not change that.
 
 P8a. **A held lock.** A supervisor that is about to exit records that it
     is leaving. From then on it does not count as serving the
@@ -142,6 +144,19 @@ P10. **Needs you.** A list at the top of everything waiting on the person,
         plan it again`. Its only action is Cancel, when the task lists it;
         there is no repair action;
      5. pull requests ready to merge, as one line per group (P11);
+     5a. (the `merge` kind, after `ready`) a plan with open pull requests
+        that only a merge can move on: one line per plan, `merge #194,
+        #195 of <plan>, in this order: 3 tasks wait` (`merge #195 of
+        <plan>: 1 task waits` for one). The plan is approved, loads and
+        is not finished; it has no open attempt and no task `running`,
+        `approved` or `pushing`; it has a `planned` task, and each
+        `planned` task has a wait and no stored reason. The list is the
+        plan's `pr_open` tasks with a URL, not conflicting and in no
+        ready group, in plan order with a task after the task it started
+        on, so a stack reads bottom first. The count is the plan's
+        `planned` tasks. The line does not say which merge lets which
+        task start; the wait line of each task says that. It has no
+        action;
      6. a plan that is halted. A plan never approved is listed as waiting
         for the person's approval, in a neutral colour; a plan changed
         since it was approved, or that no longer loads, is listed as
@@ -311,7 +326,9 @@ P21. `hm queue --json` gains, with its version raised:
        order, each entry with its identity, kind, text and the actions
        it offers; a `halted` entry also carries `halted` (`not
        approved`, `changed` or `does not load`), the same value as its
-       plan's `halted`; `ready`, the groups of P11 with their members
+       plan's `halted`; a `merge` entry also carries `pr_url`, the URL
+       of the first pull request of its list, and no other kind does;
+       `ready`, the groups of P11 with their members
        and lowest unmerged pull request;
      - per plan: its approval state as today plus why it is halted; when
        it was approved; `actions` (Approve, with the digest to pass

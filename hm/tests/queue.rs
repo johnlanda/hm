@@ -2277,3 +2277,228 @@ fn a_conflicting_pr_open_task_waits_on_a_person_and_is_not_ready() {
     assert!(text.lines().any(|l| l == format!("  {line}")), "{text}");
     assert!(!text.contains("ready to merge"), "{text}");
 }
+
+const U194: &str = "https://github.com/org/repo/pull/194";
+const U195: &str = "https://github.com/org/repo/pull/195";
+
+/// Plan `p1` of tasks `(key, needs, path)`, approved, with rows. `started`
+/// lists the tasks with a finished attempt, with the task each started on.
+fn merge_fx(stack: bool, tasks: &[(&str, &[&str], &str)], started: &[(&str, Option<&str>)]) -> Fx {
+    let fx = Fx::new();
+    if stack {
+        let cfg = fx.repo.join(".hm/config.yaml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(
+            &cfg,
+            text.replace("  max_tasks: 12\n", "  max_tasks: 12\n  stack: true\n"),
+        )
+        .unwrap();
+    }
+    let mut text = String::from("version: 1\ntasks:\n");
+    for (key, needs, path) in tasks {
+        text.push_str(&format!(
+            "  - key: {key}\n    title: Title of {key}\n    why: w\n    change: [c]\n    \
+             limits: [l]\n    done_when: [d]\n    paths: [{path}]\n    needs: [{}]\n",
+            needs.join(", ")
+        ));
+    }
+    let id = fx.import(&text);
+    fx.ok(&["plan", "approve", &id]);
+    let plan = plan::load_stored(&id, &fx.repo).unwrap();
+    work::ensure_tasks(&mut fx.db(), &id, &plan).unwrap();
+    let approval = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    for (key, parent) in started {
+        let task = plan.tasks.iter().find(|t| t.key == *key).unwrap();
+        work::record_attempt(
+            &mut fx.db(),
+            &NewAttempt {
+                plan_id: &id,
+                key,
+                approval_id: approval.id,
+                run_root: &fx.runs(),
+                start_commit: "abc",
+                task_text: &plan::render(task),
+                task_hash: &plan::task_hash(task).unwrap(),
+                config_text: "{}",
+                publish_json: "{}",
+                max_starts: 2,
+                parent_key: *parent,
+            },
+        )
+        .unwrap();
+        work::finish_attempt(
+            &mut fx.db(),
+            &format!("{id}-{key}-1"),
+            Outcome::Approved,
+            Some("abc"),
+            None,
+        )
+        .unwrap();
+    }
+    fx
+}
+
+/// The p55 shape: a at 194, b at 195 started on a, c planned after a on b's path.
+fn p55(stack: bool) -> Fx {
+    let fx = merge_fx(
+        stack,
+        &[("a", &[], "pa"), ("b", &[], "pb"), ("c", &["a"], "pb")],
+        &[("a", None), ("b", Some("a"))],
+    );
+    fx.set("p1", "a", "pr_open", None, Some(U194));
+    fx.set("p1", "b", "pr_open", None, Some(U195));
+    fx
+}
+
+fn merges(fx: &Fx) -> Vec<Value> {
+    queue_json(fx)["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == "merge")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_plan_waiting_only_on_merges_lists_its_open_pull_requests() {
+    let fx = p55(true);
+    let m = merges(&fx);
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0]["id"], "merge:p1");
+    assert_eq!(
+        m[0]["text"],
+        "merge #194, #195 of p1, in this order: 1 task waits"
+    );
+    assert_eq!(m[0]["plan"], "p1");
+    assert_eq!(m[0]["key"], Value::Null);
+    assert_eq!(m[0]["pr_url"], U194);
+    assert_eq!(m[0]["actions"], json!([]));
+    let text = fx.ok(&["queue"]);
+    assert!(text.starts_with("Needs you:\n"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l == "  merge #194, #195 of p1, in this order: 1 task waits"),
+        "{text}"
+    );
+    // Only `merge` entries carry pr_url.
+    assert!(
+        queue_json(&fx)["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["kind"] != "merge")
+            .all(|n| n.get("pr_url").is_none())
+    );
+}
+
+#[test]
+fn a_second_waiting_task_changes_the_count_not_the_entries() {
+    let fx = merge_fx(
+        true,
+        &[
+            ("a", &[], "pa"),
+            ("b", &[], "pb"),
+            ("c", &["a"], "pb"),
+            ("d", &["a"], "pb"),
+        ],
+        &[("a", None), ("b", Some("a"))],
+    );
+    fx.set("p1", "a", "pr_open", None, Some(U194));
+    fx.set("p1", "b", "pr_open", None, Some(U195));
+    let m = merges(&fx);
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        m[0]["text"],
+        "merge #194, #195 of p1, in this order: 2 tasks wait"
+    );
+}
+
+#[test]
+fn a_stack_lists_the_bottom_first_even_when_the_plan_lists_it_last() {
+    let fx = merge_fx(
+        true,
+        &[("a", &[], "pa"), ("b", &[], "pb"), ("c", &["b"], "pa")],
+        &[("b", None), ("a", Some("b"))],
+    );
+    fx.set("p1", "a", "pr_open", None, Some(U194));
+    fx.set("p1", "b", "pr_open", None, Some(U195));
+    let m = merges(&fx);
+    assert_eq!(m[0]["pr_url"], U195);
+    assert_eq!(
+        m[0]["text"],
+        "merge #195, #194 of p1, in this order: 1 task waits"
+    );
+}
+
+#[test]
+fn a_planned_task_that_can_start_gives_no_merge_entry() {
+    let fx = merge_fx(
+        true,
+        &[("a", &[], "pa"), ("b", &[], "pb"), ("c", &[], "pc")],
+        &[("a", None), ("b", Some("a"))],
+    );
+    fx.set("p1", "a", "pr_open", None, Some(U194));
+    fx.set("p1", "b", "pr_open", None, Some(U195));
+    assert!(merges(&fx).is_empty());
+}
+
+#[test]
+fn a_ready_group_is_not_listed_again_as_a_merge() {
+    let fx = merge_fx(false, &[("a", &[], "pa"), ("b", &[], "pa")], &[("a", None)]);
+    fx.set("p1", "a", "pr_open", None, Some(U194));
+    let v = queue_json(&fx);
+    assert_eq!(v["ready"].as_array().unwrap().len(), 1, "{v}");
+    assert!(merges(&fx).is_empty());
+    assert!(
+        v["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "ready:p1:a")
+    );
+}
+
+#[test]
+fn a_busy_plan_gives_no_merge_entry() {
+    let fx = p55(true);
+    assert_eq!(merges(&fx).len(), 1);
+    fx.set("p1", "c", "approved", None, None);
+    assert!(merges(&fx).is_empty());
+    fx.set("p1", "c", "planned", None, None);
+    // An open attempt of the plan.
+    fx.db()
+        .execute("UPDATE attempts SET outcome = NULL WHERE key = 'b'", [])
+        .unwrap();
+    assert!(merges(&fx).is_empty());
+}
+
+#[test]
+fn a_conflicting_pull_request_is_left_out_of_the_merge_list() {
+    let fx = p55(true);
+    fx.db()
+        .execute(
+            "UPDATE tasks SET conflict_base = 'main' WHERE key = 'a'",
+            [],
+        )
+        .unwrap();
+    let v = queue_json(&fx);
+    let ids: Vec<&str> = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"conflict:p1:a"), "{ids:?}");
+    let m = merges(&fx);
+    assert_eq!(m.len(), 1, "{ids:?}");
+    assert_eq!(m[0]["text"], "merge #195 of p1: 1 task waits");
+    assert_eq!(m[0]["pr_url"], U195);
+}
+
+#[test]
+fn a_plan_with_no_planned_task_gives_no_merge_entry() {
+    let fx = p55(true);
+    fx.set("p1", "c", "merged", None, None);
+    assert!(merges(&fx).is_empty());
+}

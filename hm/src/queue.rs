@@ -132,6 +132,8 @@ pub struct QueuedPlan {
     /// The groups of pull requests ready to merge; none for a plan that does
     /// not load or is finished.
     pub ready: Vec<crate::ready::ReadyGroup>,
+    /// Whether an attempt of the plan has no outcome yet.
+    pub open_attempt: bool,
 }
 
 /// The supervisor that holds `hm/work.lock`, from its record.
@@ -151,7 +153,8 @@ pub struct SupervisorInfo {
 pub struct Need {
     /// `<kind>:<plan>:<key>`, `halted:<plan>` or `cleanup:<thread>`.
     pub id: String,
-    /// `needs_person`, `publish`, `blocked`, `ready`, `halted` or `cleanup`.
+    /// `needs_person`, `publish`, `blocked`, `conflict`, `ready`, `merge`,
+    /// `halted` or `cleanup`.
     pub kind: &'static str,
     pub text: String,
     pub plan: String,
@@ -169,15 +172,18 @@ pub struct Need {
     /// For `halted`: the plan's standing, `not approved`, `changed` or
     /// `does not load`; the same as that plan's `halted`.
     pub halted: Option<&'static str>,
+    /// For `merge`: the pull request URL of the first task listed.
+    pub pr_url: Option<String>,
 }
 
 /// The order of the kinds in the list.
-const NEED_KINDS: [&str; 7] = [
+const NEED_KINDS: [&str; 8] = [
     "needs_person",
     "publish",
     "blocked",
     "conflict",
     "ready",
+    "merge",
     "halted",
     "cleanup",
 ];
@@ -883,6 +889,7 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                 } else {
                     None
                 },
+                pr_url: None,
                 key: if kind == "halted" { None } else { l.key },
                 thread: l.thread,
                 plan: l.plan_id,
@@ -920,6 +927,7 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                     abandon: None,
                     proposal: None,
                     halted: None,
+                    pr_url: None,
                 },
             ));
         }
@@ -947,12 +955,102 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
                     abandon: None,
                     proposal: None,
                     halted: None,
+                    pr_url: None,
                 },
             ));
+        }
+        if let Some((j, need)) = merge_need(p) {
+            let rank = NEED_KINDS.iter().position(|k| *k == "merge").unwrap_or(0);
+            out.push((rank, i, j, need));
         }
     }
     out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
     Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
+}
+
+/// The `merge` entry of plan `p`, with the position of its first task: the
+/// plan is idle with work left and only a merge can move it. Which merge lets
+/// which task start is not worked out here; each task's wait line says that.
+fn merge_need(p: &QueuedPlan) -> Option<(usize, Need)> {
+    let busy = |t: &QueuedTask| matches!(t.state.as_str(), "running" | "approved" | "pushing");
+    if p.approval != Approval::Approved
+        || p.load_error.is_some()
+        || p.finished
+        || p.open_attempt
+        || p.tasks.iter().any(busy)
+    {
+        return None;
+    }
+    let planned: Vec<&QueuedTask> = p.tasks.iter().filter(|t| t.state == "planned").collect();
+    if planned.is_empty()
+        || planned
+            .iter()
+            .any(|t| t.waits_on.is_none() || t.reason.is_some())
+    {
+        return None;
+    }
+    let grouped = |t: &QueuedTask| p.ready.iter().any(|g| g.members.contains(&t.key));
+    let open: Vec<(usize, &QueuedTask)> = p
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.state == "pr_open" && t.pr_url.is_some() && t.conflicts_with.is_none() && !grouped(t)
+        })
+        .collect();
+    // Plan order, each task right after the task its first attempt started on.
+    fn place<'a>(
+        open: &[(usize, &'a QueuedTask)],
+        parent: Option<&str>,
+        out: &mut Vec<(usize, &'a QueuedTask)>,
+    ) {
+        for &(j, t) in open {
+            let under = t
+                .parent
+                .as_deref()
+                .filter(|p| open.iter().any(|(_, o)| o.key == *p));
+            if under == parent && !out.iter().any(|(_, o)| o.key == t.key) {
+                out.push((j, t));
+                place(open, Some(&t.key), out);
+            }
+        }
+    }
+    let mut ordered = Vec::new();
+    place(&open, None, &mut ordered);
+    let (j, first) = *ordered.first()?;
+    let refs: Vec<String> = ordered
+        .iter()
+        .map(|(_, t)| crate::waits::pr_ref(t.pr_url.as_deref().unwrap_or_default()))
+        .collect();
+    let n = planned.len();
+    let text = format!(
+        "merge {} of {}{}: {n} {}",
+        refs.join(", "),
+        p.id,
+        if refs.len() > 1 {
+            ", in this order"
+        } else {
+            ""
+        },
+        if n == 1 { "task waits" } else { "tasks wait" },
+    );
+    Some((
+        j,
+        Need {
+            id: format!("merge:{}", p.id),
+            kind: "merge",
+            text,
+            plan: p.id.clone(),
+            key: None,
+            thread: None,
+            actions: Vec::new(),
+            run_dir: None,
+            abandon: None,
+            proposal: None,
+            halted: None,
+            pr_url: first.pr_url.clone(),
+        },
+    ))
 }
 
 /// Whether the run database in `dir` records a pull request for `thread`;
@@ -1414,6 +1512,10 @@ fn plans(
             review_dir,
             actions: if approve { vec!["approve"] } else { Vec::new() },
             ready,
+            open_attempt: snap
+                .attempts
+                .iter()
+                .any(|((pid, _), a)| *pid == id && a.iter().any(|a| a.outcome.is_none())),
             approval,
             load_error: loaded.err().map(|e| format!("{e:#}")),
             halted: if finished { None } else { standing },
@@ -1473,6 +1575,9 @@ pub fn to_json(q: &Queue) -> Value {
             }
             if n.kind == "halted" {
                 v["halted"] = json!(n.halted);
+            }
+            if n.kind == "merge" {
+                v["pr_url"] = json!(n.pr_url);
             }
             v
         }).collect::<Vec<_>>(),

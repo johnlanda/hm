@@ -104,8 +104,10 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
             })
             .collect()
     };
+    // In key order, as the supervisor reads its holders.
     let holders = |sim: &[Sim]| -> Vec<Holder> {
-        plan.tasks
+        let mut h: Vec<Holder> = plan
+            .tasks
             .iter()
             .zip(sim)
             .filter(|(_, s)| s.state == "pr_open")
@@ -115,7 +117,9 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
                 parent: s.parent.clone(),
                 paths: t.paths.clone(),
             })
-            .collect()
+            .collect();
+        h.sort_by(|a, b| a.key.cmp(&b.key));
+        h
     };
     let mut merges = 0;
     let mut pass = 0;
@@ -344,13 +348,13 @@ mod tests {
     #[test]
     fn a_task_names_every_holder_it_overlaps() {
         let p = plan_of(&[
-            ("a", &["x"], &[]),
-            ("b", &["y"], &[]),
+            ("z", &["x"], &[]),
+            ("a", &["y"], &[]),
             ("c", &["x", "y"], &[]),
         ]);
         let f = forecast("p", &p, false);
-        assert_eq!(f.tasks[2].on, ["a", "b"]);
-        assert_eq!(f.tasks[2].text, "starts after a, b are merged: same files");
+        assert_eq!(f.tasks[2].on, ["a", "z"]);
+        assert_eq!(f.tasks[2].text, "starts after a, z are merged: same files");
         assert_eq!(f.max_merges, 2);
     }
 

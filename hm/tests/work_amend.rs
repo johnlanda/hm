@@ -158,7 +158,7 @@ impl Fx {
         )
         .unwrap();
         assert_eq!(at.thread_id, "p1-a-1");
-        work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None).unwrap();
+        work::finish_attempt(&mut conn, &at.thread_id, work::Outcome::Stalled, None, None).unwrap();
         let tip = if branch == Branch::Built {
             let tip_tree = self.tree_with_tip_file(&tree);
             git(&self.repo, &["commit-tree", &tip_tree, "-p", &x, "-m", "y"])

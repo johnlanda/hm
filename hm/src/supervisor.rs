@@ -550,7 +550,7 @@ impl Supervisor {
             self.slots.remove(thread);
             return Ok(());
         }
-        if let Some((outcome, commit)) = read_outcome(&attempt)? {
+        if let Some((outcome, commit, held)) = read_outcome(&attempt)? {
             if let (Outcome::Approved, Some(c)) = (outcome, commit.as_deref()) {
                 let config = Config::parse(&attempt.config_text, "the recorded configuration")?;
                 let paths = protected::touched(&self.repo, &attempt.start_commit, c, &config.gate)?;
@@ -565,7 +565,8 @@ impl Supervisor {
                     return Ok(());
                 }
             }
-            work::finish_attempt(&mut self.conn, thread, outcome, commit.as_deref())?;
+            let (c, h) = (commit.as_deref(), held.as_deref());
+            work::finish_attempt(&mut self.conn, thread, outcome, c, h)?;
             self.drop_amend_ref(&attempt);
             eprintln!("hm work: {thread} is {}", outcome_name(outcome));
             self.slots.remove(thread);
@@ -2388,7 +2389,32 @@ fn outcome_name(o: Outcome) -> &'static str {
 
 /// The thread's outcome in its run database, if it has one. A missing folder,
 /// database or thread row has none; nothing is created.
-fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
+type OutcomeRead = (Outcome, Option<String>, Option<String>);
+
+/// The hold reason for an approved thread: the blocking outside issues of
+/// every round (a reviewer omits an issue it already filed from later
+/// verdicts), once per id.
+fn held_for(store: &Store, thread: &str) -> Result<Option<String>> {
+    use crate::model::Kind;
+    let mut bodies: Vec<_> = store.messages(thread)?;
+    bodies.retain(|m| m.kind == Kind::ReviewFeedback);
+    bodies.extend(
+        store
+            .outstanding(thread)?
+            .filter(|m| m.kind == Kind::Notice),
+    );
+    let mut seen = std::collections::HashSet::new();
+    let found: Vec<String> = bodies
+        .iter()
+        .filter_map(|m| serde_json::from_str::<crate::engine::Verdict>(&m.body).ok())
+        .flat_map(|v| v.issues)
+        .filter(|i| i.is_outside() && i.severity == "blocking" && seen.insert(i.id.clone()))
+        .map(|i| i.summary)
+        .collect();
+    Ok(crate::engine::held_reason(&found))
+}
+
+fn read_outcome(a: &Attempt) -> Result<Option<OutcomeRead>> {
     let db = a.run_dir.join("run.db");
     if !db.is_file() {
         return Ok(None);
@@ -2403,7 +2429,8 @@ fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
             let commit = thread
                 .approved_commit
                 .ok_or_else(|| anyhow!("{} is approved with no commit", a.thread_id))?;
-            Some((Outcome::Approved, Some(commit)))
+            let held = held_for(&store, &a.thread_id)?;
+            Some((Outcome::Approved, Some(commit), held))
         }
         Phase::Stalled => {
             let unsound = store.outstanding(&a.thread_id)?.is_some_and(|m| {
@@ -2415,7 +2442,7 @@ fn read_outcome(a: &Attempt) -> Result<Option<(Outcome, Option<String>)>> {
             } else {
                 Outcome::Stalled
             };
-            Some((outcome, None))
+            Some((outcome, None, None))
         }
         Phase::Open | Phase::Gating => None,
     })
@@ -2539,5 +2566,61 @@ mod tests {
         for bad in ["0", "-1", "x", ""] {
             assert!(poll_interval(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    fn verdict(task: bool, outside: Option<(&str, &str)>) -> String {
+        let mut issues = Vec::new();
+        if task {
+            issues.push(serde_json::json!({"id": "t", "severity": "blocking", "summary": "fix"}));
+        }
+        if let Some((sev, summary)) = outside {
+            issues.push(serde_json::json!(
+                {"id": "o", "severity": sev, "scope": "outside", "summary": summary}));
+        }
+        serde_json::json!({"commit": "c", "approach_sound": true, "issues": issues,
+            "summary": "s"})
+        .to_string()
+    }
+
+    fn held(name: &str, rounds: &[String], notice: &str) -> Option<String> {
+        let db = std::env::temp_dir().join(format!("hm-held-{}-{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let t = "INSERT INTO threads VALUES ('t', 'approved', 1, 0, 'x', NULL, 'b', 'r', 0, NULL,
+                 NULL, NULL, 'abc', 'r', 0, 5, 3, 3)";
+        c.execute(t, []).unwrap();
+        let m = "INSERT INTO messages (thread_id, kind, to_agent, reason, body, status, created_at)
+                 VALUES ('t', ?1, 'x', 'none', ?2, 'acked', 0)";
+        for r in rounds {
+            c.execute(m, ["review.feedback", r]).unwrap();
+        }
+        c.execute(m, ["notice", notice]).unwrap();
+        c.execute("UPDATE threads SET outstanding = last_insert_rowid()", [])
+            .unwrap();
+        let out = held_for(&store, "t").unwrap();
+        let _ = std::fs::remove_file(&db);
+        out.map(|r| r.rsplit("cancel: ").next().unwrap().to_string())
+    }
+
+    #[test]
+    fn an_outside_blocking_issue_of_any_round_holds_the_approval() {
+        let clean = verdict(false, None);
+        let out = |sev, s| verdict(true, Some((sev, s)));
+        let some = |s: &str| Some(s.to_string());
+        // 1: filed in round 1, omitted from the approving round 2.
+        let r1 = [out("blocking", "bad\nthing")];
+        assert_eq!(held("one", &r1, &clean), some("bad thing"));
+        // 2: minor outside issues do not hold.
+        assert_eq!(held("two", &[out("minor", "meh")], &clean), None);
+        // 3: minor in round 1, blocking in round 2, approval in round 3.
+        let rounds = [out("minor", "first"), out("blocking", "second")];
+        assert_eq!(held("three", &rounds, &clean), some("second"));
+        // 5: only in the approving notice.
+        let n = verdict(false, Some(("blocking", "late")));
+        assert_eq!(held("five", &[], &n), some("late"));
+        // 4: the same id in two rounds is listed once, with the first summary.
+        let rounds = [out("blocking", "one"), out("blocking", "two")];
+        assert_eq!(held("four", &rounds, &clean), some("one"));
     }
 }

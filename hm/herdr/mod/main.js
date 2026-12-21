@@ -52,22 +52,48 @@ function terminalPane(folder) {
 // Splits a pane below `pane` and names it, so panes that scroll stay tellable apart.
 // run() returns nothing and panes() does not list the new pane until later, so the
 // name is given on a following poll, to the unnamed pane that was not there before.
+// The waiting names are kept in Herdr's shared store, not in this module: the
+// panel's script does not keep its variables across the change of panes.
 // shortcut: two panes opened within one poll can swap names; needs pane.split to
 // return the pane's id to fix.
-const unnamed = []; // { before: Set of pane ids, name, tries }
+const UNNAMED_KEY = "hm.unnamed-panes"; // JSON: [{ before: [pane ids], name, until: ms }]
+const NAME_WINDOW_MS = 15000;
+
+function unnamedPanes() {
+  try {
+    const v = JSON.parse(shared(UNNAMED_KEY) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
 function openPane(name, pane, argv) {
-  unnamed.push({ before: new Set(panes().map((p) => p.pane)), name, tries: 0 });
+  const waiting = unnamedPanes();
+  waiting.push({ before: panes().map((p) => p.pane), name, until: Date.now() + NAME_WINDOW_MS });
+  setShared(UNNAMED_KEY, JSON.stringify(waiting));
   run("pane.split", { direction: "down", pane, argv });
 }
 
 function nameOpenedPanes() {
-  for (let i = 0; i < unnamed.length; ) {
-    const u = unnamed[i];
-    const made = panes().find((p) => !u.before.has(p.pane) && p.terminal && !p.name);
-    if (made) run("pane.rename", { pane: made.pane, name: u.name });
-    if (made || ++u.tries > 5) unnamed.splice(i, 1);
-    else i += 1;
-  }
+  const waiting = unnamedPanes();
+  if (waiting.length === 0) return;
+  const all = panes();
+  const left = waiting.filter((u) => {
+    const made = all.find((p) => !u.before.includes(p.pane) && p.terminal && !p.name);
+    if (made) {
+      run("pane.rename", { pane: made.pane, name: u.name });
+      made.name = u.name; // so a second waiting name does not take the same pane
+    }
+    return !made && Date.now() < u.until;
+  });
+  setShared(UNNAMED_KEY, JSON.stringify(left));
+}
+
+// `hm peek --follow` exits when its thread or run has ended, and a pane closes
+// with its program. This keeps the pane, and what peek printed, until Enter.
+function peekArgv(dir) {
+  return ["sh", "-c", '"$0" peek --run-dir "$1" --follow; printf "\\n[ended: press Enter to close this pane] "; read _', program, dir];
 }
 
 // Splits a pane running the supervisor for the whole repository.
@@ -317,7 +343,7 @@ export default class Hm extends View {
     if (k.state === "running" && k.run_dir)
       buttons.push(this.button(t, `log-${id}`, "Log", () => openPane(`log: ${plan.id} ${k.key}`, terminalPane(this.folder), ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`])));
     if (k.run_dir)
-      buttons.push(this.button(t, `peek-${id}`, "Peek", () => openPane(`peek: ${plan.id} ${k.key}`, terminalPane(this.folder), [program, "peek", "--run-dir", k.run_dir, "--follow"])));
+      buttons.push(this.button(t, `peek-${id}`, "Peek", () => openPane(`peek: ${plan.id} ${k.key}`, terminalPane(this.folder), peekArgv(k.run_dir))));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
     for (const a of ["cancel", "stop", "continue"])
       if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));
@@ -358,7 +384,7 @@ export default class Hm extends View {
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
     if (typeof plan.review_dir === "string" && plan.review_dir !== "")
-      head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => openPane(`peek: review of ${plan.id}`, terminalPane(this.folder), [program, "peek", "--run-dir", plan.review_dir, "--follow"])));
+      head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => openPane(`peek: review of ${plan.id}`, terminalPane(this.folder), peekArgv(plan.review_dir))));
     if ((plan.actions ?? []).includes("approve")) {
       if (plan.review?.state === "running") head.child(this.disabledButton(t, `approve-${plan.id}`, "Review running"));
       else head.child(this.button(t, `approve-${plan.id}`, needsAnyway(plan.review) ? "Approve anyway…" : "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
@@ -375,7 +401,7 @@ export default class Hm extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(goal))
         .child(div().flex_none().text_size(12).text_color(r.state === "failed" ? t.blocked : r.state === "running" ? t.working : t.muted).child(right))
         .when(typeof r.run_dir === "string" && r.run_dir !== "", (el) => el.child(this.button(t, `planning-peek-${r.id}`, "Peek",
-          () => openPane(`peek: planner ${String(goal).slice(0, 40)}`, terminalPane(this.folder), [program, "peek", "--run-dir", r.run_dir, "--follow"]))))
+          () => openPane(`peek: planner ${String(goal).slice(0, 40)}`, terminalPane(this.folder), peekArgv(r.run_dir)))))
         .when((r.actions ?? []).includes("dismiss"), (el) => el.child(this.button(t, `planning-details-${r.id}`, "Details…",
           () => this.dialogFor("planning", { run: r.id, state: r.state, questions: r.questions ?? [], reason: r.reason ?? null, goal_text: r.goal_text ?? "" }, [620, 460]))));
     });

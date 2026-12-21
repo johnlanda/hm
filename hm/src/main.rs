@@ -121,6 +121,11 @@ USAGE
       blocking issues of each review round. --run-root is where to look for
       a run folder that is no longer where the attempt recorded it. --json
       prints one JSON object instead.
+  hm stats [--repo <path>] [--plan <id>] [--json]
+      Show outcome figures per plan and task from the work database and the
+      run databases of its attempts: tasks by state, attempts, first-round
+      approvals, review rounds, blocking findings and actions. Reads only.
+      --json prints one JSON object instead.
   hm cancel <plan id> <key> [--repo <path>]
       Cancel a task; the planned tasks that need it stay planned, and hm
       queue shows what they wait on.
@@ -674,6 +679,29 @@ fn real_main() -> Result<ExitCode> {
             println!("{}", hm::queue::to_json(&queue));
         } else {
             print!("{}", hm::queue::to_text(&queue));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "stats" {
+        let mut json = false;
+        let rest: Vec<OsString> = args
+            .filter(|a| {
+                let is_json = a == "--json";
+                json |= is_json;
+                !is_json
+            })
+            .collect();
+        let (opts, raw) = parse_os_options(rest.into_iter())?;
+        require_utf8(&raw, &["repo"])?;
+        if let Some(name) = opts.keys().find(|n| !matches!(n.as_str(), "repo" | "plan")) {
+            bail!("--{name} is not an option of `hm stats`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let stats = hm::stats::gather(&repo, raw.get("plan").and_then(|s| s.to_str()))?;
+        if json {
+            println!("{}", hm::stats::to_json(&stats));
+        } else {
+            print!("{}", hm::stats::to_text(&stats));
         }
         return Ok(ExitCode::SUCCESS);
     }

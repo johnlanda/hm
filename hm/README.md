@@ -345,6 +345,7 @@ The state is `working` for each step line (msg is its text), `done` with `approv
 | `src/work.rs` | Tasks and attempts in `hm/work.db`: the transitions and the `next_ready` rule. |
 | `src/supervisor.rs` | `hm work`: the lock, reconcile, dispatch, children and waiting. |
 | `src/queue.rs` | `hm queue`, `hm cancel` and `hm plan render`: a read-only view of the work database. |
+| `src/stats.rs` | `hm stats`: outcome figures per plan and task, read only. |
 | `src/clean.rs` | `hm clean`: remove a merged thread's worktree and branches. |
 | `src/pr.rs` | `hm pr`: the pull request title and body, the push and `gh`. |
 | `src/herdr.rs` | Reports a thread's progress to a Herdr pane. |
@@ -369,6 +370,7 @@ cargo test
 - `tests/work.rs`: `hm work` with scripted agents and a local bare remote: the parallel limit, overlapping paths, the lock, a refused plan, a stall, a killed supervisor, and attempts started again.
 - `tests/work_observe.rs`: `hm work` observing pull requests with a fake `gh`, with `hm pr` and `hm clean` run by hand between runs.
 - `tests/queue.rs`: `hm queue`, `hm cancel` and `hm plan render` on a work database with a task in each state.
+- `tests/stats.rs`: `hm stats` on work and run databases built with SQL.
 - `tests/engine.rs`: the engine against a real Git repository with scripted agents, including restarts mid-thread.
 
 ## Issue scope and severity

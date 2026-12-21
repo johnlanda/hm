@@ -42,6 +42,7 @@ pub mod queue;
 pub mod ready;
 pub mod session;
 pub mod session_install;
+pub mod stats;
 pub mod steps;
 pub mod store;
 pub mod supervisor;

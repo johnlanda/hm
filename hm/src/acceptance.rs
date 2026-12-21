@@ -231,6 +231,63 @@ impl Lock {
     }
 }
 
+/// The state of the acceptance of a stored plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    None,
+    Running,
+    /// A readable record; either step may have not run.
+    Done(Record),
+    DidNotRun(String),
+}
+
+/// Whether a run holds the lock.
+fn running(plan_dir: &Path) -> Result<bool> {
+    let path = plan_dir.join("acceptance.lock");
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+/// The stored record, if any. Reads only.
+pub fn read_record(plan_dir: &Path) -> Result<Option<Record>> {
+    let path = plan_dir.join("acceptance.json");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
+/// The state of the acceptance in a stored plan folder. Reads only.
+pub fn status(plan_dir: &Path) -> Status {
+    match running(plan_dir) {
+        Ok(true) => return Status::Running,
+        Err(_) => return Status::DidNotRun("the acceptance lock cannot be read".into()),
+        Ok(false) => {}
+    }
+    match read_record(plan_dir) {
+        Err(_) => Status::DidNotRun("the acceptance record cannot be read".into()),
+        Ok(Some(r)) => Status::Done(r),
+        Ok(None) if plan_dir.join("acceptance.lock").exists() => {
+            Status::DidNotRun("the acceptance ended without a record".into())
+        }
+        Ok(None) => Status::None,
+    }
+}
+
 /// One task as the reviewer is told of it.
 struct TaskInfo {
     key: String,

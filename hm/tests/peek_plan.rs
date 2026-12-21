@@ -330,6 +330,94 @@ fn a_relative_dot_names_the_folder() {
     assert!(out.starts_with("plan review p7\n"), "{out}");
 }
 
+fn write_acceptance(dir: &Path, review: serde_json::Value, gate: serde_json::Value) {
+    let rec = json!({"version": 1, "plan": "p7", "commit": "abc", "branch": "main",
+                     "started_at": 3600, "finished_at": 3700, "gate": gate, "review": review});
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+}
+
+#[test]
+fn an_acceptance_record_is_shown_as_the_acceptance_not_the_plan_review() {
+    let root = TempDir::new("peek-plan-acceptance");
+    let (dir, _) = stored(&root);
+    std::fs::write(
+        dir.join("acceptance.events.jsonl"),
+        "{\"type\":\"hm.acceptance\",\"started_at\":3600}\n",
+    )
+    .unwrap();
+    let review = json!({"state": "done", "summary": "s", "parts": [
+        {"part": "a", "verdict": "met", "evidence": "e"},
+        {"part": "b", "verdict": "missing", "evidence": "e"}]});
+    write_acceptance(
+        &dir,
+        review,
+        json!({"state": "failed", "duration_ms": 1, "tail": "t"}),
+    );
+    let before = snapshot(&dir);
+    let (code, out, err) = peek(&dir, false);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "acceptance review p7\nstarted 1970-01-01 01:00:00Z\n\n\
+         ended: 1 met, 0 partly, 1 missing; gate failed\n"
+    );
+    assert_eq!(snapshot(&dir), before);
+    // The review did not run.
+    let review = json!({"state": "did not run", "reason": "no\ncodex"});
+    write_acceptance(&dir, review, json!({"state": "passed", "duration_ms": 1}));
+    let (_, out, _) = peek(&dir, false);
+    assert!(
+        out.ends_with("\n\nended: review did not run: no codex; gate passed\n"),
+        "{out}"
+    );
+    // --follow ends at once on an ended acceptance.
+    let (code, followed, _) = peek(&dir, true);
+    assert_eq!(code, 0);
+    assert_eq!(followed, out);
+}
+
+#[test]
+fn a_held_lock_is_running_and_an_unheld_one_without_a_record_did_not_run() {
+    let root = TempDir::new("peek-plan-acceptance-lock");
+    let (dir, _) = stored(&root);
+    let lock = std::fs::File::create(dir.join("acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    let (_, out, _) = peek(&dir, false);
+    assert!(
+        out.starts_with("acceptance review p7\nstarted unknown\n\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("now: acceptance running\n"), "{out}");
+    drop(lock);
+    let out = peek_ending(&dir, "ended:");
+    assert!(
+        out.ends_with("ended: did not run: the acceptance ended without a record\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_later_run_that_left_no_result_is_named_beside_the_earlier_record() {
+    let root = TempDir::new("peek-plan-acceptance-later");
+    let (dir, _) = stored(&root);
+    let review = json!({"state": "done", "summary": "s", "parts": [
+        {"part": "a", "verdict": "partly", "evidence": "e"}]});
+    write_acceptance(&dir, review, json!({"state": "passed", "duration_ms": 1}));
+    std::fs::write(dir.join("acceptance.lock"), "").unwrap();
+    std::fs::write(
+        dir.join("acceptance.events.jsonl"),
+        "{\"type\":\"hm.acceptance\",\"started_at\":7200}\n",
+    )
+    .unwrap();
+    let (_, out, _) = peek(&dir, false);
+    assert_eq!(
+        out,
+        "acceptance review p7\nstarted 1970-01-01 01:00:00Z\n\n\
+         ended: 0 met, 1 partly, 0 missing; gate passed\n\
+         a later run started 1970-01-01 02:00:00Z and ended without a result\n"
+    );
+}
+
 #[test]
 fn a_first_line_of_another_type_gives_started_unknown() {
     let root = TempDir::new("peek-plan-type");

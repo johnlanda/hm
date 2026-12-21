@@ -73,7 +73,9 @@ pub(crate) struct Parts {
 /// The parts of whatever kind of folder `run_dir` is: a plan review, a
 /// planner run or a thread.
 fn read_parts(run_dir: &Path) -> Result<Parts> {
-    if crate::peek_plan::is_review(run_dir) {
+    if crate::peek_plan::is_acceptance(run_dir) {
+        crate::peek_plan::acceptance(run_dir)
+    } else if crate::peek_plan::is_review(run_dir) {
         crate::peek_plan::review(run_dir)
     } else if crate::peek_plan::is_planner_run(run_dir) {
         crate::peek_plan::planner_run(run_dir)

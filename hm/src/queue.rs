@@ -137,6 +137,18 @@ pub struct QueuedPlan {
     pub ready: Vec<crate::ready::ReadyGroup>,
     /// Whether an attempt of the plan has no outcome yet.
     pub open_attempt: bool,
+    /// For a finished plan: its acceptance, when it is running or has a
+    /// record.
+    pub acceptance: Option<QueuedAcceptance>,
+}
+
+/// The acceptance of a finished plan and the stored folder that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedAcceptance {
+    /// The stored plan's folder, absolute.
+    pub dir: String,
+    /// Never `Status::None`.
+    pub status: crate::acceptance::Status,
 }
 
 /// The supervisor that holds `hm/work.lock`, from its record.
@@ -180,7 +192,7 @@ pub struct Need {
 }
 
 /// The order of the kinds in the list.
-const NEED_KINDS: [&str; 8] = [
+const NEED_KINDS: [&str; 9] = [
     "needs_person",
     "publish",
     "blocked",
@@ -189,6 +201,7 @@ const NEED_KINDS: [&str; 8] = [
     "merge",
     "halted",
     "cleanup",
+    "gate_fails",
 ];
 
 /// What `hm queue` shows: the plans and the facts about the supervisor.
@@ -679,7 +692,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
         None
     };
     let plans = plans(repo, run_root, conn.as_ref())?;
-    let needs_you = needs_you(repo, conn.as_ref(), &plans)?;
+    let needs_you = needs_you(repo, &common, conn.as_ref(), &plans)?;
     drop(conn);
     let supervisor = supervisor_of(&dir)?;
     let supervisor_waiting = lock_held(&dir.join("work.wait.lock"));
@@ -704,7 +717,12 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
 /// plans as `plans` read them, and the ready groups, by kind, then plan, then
 /// the plan's task order. Reads only. A database from before the task tables
 /// has no rows, so the lines come from an empty one.
-fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Result<Vec<Need>> {
+fn needs_you(
+    repo: &Path,
+    common: &Path,
+    db: Option<&Connection>,
+    plans: &[QueuedPlan],
+) -> Result<Vec<Need>> {
     let complete = match db {
         Some(c) => {
             c.query_row(
@@ -967,8 +985,59 @@ fn needs_you(repo: &Path, db: Option<&Connection>, plans: &[QueuedPlan]) -> Resu
             out.push((rank, i, j, need));
         }
     }
+    if let Some(backlog) = open_backlog(common) {
+        for (i, p) in plans.iter().enumerate() {
+            if let Some(need) = gate_need(&backlog, &p.id) {
+                let rank = NEED_KINDS
+                    .iter()
+                    .position(|k| *k == "gate_fails")
+                    .unwrap_or(0);
+                out.push((rank, i, usize::MAX, need));
+            }
+        }
+    }
     out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
     Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
+}
+
+/// The backlog read without writing; None when there is none or it cannot be
+/// read.
+fn open_backlog(common: &Path) -> Option<Connection> {
+    let db = common.join("hm").join("backlog.db");
+    db.is_file().then(|| open_run_db(&db).ok()).flatten()
+}
+
+/// The `gate_fails` entry of plan `plan`: the backlog holds an open entry
+/// filed by its acceptance for a failed gate. The branch is read from the
+/// entry's title.
+fn gate_need(backlog: &Connection, plan: &str) -> Option<Need> {
+    let (id, title): (i64, String) = backlog
+        .query_row(
+            "SELECT id, title FROM entries
+             WHERE status = 'open' AND source_run = ?1 AND source_key = 'gate'
+             ORDER BY id LIMIT 1",
+            [format!("acceptance:{plan}")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let branch = title
+        .strip_prefix("the gate fails on ")
+        .and_then(|t| t.strip_suffix(&format!(" after {plan}")))
+        .unwrap_or("the destination");
+    Some(Need {
+        id: format!("gate_fails:{plan}"),
+        kind: "gate_fails",
+        text: format!("the gate fails on {branch} after {plan}: see backlog {id}"),
+        plan: plan.to_string(),
+        key: None,
+        thread: None,
+        actions: Vec::new(),
+        run_dir: None,
+        abandon: None,
+        proposal: None,
+        halted: None,
+        pr_url: None,
+    })
 }
 
 /// The `merge` entry of plan `p`, with the position of its first task: the
@@ -1520,7 +1589,21 @@ fn plans(
         let review_dir = (!finished && loaded.is_ok())
             .then(|| review_dir(repo, &id))
             .flatten();
+        let acceptance = finished
+            .then(|| {
+                use crate::acceptance::{Status, status};
+                let dir = common.join("hm").join("plans").join(&id);
+                match status(&dir) {
+                    Status::None => None,
+                    status => Some(QueuedAcceptance {
+                        dir: abs_string(&dir)?,
+                        status,
+                    }),
+                }
+            })
+            .flatten();
         out.push(QueuedPlan {
+            acceptance,
             review,
             review_dir,
             actions: if approve { vec!["approve"] } else { Vec::new() },
@@ -1615,8 +1698,70 @@ pub fn to_json(q: &Queue) -> Value {
                 }
             }),
             "tasks": p.tasks.iter().map(task_json).collect::<Vec<_>>(),
+            "acceptance": acceptance_json(p.acceptance.as_ref()),
         })).collect::<Vec<_>>(),
     })
+}
+
+fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
+    use crate::acceptance::{ReviewResult, Status, Verdict};
+    let Some(QueuedAcceptance { dir, status }) = a else {
+        return Value::Null;
+    };
+    match status {
+        Status::None => Value::Null,
+        Status::Running => json!({"state": "running", "dir": dir}),
+        Status::DidNotRun(reason) => {
+            json!({"state": "did not run", "reason": reason, "dir": dir, "gate": null})
+        }
+        Status::Done(r) => match &r.review {
+            ReviewResult::DidNotRun { reason } => {
+                json!({"state": "did not run", "reason": reason, "dir": dir, "gate": r.gate})
+            }
+            ReviewResult::Done { summary, parts } => {
+                let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
+                json!({
+                    "state": "done",
+                    "dir": dir,
+                    "commit": r.commit,
+                    "branch": r.branch,
+                    "summary": summary,
+                    "met": count(Verdict::Met),
+                    "partly": count(Verdict::Partly),
+                    "missing": count(Verdict::Missing),
+                    "parts": parts,
+                    "gate": r.gate,
+                })
+            }
+        },
+    }
+}
+
+/// The text added to a finished plan's line.
+fn acceptance_text(a: Option<&QueuedAcceptance>) -> String {
+    use crate::acceptance::{GateResult, ReviewResult, Status, Verdict};
+    match a.map(|a| &a.status) {
+        None | Some(Status::None) => String::new(),
+        Some(Status::Running) => "  acceptance running".into(),
+        Some(Status::DidNotRun(_)) => "  acceptance did not run".into(),
+        Some(Status::Done(r)) => match &r.review {
+            ReviewResult::DidNotRun { .. } => "  acceptance did not run".into(),
+            ReviewResult::Done { parts, .. } => {
+                let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
+                let gate = match r.gate {
+                    GateResult::Passed { .. } => "gate passed",
+                    GateResult::Failed { .. } => "gate failed",
+                    GateResult::DidNotRun { .. } => "gate did not run",
+                };
+                format!(
+                    "  acceptance: {} met, {} partly, {} missing; {gate}",
+                    count(Verdict::Met),
+                    count(Verdict::Partly),
+                    count(Verdict::Missing)
+                )
+            }
+        },
+    }
 }
 
 fn proposal_json(p: Option<&proposal::State>) -> Value {
@@ -1727,10 +1872,11 @@ pub fn to_text(q: &Queue) -> String {
         // A plan that does not load says why, and nothing about approval.
         match &p.load_error {
             Some(e) => out.push_str(&format!(
-                "{}  {}the plan does not load: {}\n",
+                "{}  {}the plan does not load: {}{}\n",
                 p.id,
                 if p.finished { "finished  " } else { "" },
-                crate::notes::one_line(e)
+                crate::notes::one_line(e),
+                acceptance_text(p.acceptance.as_ref())
             )),
             None => {
                 let review = match &p.review {
@@ -1745,7 +1891,8 @@ pub fn to_text(q: &Queue) -> String {
                         _ => format!("  review: {findings} findings, none blocking"),
                     },
                 };
-                out.push_str(&format!("{}  {fact}{review}\n", p.id))
+                let acceptance = acceptance_text(p.acceptance.as_ref());
+                out.push_str(&format!("{}  {fact}{review}{acceptance}\n", p.id))
             }
         }
         for t in &p.tasks {

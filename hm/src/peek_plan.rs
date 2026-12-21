@@ -16,6 +16,83 @@ pub(crate) fn is_review(dir: &Path) -> bool {
     dir.join("plan.yaml").is_file()
 }
 
+/// A stored plan folder with an acceptance record or lock.
+pub(crate) fn is_acceptance(dir: &Path) -> bool {
+    is_review(dir) && (dir.join("acceptance.json").exists() || dir.join("acceptance.lock").exists())
+}
+
+/// The acceptance of a stored plan, shown as the review is.
+pub(crate) fn acceptance(dir: &Path) -> Result<Parts> {
+    use crate::acceptance::{GateResult, ReviewResult, Status, Verdict};
+    let file = dir.join("acceptance.events.jsonl");
+    let events = std::fs::read(&file).ok();
+    let events_start = events
+        .as_deref()
+        .and_then(|b| b.split(|c| *c == b'\n').next())
+        .and_then(|l| serde_json::from_slice::<Value>(l).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("hm.acceptance"))
+        .and_then(|v| v.get("started_at")?.as_i64());
+    let status = crate::acceptance::status(dir);
+    let mut started = events_start;
+    let mut state = match &status {
+        Status::Running => "now: acceptance running".to_string(),
+        Status::DidNotRun(reason) => format!("ended: did not run: {}", one_line(reason)),
+        Status::None => "ended: not run".to_string(),
+        Status::Done(r) => {
+            let gate = match r.gate {
+                GateResult::Passed { .. } => "passed",
+                GateResult::Failed { .. } => "failed",
+                GateResult::DidNotRun { .. } => "did not run",
+            };
+            let mut state = match &r.review {
+                ReviewResult::Done { parts, .. } => {
+                    let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
+                    format!(
+                        "ended: {} met, {} partly, {} missing; gate {gate}",
+                        count(Verdict::Met),
+                        count(Verdict::Partly),
+                        count(Verdict::Missing)
+                    )
+                }
+                ReviewResult::DidNotRun { reason } => {
+                    format!(
+                        "ended: review did not run: {}; gate {gate}",
+                        one_line(reason)
+                    )
+                }
+            };
+            // A later run that was interrupted left its events file and kept
+            // this record.
+            let ended = i64::try_from(r.finished_at).unwrap_or(i64::MAX);
+            match events_start {
+                Some(later) if later > ended => {
+                    state.push_str(&format!(
+                        "\na later run started {} and ended without a result",
+                        format_time(later)
+                    ));
+                    started = i64::try_from(r.started_at).ok();
+                }
+                None => started = i64::try_from(r.started_at).ok(),
+                _ => {}
+            }
+            state
+        }
+    };
+    state.push('\n');
+    let id = plan_run::folder_name(dir).unwrap_or_default();
+    Ok(Parts {
+        heading: format!(
+            "acceptance review {}\nstarted {}\n\n",
+            esc(&id),
+            started.map_or_else(|| "unknown".to_string(), format_time)
+        ),
+        blocks: Vec::new(),
+        state,
+        steps: events.map(|b| steps::steps(&b, None)),
+        steps_file: Some(file),
+    })
+}
+
 /// A planner run folder: a folder named like a run id, with its goal.
 pub(crate) fn is_planner_run(dir: &Path) -> bool {
     plan_run::folder_name(dir).is_some_and(|n| plan_run::is_run_id(&n))

@@ -4,6 +4,7 @@
 //! durable approval or a stall. The protocol is specified and model-checked
 //! in `spec/hm_v2.qnt`.
 
+pub mod acceptance;
 pub mod agents;
 pub mod amend;
 pub mod amend_approve;

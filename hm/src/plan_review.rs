@@ -483,7 +483,7 @@ pub fn write_record(plan_dir: &Path, r: &Record) -> Result<()> {
 }
 
 /// A JSON value that refuses an object with a repeated member.
-struct Strict(Value);
+pub(crate) struct Strict(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

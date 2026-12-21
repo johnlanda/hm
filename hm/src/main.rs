@@ -81,6 +81,14 @@ USAGE
       Run a read-only Codex reviewer on stored plan <id> and store its findings
       in the plan's folder, one record per plan and goal. Advisory: approve is
       not affected. Exits 0 when the review completed, 1 when it did not run.
+  hm plan acceptance <id> [--repo <path>] [--run-root <dir>]
+      For a finished plan with a merged task and a stored goal: fetch the
+      destination commit of the newest attempt's approval, run the gate on it
+      and have a read-only Codex check whether the merged work did what the
+      goal asked. Stores acceptance.json in the plan's folder and prints the
+      gate, the review and a verdict per part of the goal. Changes nothing
+      else. Exits 0 when the review is done, 1 when it did not run; a plan
+      that is not finished, or is running an acceptance, is refused.
   hm plan dismiss <run id> [--repo <path>]
       Remove an ended planner run (questions or a failure) from the planning
       list of `hm queue`. Refused for a run in progress; running it twice is
@@ -558,7 +566,7 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(code));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review|dismiss <id>, \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review|acceptance|dismiss <id>, \
              hm plan amend <id> <key> or hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -568,7 +576,14 @@ fn real_main() -> Result<ExitCode> {
         let sub = sub.as_str();
         if !matches!(
             sub,
-            "check" | "import" | "approve" | "preview" | "render" | "review" | "dismiss"
+            "check"
+                | "import"
+                | "approve"
+                | "preview"
+                | "render"
+                | "review"
+                | "dismiss"
+                | "acceptance"
         ) {
             bail!(PLAN_USAGE);
         }
@@ -583,7 +598,7 @@ fn real_main() -> Result<ExitCode> {
         };
         let (opts, raw) = parse_os_options(args)?;
         require_utf8(&raw, &["repo", "run-root", "expect-repo"])?;
-        let allowed: &[&str] = if sub == "render" {
+        let allowed: &[&str] = if sub == "render" || sub == "acceptance" {
             &["repo", "run-root"]
         } else if sub == "approve" {
             &[
@@ -611,6 +626,18 @@ fn real_main() -> Result<ExitCode> {
             hm::plan_run::dismiss(&hm::supervisor::default_run_root(&repo)?, id)?;
             println!("dismissed {id}");
             return Ok(ExitCode::SUCCESS);
+        }
+        if sub == "acceptance" {
+            let id = file
+                .to_str()
+                .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+            let run_root = raw.get("run-root").map(PathBuf::from);
+            let record = hm::acceptance::run(&repo, id, None, run_root.as_deref())?;
+            print!("{}", hm::acceptance::describe(&record));
+            return Ok(match record.review {
+                hm::acceptance::ReviewResult::Done { .. } => ExitCode::SUCCESS,
+                hm::acceptance::ReviewResult::DidNotRun { .. } => ExitCode::FAILURE,
+            });
         }
         if sub == "review" {
             let id = file

@@ -348,6 +348,7 @@ fn the_builder_prompt_separates_task_issues_from_outside_findings() {
         task: "Do it.",
         previous_failure: None,
         limit: Duration::from_secs(1),
+        round: 0,
     };
     let builder = ClaudeBuilder {
         model: "m".into(),
@@ -356,6 +357,7 @@ fn the_builder_prompt_separates_task_issues_from_outside_findings() {
         session_file: PathBuf::new(),
         gate_command: "sh gate.sh".into(),
         allow: vec![],
+        usage: None,
     };
     let p = builder.prompt(&input);
     let (before, after) = p.split_once("filed for a person").unwrap();

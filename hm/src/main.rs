@@ -1534,6 +1534,17 @@ fn drive(
         Some(v) => serde_json::from_value(v.clone()).context("run.json allow")?,
     };
     let support = write_support_files(run_dir, &gate, &allow)?;
+    let usage = match hm::approval::db_path(Path::new(str_field(cfg, "repo")?)) {
+        Ok(db) => Some(hm::usage::ThreadSink {
+            db,
+            thread_id: id.clone(),
+            run_dir: run_dir.to_path_buf(),
+        }),
+        Err(e) => {
+            eprintln!("hm: usage not recorded: {e:#}");
+            None
+        }
+    };
     // From here every child and every step looks for the file.
     hm::proc::watch_stop_file(run_dir.join("stop"));
     let mut engine = Engine::new(
@@ -1557,6 +1568,7 @@ fn drive(
             session_file: run_dir.join("builder.session"),
             gate_command: gate.clone(),
             allow,
+            usage: usage.clone(),
         }),
         Box::new(CodexReviewer {
             schema: support.schema.clone(),
@@ -1566,6 +1578,7 @@ fn drive(
                 .get("reviewer_model")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            usage,
         }),
         Box::new(ShellGate { command: gate }),
     );

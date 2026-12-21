@@ -30,13 +30,20 @@ pub fn execute(
             finish_errors.borrow_mut().push(format!("{e:#}"));
         }
     };
-    let planned = planner::plan_goal(goal, repo, path, Some(&run.events_path()), |id| {
-        let _ = writeln!(out, "{id}");
-        let _ = out.flush();
-        finish(Ended::Stored {
-            plan: id.to_string(),
-        });
-    });
+    let planned = planner::plan_goal(
+        goal,
+        repo,
+        path,
+        Some(&run.events_path()),
+        Some(run.id()),
+        |id| {
+            let _ = writeln!(out, "{id}");
+            let _ = out.flush();
+            finish(Ended::Stored {
+                plan: id.to_string(),
+            });
+        },
+    );
     let code = match planned {
         Ok(Planned::Stored {
             id,

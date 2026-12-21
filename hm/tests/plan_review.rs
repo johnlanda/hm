@@ -257,6 +257,47 @@ fn a_done_review_is_stored_with_the_planned_commit() {
     assert!(env.left_in_planning().is_empty());
 }
 
+#[test]
+fn a_review_records_one_summed_row() {
+    let env = Env::new("rev-usage", None, Some("plan-model"));
+    env.codex(
+        "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+         cat \"$d/answer\" > \"$out\"\n\
+         echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}'\n\
+         echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":2}}'\n",
+    );
+    let id = env.import(Some(&env.first), None);
+    assert!(env.review(&id).status.success());
+    let conn = rusqlite::Connection::open(env.repo.join(".git/hm/work.db")).unwrap();
+    let rows: Vec<(String, String, String, i64, i64, i64)> = conn
+        .prepare("SELECT role, plan_id, model, input_tokens, output_tokens, turns FROM usage")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            "plan_reviewer".to_string(),
+            id,
+            "plan-model".to_string(),
+            30,
+            3,
+            2
+        )]
+    );
+}
+
 const CODEX_EVENTS: &str = "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
      cat \"$d/answer\" > \"$out\"\n\
      echo '{\"type\":\"one\"}'\necho '{\"type\":\"two\"}'\n";

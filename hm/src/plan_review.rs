@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -273,6 +273,8 @@ pub fn review_within(
         plan: &plan,
         limit,
         events,
+        db: crate::usage::db_or_report(crate::approval::db_path(repo)),
+        plan_id: id,
     };
     let outcome = run.run();
     // A folder that cannot be removed must not discard the outcome.
@@ -383,6 +385,8 @@ struct Codex<'a> {
     plan: &'a Plan,
     limit: Duration,
     events: Option<File>,
+    db: Option<PathBuf>,
+    plan_id: &'a str,
 }
 
 impl Codex<'_> {
@@ -412,7 +416,22 @@ impl Codex<'_> {
             .arg("--json")
             .arg(self.prompt)
             .current_dir(self.source);
-        let done = match proc::run_watched_into(cmd, self.limit, self.events.take()) {
+        let started = std::time::Instant::now();
+        let ran = proc::run_watched_into(cmd, self.limit, self.events.take());
+        let ms = i64::try_from(started.elapsed().as_millis()).ok();
+        if let Some(db) = &self.db {
+            let row = match &ran {
+                Ok(d) => crate::usage::from_codex_stream(&d.stdout, self.model, ms),
+                Err(e) => crate::usage::failed_row(self.model, None, e),
+            };
+            let owner = crate::usage::Owner {
+                role: "plan_reviewer",
+                plan_id: Some(self.plan_id),
+                ..Default::default()
+            };
+            crate::usage::record(db, &owner, &[row], Duration::from_millis(500));
+        }
+        let done = match ran {
             Ok(d) => d,
             Err(e) => {
                 return did_not(format!(

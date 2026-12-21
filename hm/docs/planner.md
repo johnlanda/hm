@@ -203,10 +203,27 @@ G17. **Advisory.** A review never changes what `hm plan approve` accepts.
      the plan is stored, whatever the review did, and if the record itself
      cannot be written it says so after the id.
 
-G18. **Preview.** `hm plan preview <id>` adds three members to its JSON.
-     None of them is part of a hash the person confirms; the existing
-     checks of repository, plan, configuration and destination stay as
-     they are.
+G18. **Preview.** `hm plan preview <id>` adds three members to its JSON,
+     and a forecast (below). None of them is part of a hash the person
+     confirms; the existing checks of repository, plan, configuration and
+     destination stay as they are.
+
+     - `forecast` (top level, and `forecast` on each task): how each task
+       will start, from `forecast::forecast`, a simulation that calls
+       `work::next_ready` and copies none of its rules. Every task starts
+       `planned`; each pass starts what `next_ready` names (a task is
+       started on its one unmerged need when `work.stack` is on and that
+       need is `pr_open`); when tasks remain, every `pr_open` task is
+       merged, counted, and the next pass begins. Per task `text`,
+       `starts` (`at_once`, `stacks`, `after_merge` or `unknown`) and `on`
+       (the parent, or for `after_merge` the keys it waits for). The top
+       level has `summary`, `note`, `at_once`, `stack`, `after_merge` and
+       `max_merges`, the number of merges by the person before the last
+       task starts if every open pull request is merged each time the plan
+       waits. That is the count for this one order, not a bound. It looks
+       at this plan alone, not at other plans, `max_parallel`, stalls or
+       cancels. `hm queue` shows each task's text for a plan that loads, is
+       not finished and is not approved.
 
      - `goal`: the declared goal's text, or null when the plan declares
        none, the file is missing or it is not UTF-8.

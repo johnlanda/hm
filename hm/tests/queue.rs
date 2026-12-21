@@ -300,9 +300,12 @@ p1  approved
   i  approved
 p2  waiting for approval  not reviewed
   x  planned
+    forecast: starts at once
   y  planned  starts after x is merged: needs it
+    forecast: starts after x is merged: needs it
 p3  CHANGED since it was approved: it will not run  not reviewed
   k  planned
+    forecast: starts at once
 ";
 
 #[test]
@@ -375,6 +378,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                     "cleaned",
                     "cleanup",
                     "conflicts_with",
+                    "forecast",
                     "key",
                     "parent",
                     "pr_url",
@@ -403,7 +407,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[2],
         json!({"key": "c", "title": "Title of c", "state": "needs_person",
-               "waits_on": "stalled", "waits_for": null, "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
+               "waits_on": "stalled", "waits_for": null, "forecast": null, "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
                "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
                "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"], "proposal": null})
@@ -411,7 +415,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[0],
         json!({"key": "a", "title": "Title of a", "state": "merged",
-               "waits_on": "https://github.com/org/repo/pull/1", "waits_for": null, "conflicts_with": null,
+               "waits_on": "https://github.com/org/repo/pull/1", "waits_for": null, "forecast": null, "conflicts_with": null,
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
                "reason": null, "parent": null, "attempt": null, "starts_used": 0,
@@ -691,7 +695,9 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
         fx.ok(&["queue"]),
         format!(
             "Needs you:\n  {id} is waiting for your approval\n\
-             {id}  waiting for approval  not reviewed\n  a  planned\n  b  planned  starts after a is merged: needs it\n"
+             {id}  waiting for approval  not reviewed\n  a  planned\n    forecast: starts at once\n  \
+             b  planned  starts after a is merged: needs it\n    \
+             forecast: starts after a is merged: needs it\n"
         )
     );
     assert_eq!(
@@ -804,10 +810,9 @@ fn what_a_task_waits_on_does_not_depend_on_the_plan() {
     fx.ok(&["plan", "approve", &id]);
     let stored = fx.repo.join(".git/hm/plans/p1/plan.yaml");
     common::write_editable(&stored, plan_text(&[("a", &[]), ("b", &["a"])]));
-    assert!(
-        fx.ok(&["queue"])
-            .ends_with("  a  planned\n  b  planned  starts after a is merged: needs it\n")
-    );
+    assert!(fx.ok(&["queue"]).ends_with(
+        "  a  planned\n    forecast: starts at once\n  b  planned  starts after a is merged: needs it\n    forecast: starts after a is merged: needs it\n"
+    ));
 }
 
 #[test]
@@ -848,7 +853,7 @@ fn a_database_from_before_the_task_tables_still_lists_plans() {
     assert_eq!(
         fx.ok(&["queue"]),
         format!(
-            "Needs you:\n  {id} is waiting for your approval\n{id}  waiting for approval  not reviewed\n  a  planned\n"
+            "Needs you:\n  {id} is waiting for your approval\n{id}  waiting for approval  not reviewed\n  a  planned\n    forecast: starts at once\n"
         )
     );
 }
@@ -2496,4 +2501,56 @@ fn a_plan_with_no_planned_task_gives_no_merge_entry() {
     fx.set("p1", "d", "needs_person", Some("stalled"), None);
     assert_eq!(queue_json(&fx)["ready"], json!([]));
     assert!(merges(&fx).is_empty());
+}
+
+#[test]
+fn preview_and_queue_forecast_how_each_task_starts() {
+    let fx = Fx::new();
+    // b needs a; c is independent; the configuration does not stack.
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"]), ("c", &[])]);
+    let v: Value = serde_json::from_str(&fx.ok(&["plan", "preview", &id])).unwrap();
+    assert_eq!(v["version"], 1);
+    let f = &v["forecast"];
+    assert_eq!(f["at_once"], 2);
+    assert_eq!(f["stack"], 0);
+    assert_eq!(f["after_merge"], 1);
+    assert_eq!(f["max_merges"], 2);
+    assert_eq!(
+        f["summary"],
+        "forecast: 3 tasks: 2 can start at once, 0 stack, 1 need a merge first; 2 merges by you before the last task starts, if you merge every open pull request each time the plan waits"
+    );
+    assert!(
+        f["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("a forecast from this plan alone")
+    );
+    let t = &v["tasks"][1]["forecast"];
+    assert_eq!(t["starts"], "after_merge");
+    assert_eq!(t["on"], json!(["a"]));
+    assert_eq!(t["text"], "starts after a is merged: needs it");
+    assert_eq!(v["tasks"][0]["forecast"]["starts"], "at_once");
+    assert_eq!(v["tasks"][0]["forecast"]["on"], json!([]));
+    // Not approved: the queue shows the same text under each task.
+    let q = fx.ok(&["queue"]);
+    assert!(
+        q.contains("  a  planned\n    forecast: starts at once\n"),
+        "{q}"
+    );
+    assert!(
+        q.contains("    forecast: starts after a is merged: needs it\n"),
+        "{q}"
+    );
+    let j = queue_json(&fx);
+    assert_eq!(
+        j["plans"][0]["tasks"][1]["forecast"],
+        "starts after a is merged: needs it"
+    );
+    // Approved: no forecast.
+    fx.ok(&["plan", "approve", &id]);
+    assert_eq!(
+        queue_json(&fx)["plans"][0]["tasks"][1]["forecast"],
+        Value::Null
+    );
+    assert!(!fx.ok(&["queue"]).contains("forecast:"));
 }

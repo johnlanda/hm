@@ -56,6 +56,9 @@ pub struct QueuedTask {
     pub waits_on: Option<String>,
     /// The one task whose change ends the wait, when there is one.
     pub waits_for: Option<WaitsFor>,
+    /// How the task will start, for a plan that loads, is not finished and is
+    /// not approved (`forecast.rs`): the text of the forecast.
+    pub forecast: Option<String>,
     /// For a `pr_open` task whose pull request GitHub reports as conflicting:
     /// the base branch it conflicts with.
     pub conflicts_with: Option<String>,
@@ -1353,6 +1356,12 @@ fn plans(
             })
             .collect();
 
+        let forecast = match &loaded {
+            Ok(p) if !finished && approval != Approval::Approved => {
+                Some(crate::forecast::forecast(&id, p, stack))
+            }
+            _ => None,
+        };
         let tasks: Vec<QueuedTask> = listed
             .into_iter()
             .zip(waits)
@@ -1457,6 +1466,10 @@ fn plans(
                     .then(|| snap.conflicts.get(&(id.clone(), row.key.clone())).cloned())
                     .flatten();
                 QueuedTask {
+                    forecast: forecast
+                        .as_ref()
+                        .and_then(|f| f.task(&row.key))
+                        .map(|t| t.text.clone()),
                     actions,
                     proposal,
                     key: row.key,
@@ -1632,6 +1645,7 @@ fn task_json(t: &QueuedTask) -> Value {
         "waits_for": t.waits_for.as_ref().map(|w| json!({
             "plan": w.plan, "key": w.key, "pr_url": w.pr_url, "until": w.until,
         })),
+        "forecast": t.forecast,
         "conflicts_with": t.conflicts_with,
         "pr_url": t.pr_url,
         "thread": t.thread,
@@ -1748,6 +1762,9 @@ pub fn to_text(q: &Queue) -> String {
                 None => {}
             }
             out.push('\n');
+            if let Some(f) = &t.forecast {
+                out.push_str(&format!("    forecast: {f}\n"));
+            }
             if let Some(p) = &t.proposal {
                 let one = crate::notes::one_line;
                 out.push_str(&match p {

@@ -715,9 +715,42 @@ mod command {
         let rows = planner_rows(&env);
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!(rows[0], (Some("other".to_string()), None));
-        let run = rows[1].0.clone().unwrap();
+        let runs = recorded(&env);
+        assert_eq!(runs.len(), 1);
+        let run = runs[0].0.id.clone();
         assert_eq!(rows[1], (Some(run.clone()), Some("p1".to_string())));
         assert_eq!(rows[2], (Some(run), Some("p1".to_string())));
+    }
+
+    #[test]
+    fn a_plan_is_stored_while_the_work_database_is_locked() {
+        let bad = reply("s1", r#"{"questions":[]}"#);
+        let env = Env::new("cmd-usage-locked", true, &[bad, tasks(&[task("a", "")])]);
+        let db = env.repo.join(".git/hm/work.db");
+        // The database exists; the lock is held through both tries and the
+        // attribution of the plan.
+        hm::usage::insert(
+            &db,
+            &hm::usage::Owner {
+                role: "planner",
+                planner_run: Some("other"),
+                ..Default::default()
+            },
+            &[hm::usage::Figures::default()],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let lock = rusqlite::Connection::open(&db).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        assert_eq!(env.calls(), 2);
+        assert_eq!(env.stored(), ["p1"]);
+        assert!(env.plans().join("p1/plan.yaml").is_file());
+        assert!(err(&o).contains("usage not"), "{}", err(&o));
+        lock.execute_batch("ROLLBACK").unwrap();
+        // Nothing of this run was recorded or attributed.
+        assert_eq!(planner_rows(&env), [(Some("other".to_string()), None)]);
     }
 
     #[test]

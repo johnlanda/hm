@@ -40,4 +40,4 @@ A planner run of `hm plan --goal` has `role` `planner` and its run id in `planne
 
 The plan reviewer's one `codex` run leaves one row, `role` `plan_reviewer`, with the plan's `plan_id`, summed as in "Codex"; a run that could not be started leaves the `run failed` row.
 
-Each planner recording and the `plan_id` update wait at most 250 ms for locks, the plan review's recording 500 ms. A failure prints `hm: usage not recorded: <error>` on stderr and changes nothing else. So does a database path that cannot be found: no row is recorded for that run. Rows whose `plan_id` could not be set stay unattributed (NULL).
+Each planner recording and the `plan_id` update wait at most 250 ms for locks, the plan review's recording 500 ms. A failed recording prints `hm: usage not recorded: <error>` on stderr and changes nothing else. So does a database path that cannot be found: no row is recorded for that run. A failed `plan_id` update prints `hm: usage not attributed to <plan id>: <error>`; the rows already recorded stay, and the rows whose `plan_id` could not be set stay unattributed (NULL).

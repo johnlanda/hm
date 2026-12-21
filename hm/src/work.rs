@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     pr_url       TEXT,
     merge_commit TEXT,
     conflict_base TEXT,
+    merged_at    INTEGER,
     PRIMARY KEY (plan_id, key)
 );
 CREATE TABLE IF NOT EXISTS attempts (
@@ -142,6 +143,23 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = immediate(conn)?;
         if !has_conflict(&tx)? {
             tx.execute_batch("ALTER TABLE tasks ADD COLUMN conflict_base TEXT")?;
+        }
+        tx.commit()?;
+    }
+    // True when there is no `tasks` table to add it to.
+    let has_merged_at = |conn: &Connection| -> Result<bool> {
+        let (columns, named): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(name = 'merged_at'), 0)
+             FROM pragma_table_info('tasks')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(columns == 0 || named > 0)
+    };
+    if !has_merged_at(conn)? {
+        let tx = immediate(conn)?;
+        if !has_merged_at(&tx)? {
+            tx.execute_batch("ALTER TABLE tasks ADD COLUMN merged_at INTEGER")?;
         }
         tx.commit()?;
     }
@@ -1491,7 +1509,8 @@ pub enum Observation {
 /// Store the pull request's URL on a task and move it as `seen`. Only a task
 /// in `approved`, `pushing`, `pr_open`, `merged`, `needs_person`, `cancelling` or
 /// `cancelled` moves; a merge commit
-/// is kept only while the task is `merged`. `read` is the state the caller
+/// is kept only while the task is `merged`, and so is `merged_at`, the time
+/// this call first saw it merged. `read` is the state the caller
 /// read: the write happens only if the task is still in it, and the return
 /// value says whether it did.
 pub fn observed(
@@ -1519,9 +1538,11 @@ pub fn observed(
         Observation::NeedsPerson { reason } => ("needs_person", Some(reason.as_str()), None),
     };
     tx.execute(
-        "UPDATE tasks SET state = ?3, reason = ?4, pr_url = ?5, merge_commit = ?6
+        "UPDATE tasks SET state = ?3, reason = ?4, pr_url = ?5, merge_commit = ?6,
+             merged_at = CASE WHEN ?3 <> 'merged' THEN NULL
+                              WHEN state = 'merged' THEN merged_at ELSE ?7 END
          WHERE plan_id = ?1 AND key = ?2",
-        params![plan_id, key, state, reason, url, commit],
+        params![plan_id, key, state, reason, url, commit, system_clock()],
     )?;
     tx.commit()?;
     Ok(true)
@@ -2506,6 +2527,58 @@ mod tests {
         );
         let err = cancel(&mut c, "p3", "a").unwrap_err();
         assert_eq!(err.to_string(), "task a is already being cancelled");
+    }
+
+    fn merged_at(c: &Connection) -> Option<i64> {
+        c.query_row("SELECT merged_at FROM tasks WHERE key = 'a'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn merged_at_is_set_on_first_merge_kept_after_and_null_otherwise() {
+        let (mut c, _, _) = setup();
+        let url = "https://github.com/o/r/pull/1";
+        c.execute("UPDATE tasks SET state = 'pr_open' WHERE key = 'a'", [])
+            .unwrap();
+        let m = || Observation::Merged {
+            commit: "abc".into(),
+        };
+        let before = system_clock();
+        assert!(observed(&mut c, "p3", "a", "pr_open", url, &m()).unwrap());
+        let at = merged_at(&c).unwrap();
+        assert!((before..=system_clock()).contains(&at));
+        c.execute("UPDATE tasks SET merged_at = 5 WHERE key = 'a'", [])
+            .unwrap();
+        assert!(observed(&mut c, "p3", "a", "merged", url, &m()).unwrap());
+        assert_eq!(merged_at(&c), Some(5));
+        assert!(observed(&mut c, "p3", "a", "merged", url, &Observation::PrOpen).unwrap());
+        assert_eq!(merged_at(&c), None);
+    }
+
+    #[test]
+    fn migrate_adds_merged_at_to_old_tasks_tables() {
+        for states in [
+            "'planned','running','approved','pr_open','merged','needs_person','cancelled'",
+            "'planned','running','approved','pushing','pr_open','merged','needs_person',
+             'cancelling','cancelled'",
+        ] {
+            let mut c = Connection::open_in_memory().unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE tasks (plan_id TEXT NOT NULL, key TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ({states})),
+                    reason TEXT, pr_url TEXT, merge_commit TEXT, conflict_base TEXT,
+                    PRIMARY KEY (plan_id, key));
+                 INSERT INTO tasks VALUES ('p','a','merged',NULL,'u','abc',NULL);"
+            ))
+            .unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            migrate(&mut c).unwrap();
+            migrate(&mut c).unwrap();
+            assert_eq!(merged_at(&c), None);
+            c.execute("UPDATE tasks SET merged_at = 7", []).unwrap();
+        }
     }
 
     #[test]

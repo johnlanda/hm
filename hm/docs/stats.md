@@ -4,7 +4,7 @@
 
 Token and cost figures of agent runs are kept in the `usage` table of `hm/work.db`, because the logs they come from are removed by `hm clean`. The module is `hm/src/usage.rs`. Builder and reviewer runs record into it (see "Builder and reviewer rows").
 
-Columns: `id`, `at` (seconds since the epoch), `role` (`builder`, `reviewer`, `planner` or `plan_reviewer`), `model`, `plan_id`, `task_key`, `attempt`, `round`, `thread_id`, `planner_run`, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `duration_ms`, `turns` and `note`.
+Columns: `id`, `at` (seconds since the epoch), `role` (`builder`, `reviewer`, `planner`, `plan_reviewer` or `acceptance_reviewer`), `model`, `plan_id`, `task_key`, `attempt`, `round`, `thread_id`, `planner_run`, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `duration_ms`, `turns` and `note`.
 
 NULL means the figure was absent or unreadable; 0 means the agent reported 0. A token count, duration or turn count is stored only when it is a JSON integer from 0 to i64::MAX; a non-integer such as 12.5 is NULL with no note. Cost is stored when it is a finite, non-negative JSON number (0.1795257 as given), else NULL. No price table is used and no cost is computed.
 
@@ -95,15 +95,15 @@ A usage object sums rows of the `usage` table (a missing table means no rows):
 
 Each figure is the sum of the non-NULL values and null when no row has one. `tokens` is input + cache_read + cache_write + output, null counting as 0. `cost_rows` is the number of rows with a cost. Sums use checked addition in Rust: a sum past i64::MAX is null in JSON and `overflow` in text, and so are `tokens` and any share that uses it; a dollar sum that is not finite is treated the same way. No price table is used and no cost is computed.
 
-Each task line has `usage` (every row with its plan id and task key: builder, reviewer and the planner rows of an amendment proposal) and `attempts_recorded` (its attempts with at least one row). Each plan has `usage` (every row with its plan id), `attempts_recorded`, `roles` (`builder`, `reviewer`, `planner`, `plan_reviewer`: a usage object plus `share_tokens` and `share_cost`, the role's tokens and dollars divided by those of the four roles, 0 to 1, null when the denominator is 0 or null or the role has no figure of that kind) and `spent`. `total` has the same over all rows. `unattributed` is a usage object for rows with plan id NULL (planner runs that stored no plan, and threads started by hand). With `--plan`, `total` covers only that plan's rows and `unattributed` is null. A plan id found only in `usage.plan_id` has no plan block; its rows count in `total` and in `planning_unapproved`.
+Each task line has `usage` (every row with its plan id and task key: builder, reviewer and the planner rows of an amendment proposal) and `attempts_recorded` (its attempts with at least one row). Each plan has `usage` (every row with its plan id), `attempts_recorded`, `roles` (`builder`, `reviewer`, `planner`, `plan_reviewer`, `acceptance_reviewer`: a usage object plus `share_tokens` and `share_cost`, the role's tokens and dollars divided by those of the five roles, 0 to 1, null when the denominator is 0 or null or the role has no figure of that kind) and `spent`. `total` has the same over all rows. `unattributed` is a usage object for rows with plan id NULL (planner runs that stored no plan, and threads started by hand). With `--plan`, `total` covers only that plan's rows and `unattributed` is null. A plan id found only in `usage.plan_id` has no plan block; its rows count in `total` and in `planning_unapproved`.
 
 `spent` buckets, each a usage object, matching a row to its attempt by plan id, task key and attempt:
 
 - `merged`: rows of an approved attempt of a merged task.
 - `did_not_merge`: rows of a stalled attempt, or of any attempt of a cancelled task.
 - `open`: other builder and reviewer rows.
-- `planning_approved`: planner and plan_reviewer rows of a plan with an approvals row (amendment proposal rows too, which are also in their task's `usage`).
-- `planning_unapproved`: planner and plan_reviewer rows of a plan without one, and planner rows with plan id NULL (in the total only). That can include a run whose plan was stored but whose plan id could not be set.
+- `planning_approved`: planner, plan_reviewer and acceptance_reviewer rows of a plan with an approvals row (amendment proposal rows too, which are also in their task's `usage`).
+- `planning_unapproved`: planner, plan_reviewer and acceptance_reviewer rows of a plan without one, and planner rows with plan id NULL (in the total only). That can include a run whose plan was stored but whose plan id could not be set.
 
 Limits: a stalled attempt whose commits a later attempt continued is still `did_not_merge`. Runs from before recording have no rows and read `not recorded`; there is no backfill and no log is read. An attempt counts as recorded with one row, which does not show that every run of it was recorded. Token totals and shares cover only the figures that were reported. `share_cost` is a share of the reported dollars only.
 

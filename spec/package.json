@@ -4,8 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "quint test --main=hm2_phase1_test hm_v2.qnt && quint test --main=hm2_phase2_test hm_v2.qnt && quint test --main=hm_work_test hm_work.qnt && quint test --main=hm_work_held_test hm_work.qnt && quint test --main=hm_work_stack_test hm_work.qnt && quint test --main=hm_work_stack3_test hm_work.qnt && quint test --main=hm_work_stack_sib_test hm_work.qnt && quint test --main=hm_accept_test hm_accept.qnt",
-    "verify": "npm run verify:phase1 && npm run verify:phase2 && npm run verify:work && npm run verify:accept",
+    "test": "quint test --main=hm2_phase1_test hm_v2.qnt && quint test --main=hm2_phase2_test hm_v2.qnt && quint test --main=hm_work_test hm_work.qnt && quint test --main=hm_work_held_test hm_work.qnt && quint test --main=hm_work_stack_test hm_work.qnt && quint test --main=hm_work_stack3_test hm_work.qnt && quint test --main=hm_work_stack_sib_test hm_work.qnt && quint test --main=hm_accept_test hm_accept.qnt && quint test --main=hm_super_test hm_super.qnt",
+    "verify": "npm run verify:phase1 && npm run verify:phase2 && npm run verify:work && npm run verify:accept && npm run verify:super",
+    "verify:super": "quint verify --backend=tlc --main=hm_super_ok --invariant=safety hm_super.qnt",
     "verify:accept": "quint verify --backend=tlc --main=hm_accept_ok --invariant=safety hm_accept.qnt && quint verify --backend=tlc --main=hm_accept_off --invariant=safety hm_accept.qnt && quint verify --backend=tlc --main=hm_accept_off --invariant=neverAutomatic hm_accept.qnt",
     "verify:phase1": "quint verify --backend=tlc --main=hm2_phase1 --invariant=safety hm_v2.qnt",
     "verify:phase2": "quint verify --backend=tlc --main=hm2_ok --invariant=safety hm_v2.qnt",

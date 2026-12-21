@@ -286,7 +286,10 @@ fn blocking_rounds_and_distinct_outside_findings() {
         issue("o1", "blocking", "outside"),
         issue("o2", "minor", "outside")
     ]));
-    let approving = verdict(json!([issue("o1", "blocking", "outside")]));
+    let mut approving: Value =
+        serde_json::from_str(&verdict(json!([issue("o1", "blocking", "outside")]))).unwrap();
+    approving["verdict"] = json!("approved");
+    let approving = approving.to_string();
     let d = fx.run_db(
         "ra",
         "ta",
@@ -522,11 +525,11 @@ fn partial_schema_keeps_the_figures_it_has() {
     c.execute_batch(
         "CREATE TABLE tasks (plan_id TEXT, key TEXT);
          CREATE TABLE approvals (id INTEGER PRIMARY KEY, plan_id TEXT);
-         CREATE TABLE actions (id INTEGER PRIMARY KEY, action TEXT);
+         CREATE TABLE actions (plan_id TEXT, action TEXT);
          CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, outcome TEXT);
          INSERT INTO tasks VALUES ('p1', 'a');
          INSERT INTO approvals (plan_id) VALUES ('p1');
-         INSERT INTO actions (action) VALUES ('hold');
+         INSERT INTO actions VALUES (NULL, 'hold'), ('p1', 'cont');
          INSERT INTO attempts (plan_id, key, outcome) VALUES ('p1', 'a', 'approved');",
     )
     .unwrap();
@@ -538,7 +541,26 @@ fn partial_schema_keeps_the_figures_it_has() {
     let a = line(p, "a");
     assert!(a["approval_to_merge_secs"].is_null());
     assert!(a["rounds"].is_null());
-    assert_eq!(v["total"]["actions"], json!({"hold": 1}));
+    assert_eq!(v["total"]["actions"], json!({"hold": 1, "cont": 1}));
+    assert_eq!(p["actions"], json!({"cont": 1}));
+}
+
+#[test]
+fn plan_ids_survive_incomplete_detail_rows() {
+    let fx = Fx::new();
+    let path = fx.db_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE tasks (plan_id TEXT);
+         CREATE TABLE actions (plan_id TEXT);
+         INSERT INTO tasks VALUES ('p1');
+         INSERT INTO actions VALUES ('p2');",
+    )
+    .unwrap();
+    let v = fx.json(&[]);
+    plan(&v, "p1");
+    plan(&v, "p2");
 }
 
 #[test]

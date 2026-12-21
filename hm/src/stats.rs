@@ -205,10 +205,13 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 r.get::<_, Option<i64>>(3)?,
             ))
         })? {
-            let (Some(plan), Some(key), state, at) = row? else {
+            let (plan, key, state, at) = row?;
+            if let Some(p) = &plan {
+                ids.insert(p.clone());
+            }
+            let (Some(plan), Some(key)) = (plan, key) else {
                 continue;
             };
-            ids.insert(plan.clone());
             tasks.entry(plan).or_default().push((
                 key,
                 state.unwrap_or_else(|| "unknown".into()),
@@ -243,7 +246,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     let mut actions: Vec<(Option<String>, String)> = Vec::new();
     if work::has_table(conn, "actions")? {
         let mut stmt = conn.prepare(&format!(
-            "SELECT {}, {} FROM actions ORDER BY id",
+            "SELECT {}, {} FROM actions",
             col("actions", "plan_id")?,
             col("actions", "action")?
         ))?;
@@ -253,13 +256,13 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 r.get::<_, Option<String>>(1)?,
             ))
         })? {
-            let (plan, Some(action)) = row? else {
-                continue;
-            };
+            let (plan, action) = row?;
             if let Some(p) = &plan {
                 ids.insert(p.clone());
             }
-            actions.push((plan, action));
+            if let Some(action) = action {
+                actions.push((plan, action));
+            }
         }
     }
     let mut attempts: BTreeMap<(String, String), Vec<AttemptRow>> = BTreeMap::new();

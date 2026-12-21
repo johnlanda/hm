@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -41,27 +41,31 @@ fn busy(_attempts: i32) -> bool {
         return false;
     }
     std::thread::sleep(Duration::from_millis(20).min(deadline - now));
-    true
+    Instant::now() < deadline
 }
 
-struct ClearDeadline;
+/// Sets the thread's deadline and restores the previous one when dropped.
+struct DeadlineScope(Option<Instant>);
 
-impl Drop for ClearDeadline {
+impl DeadlineScope {
+    fn set(deadline: Instant) -> Self {
+        DeadlineScope(DEADLINE.with(|d| d.replace(Some(deadline))))
+    }
+}
+
+impl Drop for DeadlineScope {
     fn drop(&mut self) {
-        DEADLINE.with(|d| d.set(None));
+        DEADLINE.with(|d| d.set(self.0));
     }
 }
 
 /// Open the database for recording. Waits for locks until `deadline`. The
-/// deadline stays set for this thread until `insert` finishes (or, when
-/// opening fails, until this returns).
+/// deadline applies to the statements run here; the connection's busy
+/// handler waits no longer once this returns, so a caller that goes on to
+/// write uses `insert`, which keeps the deadline for the whole recording.
 pub fn open_until(db: &Path, deadline: Instant) -> Result<Connection> {
-    DEADLINE.with(|d| d.set(Some(deadline)));
-    let result = open_inner(db, deadline);
-    if result.is_err() {
-        DEADLINE.with(|d| d.set(None));
-    }
-    result
+    let _scope = DeadlineScope::set(deadline);
+    open_inner(db, deadline)
 }
 
 fn open_inner(db: &Path, deadline: Instant) -> Result<Connection> {
@@ -77,7 +81,8 @@ fn open_inner(db: &Path, deadline: Instant) -> Result<Connection> {
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
             {
-                std::thread::sleep(Duration::from_millis(10));
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(left));
             }
             Err(e) => return Err(e).context("switch the database to WAL"),
         }
@@ -214,9 +219,6 @@ pub fn from_codex_stream(stdout: &str, model: Option<&str>, duration_ms: Option<
         "reasoning_output_tokens",
     ];
     for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             malformed += 1;
             continue;
@@ -287,10 +289,18 @@ pub struct Owner<'a> {
 
 /// Insert all rows in one transaction, waiting at most `wait` for locks.
 pub fn insert(db: &Path, owner: &Owner, rows: &[Figures], wait: Duration) -> Result<()> {
-    let _clear = ClearDeadline;
-    let mut conn = open_until(db, Instant::now() + wait)?;
+    let deadline = Instant::now() + wait;
+    let _scope = DeadlineScope::set(deadline);
+    let expired = || anyhow!("the wait of {wait:?} ran out");
+    let mut conn = open_inner(db, deadline)?;
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
     let at = system_clock();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
     for r in rows {
         tx.execute(
             "INSERT INTO usage (at, role, model, plan_id, task_key, attempt, round, thread_id,
@@ -322,6 +332,9 @@ pub fn insert(db: &Path, owner: &Owner, rows: &[Figures], wait: Duration) -> Res
                 r.note,
             ],
         )?;
+    }
+    if Instant::now() >= deadline {
+        return Err(expired()); // dropping the transaction rolls it back
     }
     tx.commit()?;
     Ok(())

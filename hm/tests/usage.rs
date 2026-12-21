@@ -85,6 +85,26 @@ fn codex_sums_three_turns() {
 }
 
 #[test]
+fn codex_blank_lines_count_as_malformed() {
+    let s = "{\"type\":\"turn.completed\",\"usage\":{\"output_tokens\":1}}\n\n   \n{\"type\":\"turn.completed\",\"usage\":{\"output_tokens\":2}}\n";
+    let r = usage::from_codex_stream(s, None, None);
+    assert_eq!(r.output_tokens, Some(3));
+    assert_eq!(r.note.as_deref(), Some("2 malformed lines skipped"));
+}
+
+#[test]
+fn insert_with_an_expired_wait_writes_nothing() {
+    let root = TempDir::new("usage-expired");
+    let db = root.0.join("work.db");
+    let r = usage::insert(&db, &owner(), &[Default::default()], Duration::ZERO);
+    assert!(r.is_err());
+    assert_eq!(count(&db), 0);
+    // The deadline does not outlive the call.
+    usage::insert(&db, &owner(), &[Default::default()], Duration::from_secs(1)).unwrap();
+    assert_eq!(count(&db), 1);
+}
+
+#[test]
 fn codex_turn_without_usage() {
     for line in [
         r#"{"type":"turn.completed"}"#,

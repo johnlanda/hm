@@ -168,7 +168,7 @@ A group is ready when every member is `pr_open` and not conflicting, and no task
 | `blocked` | `blocked:<plan>:<key>` | `<key> of <plan> cannot start: <reason>` |
 | `conflict` | `conflict:<plan>:<key>` | `<key> of <plan>: pull request conflicts with <base>; cancel it and plan it again`; actions `["cancel"]` when the task lists `cancel`, else `[]` |
 | `ready` | `ready:<plan>:<bottom key>` | `ready to merge: <keys joined by ", "> of <plan>; merge <url> first` |
-| `merge` | `merge:<plan>` | `merge <#num, ...> of <plan>, in this order: <n> tasks wait`; with one pull request, `merge <#num> of <plan>: <n> task waits`; `key` is `null`, `pr_url` is the first one's, actions `[]` |
+| `merge` | `merge:<plan>` | `merge <#num, ...> of <plan>, in this order: <n> tasks wait` (`, in this order` only with two or more pull requests; `<n> task waits` when `<n>` is 1); `key` is `null`, `pr_url` is the first one's, actions `[]` |
 | `halted` | `halted:<plan>` | `<plan> is waiting for your approval` when the plan was never approved, else `<plan> is halted: <reason>` |
 | `cleanup` | `cleanup:<thread>` | `<thread> is not cleaned: <reason>` |
 

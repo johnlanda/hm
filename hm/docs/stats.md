@@ -1,0 +1,23 @@
+# Statistics
+
+## The usage table
+
+Token and cost figures of agent runs are kept in the `usage` table of `hm/work.db`, because the logs they come from are removed by `hm clean`. The module is `hm/src/usage.rs`. Nothing records into it yet.
+
+Columns: `id`, `at` (seconds since the epoch), `role` (`builder`, `reviewer`, `planner` or `plan_reviewer`), `model`, `plan_id`, `task_key`, `attempt`, `round`, `thread_id`, `planner_run`, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`, `duration_ms`, `turns` and `note`.
+
+NULL means the figure was absent or unreadable; 0 means the agent reported 0. A token count, duration or turn count is stored only when it is a JSON integer from 0 to i64::MAX; a non-integer such as 12.5 is NULL with no note. Cost is stored when it is a finite, non-negative JSON number (0.1795257 as given), else NULL. No price table is used and no cost is computed.
+
+Recording opens its own connection with a deadline: it waits for a lock at most the time given and then gives the row up, printing `hm: usage not recorded: <error>` on stderr.
+
+### Claude
+
+Read from the `result` event's `modelUsage`, never its top-level `usage`. One row per model key, sorted by key, with `model` = the key: `inputTokens` is `input_tokens`, `cacheReadInputTokens` is `cache_read_tokens`, `cacheCreationInputTokens` is `cache_write_tokens`, `cacheCreationEphemeral5mInputTokens` and `cacheCreationEphemeral1hInputTokens` are the 5m and 1h columns, `outputTokens` is `output_tokens`, `thinkingTokens` is `reasoning_tokens` and `costUSD` is `cost_usd`. `duration_ms` and `num_turns` go on the first row only.
+
+Notes: `no result` (no result event; one row without figures), `no modelUsage` (missing, not an object or empty; one row with only duration and turns), `no figures` (a model object with no readable figure).
+
+### Codex
+
+Summed over the stream's `turn.completed` lines of `usage`; lines that are not JSON are skipped. `turns` is the number of such lines (NULL when none). `cache_read_tokens` is the sum of `cached_input_tokens`, `cache_write_tokens` of `cache_write_input_tokens`, `output_tokens` of `output_tokens` and `reasoning_tokens` of `reasoning_output_tokens`. `input_tokens` is the sum of `input_tokens` minus the cache-read sum (as reported when no line has `cached_input_tokens`). A field missing from every such line is NULL. `model` and `duration_ms` are stored as given. Cost, 5m and 1h are always NULL.
+
+Notes, joined with `; `: `no turn.completed usage` (no such line carries a readable token figure), `sum overflow` (a sum passes i64::MAX; that field is NULL, and so is `input_tokens` if either of its sums overflowed), `<n> malformed lines skipped`, `cached_input_tokens exceeds input_tokens; stored as reported`.

@@ -349,6 +349,7 @@ The state is `working` for each step line (msg is its text), `done` with `approv
 | `src/pr.rs` | `hm pr`: the pull request title and body, the push and `gh`. |
 | `src/herdr.rs` | Reports a thread's progress to a Herdr pane. |
 | `src/osc7501.rs` | Builds OSC 7501 status reports and decides when they are written. |
+| `src/usage.rs` | The `usage` table in `hm/work.db` and the parsers for Claude and Codex figures. |
 | `src/git.rs`, `src/proc.rs` | Git calls and child processes with a hard time limit. |
 
 ## Tests

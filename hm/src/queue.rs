@@ -25,6 +25,7 @@ use crate::plan;
 use crate::plan_run;
 use crate::proposal;
 use crate::supervisor;
+use crate::waits::{self, WaitsFor};
 use crate::work::{self, TaskRow};
 use crate::{approval, git};
 
@@ -53,6 +54,8 @@ pub struct QueuedTask {
     pub title: Option<String>,
     pub state: String,
     pub waits_on: Option<String>,
+    /// The one task whose change ends the wait, when there is one.
+    pub waits_for: Option<WaitsFor>,
     /// For a `pr_open` task whose pull request GitHub reports as conflicting:
     /// the base branch it conflicts with.
     pub conflicts_with: Option<String>,
@@ -1215,43 +1218,47 @@ fn plans(
             .ok()
             .flatten()
             .is_some_and(|c| c.work.stack);
-        let waits: Vec<Option<String>> = listed
+        let info = |p: &str, k: &str| {
+            snap.rows
+                .get(p)?
+                .iter()
+                .find(|(r, _)| r.key == k)
+                .map(|(r, u)| (r.state.clone(), u.clone()))
+        };
+        let waits: Vec<(Option<String>, Option<WaitsFor>)> = listed
             .iter()
             .map(|(_, (row, pr_url))| match task_of(&row.key) {
                 Some(task) if row.state == "planned" => {
                     let state = |k: &str| states.get(k).copied();
-                    let waiting = if stack && work::stackable(&task.needs, state) {
-                        None
-                    } else {
-                        work::blocked_by_needs(&task.needs, state)
-                    };
                     // What `hm work` stored when it left the task planned
                     // comes first, then the needs, then an overlap.
-                    row.reason.clone().or(waiting).or_else(|| {
-                        let skip = work::stack_skip(&id, task, stack, state, &holders);
-                        work::overlap_wait(&id, task, &holders, &skip)
-                    })
+                    match &row.reason {
+                        Some(r) => (Some(r.clone()), None),
+                        None => waits::wait(&id, task, stack, state, &holders, info)
+                            .map_or((None, None), |w| (Some(w.text), w.waits_for)),
+                    }
                 }
                 _ if row.state == "running"
                     && snap.stops.contains(&(id.clone(), row.key.clone())) =>
                 {
-                    Some("stop requested".to_string())
+                    (Some("stop requested".to_string()), None)
                 }
                 _ if row.state == "pr_open"
                     && snap.conflicts.contains_key(&(id.clone(), row.key.clone())) =>
                 {
-                    snap.conflicts.get(&(id.clone(), row.key.clone())).map(|b| {
+                    let text = snap.conflicts.get(&(id.clone(), row.key.clone())).map(|b| {
                         format!("pull request conflicts with {b}; cancel it and plan it again")
-                    })
+                    });
+                    (text, None)
                 }
-                _ => row.reason.clone().or_else(|| pr_url.clone()),
+                _ => (row.reason.clone().or_else(|| pr_url.clone()), None),
             })
             .collect();
 
         let tasks: Vec<QueuedTask> = listed
             .into_iter()
             .zip(waits)
-            .map(|((title, (row, pr_url)), waits_on)| {
+            .map(|((title, (row, pr_url)), (waits_on, waits_for))| {
                 let all = snap
                     .attempts
                     .get(&(id.clone(), row.key.clone()))
@@ -1358,6 +1365,7 @@ fn plans(
                     title,
                     state: row.state,
                     waits_on,
+                    waits_for,
                     conflicts_with: conflict,
                     pr_url,
                     thread: attempt.map(|a| a.thread.clone()),
@@ -1516,6 +1524,9 @@ fn task_json(t: &QueuedTask) -> Value {
         "title": t.title,
         "state": t.state,
         "waits_on": t.waits_on,
+        "waits_for": t.waits_for.as_ref().map(|w| json!({
+            "plan": w.plan, "key": w.key, "pr_url": w.pr_url, "until": w.until,
+        })),
         "conflicts_with": t.conflicts_with,
         "pr_url": t.pr_url,
         "thread": t.thread,

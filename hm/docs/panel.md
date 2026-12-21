@@ -330,7 +330,13 @@ P21. `hm queue --json` gains, with its version raised:
        `hm peek --run-dir`;
      - per planning entry, `run_dir`: the absolute folder of the planner
        run, also the folder for `hm peek --run-dir`;
-     - per task: `reason` apart from `waits_on`; `parent` (the task it is
+     - per task: `waits_for`, null or `{"plan", "key", "pr_url",
+       "until"}`, the one task whose change ends a planned task's wait
+       (the first blocker) and what must happen to it: `until` is
+       `merged`, `pull_request` (it needs a pull request) or
+       `all_but_one` (several needs, stacking on); `waits_on` is the
+       same fact as text (`starts after #195 is merged: needs a`), not
+       to be parsed; `reason` apart from `waits_on`; `parent` (the task it is
        stacked on); `starts_used` and `starts_allowed`; the newest
        attempt's number; `actions`;
      - per attempt with cleanup outstanding: its thread, run folder,

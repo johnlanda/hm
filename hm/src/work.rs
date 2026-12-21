@@ -1940,16 +1940,33 @@ pub fn overlap_wait(
     holders: &[Holder],
     skip: &[String],
 ) -> Option<String> {
-    holders
-        .iter()
-        .filter(|h| h.plan_id != plan_id || (h.key != task.key && !skip.contains(&h.key)))
-        .find(|h| overlaps(&task.paths, &h.paths))
+    overlap_holders(plan_id, task, holders, skip)
+        .next()
         .map(|h| {
             format!(
                 "waits for {}/{}, which changes the same paths",
                 h.plan_id, h.key
             )
         })
+}
+
+/// The holders `overlap_wait` considers, in order: those that are not the task
+/// itself nor a task of the same plan in `skip`, and whose paths overlap the
+/// task's.
+pub fn overlap_holders<'a>(
+    plan_id: &str,
+    task: &plan::Task,
+    holders: &'a [Holder],
+    skip: &[String],
+) -> impl Iterator<Item = &'a Holder> {
+    let plan_id = plan_id.to_string();
+    let key = task.key.clone();
+    let paths = task.paths.clone();
+    let skip = skip.to_vec();
+    holders
+        .iter()
+        .filter(move |h| h.plan_id != plan_id || (h.key != key && !skip.contains(&h.key)))
+        .filter(move |h| overlaps(&paths, &h.paths))
 }
 
 /// The tasks a stacked task may share paths with: its one unmerged need and
@@ -2113,6 +2130,25 @@ mod tests {
             parent: parent.map(str::to_string),
             paths: s(paths),
         }
+    }
+
+    #[test]
+    fn overlap_wait_is_the_first_overlap_holder_in_the_old_words() {
+        let plan = plan_of(&[("a", &["x"], &[])]);
+        let task = &plan.tasks[0];
+        let holders = [
+            hold("p1", "z", None, &["other"]),
+            hold("p2", "k", None, &["x/y"]),
+            hold("p1", "m", None, &["x"]),
+        ];
+        let first: Vec<_> = overlap_holders("p1", task, &holders, &[])
+            .map(|h| (h.plan_id.as_str(), h.key.as_str()))
+            .collect();
+        assert_eq!(first, [("p2", "k"), ("p1", "m")]);
+        assert_eq!(
+            overlap_wait("p1", task, &holders, &[]).as_deref(),
+            Some("waits for p2/k, which changes the same paths")
+        );
     }
 
     fn plan_of(spec: &[(&str, &[&str], &[&str])]) -> Plan {

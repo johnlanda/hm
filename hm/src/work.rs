@@ -1959,14 +1959,10 @@ pub fn overlap_holders<'a>(
     holders: &'a [Holder],
     skip: &[String],
 ) -> impl Iterator<Item = &'a Holder> {
-    let plan_id = plan_id.to_string();
-    let key = task.key.clone();
-    let paths = task.paths.clone();
-    let skip = skip.to_vec();
     holders
         .iter()
-        .filter(move |h| h.plan_id != plan_id || (h.key != key && !skip.contains(&h.key)))
-        .filter(move |h| overlaps(&paths, &h.paths))
+        .filter(move |h| h.plan_id != plan_id || (h.key != task.key && !skip.contains(&h.key)))
+        .filter(move |h| overlaps(&task.paths, &h.paths))
 }
 
 /// The tasks a stacked task may share paths with: its one unmerged need and

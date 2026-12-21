@@ -181,7 +181,9 @@ G15. **What it answers.** `{"findings": [...]}`, each finding with `task`
      makes the answer invalid. It is asked for what a person approving
      cannot easily see: a task that asks for something the code makes
      impossible, two tasks that change the same thing, a `done_when` that
-     cannot be checked, a limit the task does not state.
+     cannot be checked, a limit the task does not state, a part of the
+     goal that no task does (reported with `task` null, `blocking` when the
+     goal plainly asks for that part and `minor` otherwise).
 
 G16. **Storing.** One record per key, in the plan's folder, in a file
      named by the key, written to a temporary name and renamed, so a later

@@ -161,9 +161,11 @@ fn now() -> u64 {
 }
 
 const PROMPT_HEAD: &str = "You are reviewing a plan of tasks that builders will carry out in \
-this repository. You may only read; change nothing. Look for four kinds of problem: a task that \
+this repository. You may only read; change nothing. Look for five kinds of problem: a task that \
 the code makes impossible; two tasks that change the same thing; a done_when that cannot be \
-checked; and a limit that the task does not state. Answer with the findings as JSON in the \
+checked; a limit that the task does not state; and a part of the goal that no task does. Report \
+a part of the goal that no task does with task null, with severity blocking when the goal \
+plainly asks for that part and minor otherwise. Answer with the findings as JSON in the \
 given schema. Name the task of a finding by its key, or use null for the plan as a whole. Use \
 severity blocking for a problem that stops the plan from working, and minor for the rest. If \
 there is nothing to report, answer with an empty list of findings.\n\n";
@@ -572,6 +574,13 @@ mod tests {
 
     fn k(p: &[u8], g: GoalState) -> String {
         key(p, &g).unwrap()
+    }
+
+    #[test]
+    fn prompt_asks_for_five_kinds() {
+        let p = prompt(b"plan", &GoalState::NoGoal, "w");
+        assert!(p.contains("five kinds of problem"));
+        assert!(p.contains("a part of the goal that no task does"));
     }
 
     #[test]

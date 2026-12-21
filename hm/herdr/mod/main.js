@@ -441,6 +441,7 @@ export default class Hm extends View {
       if ((n.actions ?? []).includes("clean"))
         buttons.push(this.button(t, `clean-need-${n.id}`, "Clean up…", () => this.dialogFor("clean", { key: n.key, thread: n.thread, run_dir: n.run_dir ?? null, abandon: n.abandon === true }, [520, 340]), true));
       if (group?.merge_first) buttons.push(this.button(t, `ready-${n.id}`, "View pull request", () => exec("open", [group.merge_first]), true));
+      if (typeof n.pr_url === "string" && n.pr_url !== "") buttons.push(this.button(t, `pr-${n.id}`, "View pull request", () => exec("open", [n.pr_url]), true));
       return v_flex().id(`need-${n.id}`).px(10).py(4).gap(3)
         .child(div().text_color(n.kind === "conflict" || (n.kind === "halted" && (n.halted === "changed" || n.halted === "does not load")) ? t.blocked : t.foreground).child(n.text))
         .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).children(buttons)));
@@ -538,10 +539,12 @@ export default class Hm extends View {
             const reason = approveReason(d.review);
             if (reason) lines.push(reason, "");
             if (context.length) lines.push("Context (not part of what you approve):", ...context, "");
+            if (typeof d.forecast?.summary === "string" && typeof d.forecast?.note === "string") lines.push(d.forecast.summary, d.forecast.note, "");
             lines.push("Tasks:");
             for (const k of d.tasks) {
               lines.push(`  ${k.key}  ${k.title ?? ""}`);
               lines.push(`    needs: ${(k.needs ?? []).length ? k.needs.join(", ") : "none"}`);
+              if (typeof k.forecast?.text === "string") lines.push(`    starts: ${k.forecast.text}`);
               for (const l of String(k.text ?? "").split("\n")) lines.push(`    ${l}`);
             }
             lines.push("", "Configuration:", ...String(d.config ?? "").split("\n").map((l) => `  ${l}`));

@@ -8,6 +8,7 @@
 // and these steps are for a person.
 //
 // A read-only Backlog dialog lists the entries `hm backlog list --json` prints;
+// a click on an entry shows it in full in place of the list;
 // no button there changes an entry.
 //
 // The same file draws the dialogs: opened with props { dialog, ... }.
@@ -505,7 +506,7 @@ export default class Hm extends View {
     this.running = false;
     this.showClosed = false; // backlog: also list closed entries
     this.entries = null; // backlog: the entries as hm printed them
-    this.selected = null; // backlog: the id of the entry shown in full
+    this.selected = p.entry ?? null; // backlog: the id of the entry shown in full, in place of the list
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
@@ -611,7 +612,7 @@ export default class Hm extends View {
   }
 
   backlogView(t) {
-    const when = (s) => (s == null ? "none" : new Date(s * 1000).toISOString());
+    const when = (s) => (s == null ? "none" : `${new Date(s * 1000).toISOString().slice(0, 16).replace("T", " ")}Z`);
     const toggle = h_flex().id("hm-backlog-switch").px(2).h(29).items_center().gap(6).text_size(12).text_color(t.muted).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => {
@@ -624,31 +625,52 @@ export default class Hm extends View {
       })
       .child(div().w(10).child(this.showClosed ? "▾" : "▸"))
       .child(div().child("Show closed entries"));
+    if (this.failed) return v_flex().child(toggle).child(div().text_color(t.blocked).child(this.result));
+    if (!this.entries) return v_flex().child(toggle).child(div().child("Reading…"));
+    const e = this.entries.find((x) => x.id === this.selected);
+    if (e) return this.backlogEntry(t, e, when);
     const view = v_flex().child(toggle);
-    if (this.failed) return view.child(div().text_color(t.blocked).child(this.result));
-    if (!this.entries) return view.child(div().child("Reading…"));
     if (this.entries.length === 0) view.child(div().py(4).child("No open entries."));
     for (const e of this.entries) {
-      view.child(h_flex().id(`hm-backlog-${e.id}`).px(4).h(25).items_center().gap(10).cursor_pointer()
-        .when(e.id === this.selected, (el) => el.bg(t.hover))
+      // Two lines: the title in full, wrapped, and what kind of entry it is.
+      view.child(h_flex().id(`hm-backlog-${e.id}`).px(4).py(4).items_start().gap(10).cursor_pointer()
+        .border_t_1().border_color(t.border)
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           this.selected = e.id;
           cx.notify();
         })
-        .child(div().w(40).flex_none().child(`#${e.id}`))
-        .child(div().w(60).flex_none().child(e.severity))
-        .child(div().w(80).flex_none().truncate().child(e.filed_by))
-        .child(div().flex_1().min_w(0).truncate().child(e.title))
-        .when(this.showClosed, (el) => el.child(div().w(80).flex_none().child(e.status))));
+        .child(div().w(40).flex_none().text_color(t.muted).child(`#${e.id}`))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().whitespace_normal().text_color(t.foreground).child(e.title))
+          .child(div().text_size(11).text_color(e.severity === "serious" ? t.blocked : t.muted)
+            .child([e.severity, `filed by ${e.filed_by}`, ...(this.showClosed ? [e.status] : [])].join(" · ")))));
     }
-    const e = this.entries.find((x) => x.id === this.selected);
-    if (!e) return view;
-    const lines = [e.title, `status: ${e.status}`, `severity: ${e.severity}`, `filed by: ${e.filed_by}`, `created: ${when(e.created)}`,
-      `source run: ${e.source_run ?? "none"}`, `source key: ${e.source_key ?? "none"}`, `commit: ${e.commit ?? "none"}`,
-      `closed: ${when(e.closed)}`, `note: ${e.note ?? "none"}`, "", ...String(e.detail ?? "").split("\n")];
-    return view.child(v_flex().id("hm-backlog-detail").mt(10).pt(8).gap(2).border_t_1().border_color(t.border)
-      .children(lines.map((l) => div().min_h(15).child(l))));
+    return view;
+  }
+
+  // One entry in full, in place of the list.
+  backlogEntry(t, e, when) {
+    const back = h_flex().id("hm-backlog-back").px(2).h(29).items_center().gap(6).text_size(12).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.selected = null;
+        cx.notify();
+      })
+      .child(div().child("← All entries"));
+    const facts = [`#${e.id}`, e.status, e.severity, `filed by ${e.filed_by}`, `created ${when(e.created)}`];
+    if (e.closed != null) facts.push(`closed ${when(e.closed)}`);
+    const more = [];
+    if (e.source_run) more.push(`source run: ${e.source_run}`);
+    if (e.source_key) more.push(`source key: ${e.source_key}`);
+    if (e.commit) more.push(`commit: ${e.commit}`);
+    if (e.note) more.push(`note: ${e.note}`);
+    return v_flex().child(back)
+      .child(div().mt(6).text_size(14).text_color(t.foreground).whitespace_normal().child(e.title))
+      .child(div().mt(4).text_size(11).text_color(t.muted).whitespace_normal().child(facts.join(" · ")))
+      .children(more.map((l) => div().text_size(11).text_color(t.muted).whitespace_normal().child(l)))
+      .child(v_flex().id("hm-backlog-detail").mt(10).pt(8).gap(2).border_t_1().border_color(t.border)
+        .children(String(e.detail ?? "").split("\n").map((l) => div().min_h(15).whitespace_normal().child(l))));
   }
 
   fail(r) {

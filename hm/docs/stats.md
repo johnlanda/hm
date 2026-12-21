@@ -46,7 +46,7 @@ Each planner recording and the `plan_id` update wait at most 250 ms for locks, t
 
 `hm stats [--repo <dir>] [--plan <id>] [--json]` prints outcome figures per plan and task. The module is `hm/src/stats.rs`; options are parsed as for `hm queue`.
 
-It only reads. With no `work.db` it prints `no work database` (JSON: empty `plans`, zero totals) and exits 0, also with `--plan`. The work database is opened as `hm queue` opens it and the run databases as it opens those, so rows a live supervisor has committed are read. All work database reads share one read transaction, each run database is read in one transaction. None of hm's locks is taken, no migration is run and hm writes no file (SQLite may create `-wal` and `-shm` files beside a database it opens read-only). The only optional column is `tasks.merged_at`; when it is absent, `approval_to_merge_secs` is null. Any other missing table or column is an error: exit 1 with `work database lacks <table>.<column>` (`<table>` alone for a missing table).
+It only reads. With no `work.db` it prints `no work database` (JSON: empty `plans`, zero totals) and exits 0, also with `--plan`. The work database is opened as `hm queue` opens it and the run databases as it opens those, so rows a live supervisor has committed are read. All work database reads share one read transaction, each run database is read in one transaction. None of hm's locks is taken, no migration is run and hm writes no file (SQLite may create `-wal` and `-shm` files beside a database it opens read-only). The only optional columns are `tasks.merged_at` and `attempts.number`; when the first is absent, `approval_to_merge_secs` is null, and when the second is, no usage row is matched to an attempt (`attempts_recorded` is 0 and builder and reviewer rows are `open`, or `did_not_merge` for a cancelled task). The `usage` table may be absent altogether (no rows), but if it exists it must have the columns of "The usage table" that are read. Any other missing table or column is an error: exit 1 with `work database lacks <table>.<column>` (`<table>` alone for a missing table).
 
 The report covers what the work database holds: a plan that was stored but never approved, and a task of an approved plan with no `tasks` row yet, are not listed. `approved` means only that the plan has an approvals row; it is not re-verified.
 
@@ -83,6 +83,30 @@ One object:
 
 `total` has the plan keys except `id`, `approved` and `task_lines`.
 
+### Usage figures
+
+A usage object sums rows of the `usage` table (a missing table means no rows):
+
+```
+{"rows":5,"input":40,"cache_read":454657,"cache_write":22335,
+ "cache_write_5m":0,"cache_write_1h":22335,"output":4464,"reasoning":null,
+ "tokens":481496,"cost_usd":0.18,"cost_rows":3}
+```
+
+Each figure is the sum of the non-NULL values and null when no row has one. `tokens` is input + cache_read + cache_write + output, null counting as 0. `cost_rows` is the number of rows with a cost. Sums use checked addition in Rust: a sum past i64::MAX is null in JSON and `overflow` in text, and so are `tokens` and any share that uses it; a dollar sum that is not finite is treated the same way. No price table is used and no cost is computed.
+
+Each task line has `usage` (every row with its plan id and task key: builder, reviewer and the planner rows of an amendment proposal) and `attempts_recorded` (its attempts with at least one row). Each plan has `usage` (every row with its plan id), `attempts_recorded`, `roles` (`builder`, `reviewer`, `planner`, `plan_reviewer`: a usage object plus `share_tokens` and `share_cost`, the role's tokens and dollars divided by those of the four roles, 0 to 1, null when the denominator is 0 or null or the role has no figure of that kind) and `spent`. `total` has the same over all rows. `unattributed` is a usage object for rows with plan id NULL (planner runs that stored no plan, and threads started by hand). With `--plan`, `total` covers only that plan's rows and `unattributed` is null. A plan id found only in `usage.plan_id` has no plan block; its rows count in `total` and in `planning_unapproved`.
+
+`spent` buckets, each a usage object, matching a row to its attempt by plan id, task key and attempt:
+
+- `merged`: rows of an approved attempt of a merged task.
+- `did_not_merge`: rows of a stalled attempt, or of any attempt of a cancelled task.
+- `open`: other builder and reviewer rows.
+- `planning_approved`: planner and plan_reviewer rows of a plan with an approvals row (amendment proposal rows too, which are also in their task's `usage`).
+- `planning_unapproved`: planner and plan_reviewer rows of a plan without one, and planner rows with plan id NULL (in the total only). That can include a run whose plan was stored but whose plan id could not be set.
+
+Limits: a stalled attempt whose commits a later attempt continued is still `did_not_merge`. Runs from before recording have no rows and read `not recorded`; there is no backfill and no log is read. An attempt counts as recorded with one row, which does not show that every run of it was recorded. Token totals and shares cover only the figures that were reported. `share_cost` is a share of the reported dollars only.
+
 ### Text
 
-One block per plan, then `total`: the task states, the attempts with first-round approvals, the review rounds, the actions, and a table with one row per task (state, attempts with approved and stalled counts, first round `yes`, `no` or `unknown`, rounds, blocking rounds, outside findings and the approval-to-merge time in hours with one decimal). Unknown figures read `unknown`.
+One block per plan, then `total`: the task states, the attempts with first-round approvals, the review rounds, the actions, the usage, each role with its share of tokens and of reported dollars (`n/a` when null), each `spent` bucket, and a table with one row per task (state, attempts with approved and stalled counts, first round `yes`, `no` or `unknown`, rounds, blocking rounds, outside findings, the approval-to-merge time in hours with one decimal, then in, cache read, cache write, of which 5 m, of which 1 h, out, reasoning and dollars). Unknown figures read `unknown`; a null token figure reads `-` and an overflow `overflow`. Dollars read `$0.84`, with ` (partial: 3 of 5 rows)` when `cost_rows` is below `rows`, `no dollar figure` when it is 0 and `not recorded` when there are no rows. Where `attempts_recorded` is below the attempts, the task, plan or total adds ` (2 of 3 attempts recorded)`. Without `--plan` the text ends with an `unattributed` block, left out when it has no rows.

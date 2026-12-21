@@ -259,6 +259,24 @@ fn read_usage(conn: &Connection) -> Result<Vec<UsageRow>> {
     if !work::has_table(conn, "usage")? {
         return Ok(Vec::new());
     }
+    for column in [
+        "role",
+        "plan_id",
+        "task_key",
+        "attempt",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cache_write_5m_tokens",
+        "cache_write_1h_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "cost_usd",
+    ] {
+        if !has_column(conn, "usage", column)? {
+            bail!("work database lacks usage.{column}");
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT role, plan_id, task_key, attempt, input_tokens, cache_read_tokens,
                 cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
@@ -588,12 +606,17 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
         }
     }
 
+    let usage_rows = read_usage(conn)?;
     let wanted: Vec<String> = match only {
         Some(id) => {
-            if !ids.contains(id) {
+            if ids.contains(id) {
+                vec![id.to_string()]
+            } else if usage_rows.iter().any(|r| r.plan.as_deref() == Some(id)) {
+                // A plan only in usage rows: no plan block, only the total.
+                Vec::new()
+            } else {
                 bail!("plan {id} has no rows in the work database");
             }
-            vec![id.to_string()]
         }
         None => {
             let mut v: Vec<String> = ids.into_iter().collect();
@@ -602,7 +625,6 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
         }
     };
 
-    let usage_rows = read_usage(conn)?;
     let mut owners = Owners {
         approved_plans: &approved_plans,
         states: BTreeMap::new(),
@@ -869,13 +891,15 @@ fn dollars(u: &Usage) -> String {
     if u.rows == 0 {
         return "not recorded".into();
     }
+    let partial = if u.cost_rows < u.rows {
+        format!(" (partial: {} of {} rows)", u.cost_rows, u.rows)
+    } else {
+        String::new()
+    };
     match u.cost {
-        Fig::Overflow => "overflow".into(),
+        Fig::Overflow => format!("overflow{partial}"),
         Fig::Absent => "no dollar figure".into(),
-        Fig::Val(c) if u.cost_rows < u.rows => {
-            format!("${c:.2} (partial: {} of {} rows)", u.cost_rows, u.rows)
-        }
-        Fig::Val(c) => format!("${c:.2}"),
+        Fig::Val(c) => format!("${c:.2}{partial}"),
     }
 }
 

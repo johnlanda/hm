@@ -808,6 +808,29 @@ fn task_sums_text_and_not_recorded() {
 
     let t = text(&fx, &[]);
     assert!(t.contains("cache write 20 (5 m 5, 1 h 15)"), "{t}");
+    let head = t
+        .lines()
+        .find(|l| l.trim_start().starts_with("task "))
+        .unwrap();
+    let arow = t
+        .lines()
+        .find(|l| l.trim_start().starts_with("a "))
+        .unwrap();
+    for (h, want) in [
+        ("in ", "140"),
+        ("cache read ", "100"),
+        ("cache write ", "20"),
+        ("of which 5 m", "5"),
+        ("of which 1 h", "15"),
+        ("out ", "10"),
+        ("reasoning", "-"),
+    ] {
+        let at = head
+            .find(h)
+            .unwrap_or_else(|| panic!("no header {h}: {head}"));
+        let cell = arow[at..].split_whitespace().next().unwrap();
+        assert_eq!(cell, want, "column {h}: {arow}");
+    }
     assert!(t.contains("$0.70 (partial: 2 of 3 rows)"), "{t}");
     assert!(t.contains("f (1 of 2 attempts recorded)"), "{t}");
     let dline = t
@@ -868,6 +891,17 @@ fn usage_only_plan_and_unattributed() {
     assert_eq!(v["unattributed"]["input"], 50);
     let t = text(&fx, &[]);
     assert!(t.contains("\nunattributed\n  in 50,"), "{t}");
+}
+
+#[test]
+fn plan_filter_on_a_usage_only_plan() {
+    let fx = usage_fx();
+    let v = fx.json(&["--plan", "p9"]);
+    assert_eq!(v["plans"].as_array().unwrap().len(), 0);
+    assert_eq!(v["total"]["usage"]["rows"], 2);
+    assert_eq!(v["total"]["spent"]["planning_unapproved"]["input"], 6);
+    assert_eq!(v["unattributed"], Value::Null);
+    assert!(!fx.hm(&["--plan", "p7"]).status.success());
 }
 
 #[test]

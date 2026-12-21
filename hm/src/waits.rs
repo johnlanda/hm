@@ -21,7 +21,7 @@ pub struct Wait {
 }
 
 /// `#<num>` for a URL ending in `/pull/<digits>`, else the URL itself.
-fn pr_ref(url: &str) -> String {
+pub(crate) fn pr_ref(url: &str) -> String {
     match url.rsplit_once("/pull/") {
         Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("#{n}"),
         _ => url.to_string(),

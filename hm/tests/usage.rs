@@ -281,3 +281,147 @@ fn db_or_report_of_err_is_none() {
     assert_eq!(usage::db_or_report(Err(anyhow::anyhow!("nope"))), None);
     assert!(usage::db_or_report(Ok("x".into())).is_some());
 }
+
+fn sink(db: &Path, thread: &str, dir: &str) -> usage::ThreadSink {
+    usage::ThreadSink {
+        db: db.to_path_buf(),
+        thread_id: thread.into(),
+        run_dir: dir.into(),
+    }
+}
+
+fn with_attempt(db: &Path) {
+    let c = Connection::open(db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE attempts (plan_id TEXT, key TEXT, number INTEGER, thread_id TEXT, run_dir BLOB);",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO attempts VALUES ('p1', 'a', 2, 'p1-a-2', ?1)",
+        [b"/runs/p1-a-2".as_slice()],
+    )
+    .unwrap();
+}
+
+type Owned = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn owned(db: &Path) -> Vec<Owned> {
+    let c = Connection::open(db).unwrap();
+    let mut st = c
+        .prepare("SELECT role, plan_id, task_key, attempt, round FROM usage ORDER BY id")
+        .unwrap();
+    st.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn two_models() -> Vec<usage::Figures> {
+    usage::from_claude_result(Some(&serde_json::from_str(CLAUDE).unwrap()))
+}
+
+#[test]
+fn a_sink_names_the_attempt_that_owns_the_thread_and_folder() {
+    let t = TempDir::new("sink-owner");
+    let db = t.0.join("work.db");
+    with_attempt(&db);
+    sink(&db, "p1-a-2", "/runs/p1-a-2").record("builder", 3, &two_models());
+    let rows = owned(&db);
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!(r.0, "builder");
+        assert_eq!(r.1.as_deref(), Some("p1"));
+        assert_eq!(r.2.as_deref(), Some("a"));
+        assert_eq!((r.3, r.4), (Some(2), Some(3)));
+    }
+}
+
+#[test]
+fn a_thread_without_an_attempt_or_in_another_folder_has_no_owner_fields() {
+    let t = TempDir::new("sink-none");
+    let db = t.0.join("work.db");
+    with_attempt(&db);
+    sink(&db, "other", "/runs/p1-a-2").record("reviewer", 1, &two_models());
+    sink(&db, "p1-a-2", "/elsewhere").record("reviewer", 1, &two_models());
+    let rows = owned(&db);
+    assert_eq!(rows.len(), 4);
+    for r in rows {
+        assert_eq!((r.1, r.2, r.3, r.4), (None, None, None, Some(1)));
+    }
+    let c = Connection::open(&db).unwrap();
+    let ids: Vec<String> = c
+        .prepare("SELECT thread_id FROM usage ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ids, ["other", "other", "p1-a-2", "p1-a-2"]);
+}
+
+#[test]
+fn a_sink_creates_a_missing_database() {
+    let t = TempDir::new("sink-create");
+    let db = t.0.join("sub").join("work.db");
+    sink(&db, "t", "/r").record("builder", 0, &two_models());
+    assert_eq!(count(&db), 2);
+    assert_eq!(owned(&db)[0].1, None);
+}
+
+#[test]
+fn a_builder_that_cannot_start_leaves_a_failed_row() {
+    use hm::engine::{Builder, BuilderInput};
+    use hm::model::{Kind, Message, MsgStatus, Reason};
+    let t = TempDir::new("sink-fail");
+    let db = t.0.join("work.db");
+    std::fs::create_dir_all(t.0.join("logs")).unwrap();
+    let mut b = hm::agents::ClaudeBuilder {
+        model: "m".into(),
+        settings: "s.json".into(),
+        logs: t.0.join("logs"),
+        session_file: t.0.join("session"),
+        gate_command: "sh gate.sh".into(),
+        allow: vec![],
+        usage: Some(sink(&db, "t", "/r")),
+    };
+    let message = Message {
+        id: 1,
+        thread_id: "t".into(),
+        kind: Kind::TaskAssign,
+        to: "builder".into(),
+        commit: None,
+        reason: Reason::None,
+        body: String::new(),
+        status: MsgStatus::Pending,
+        claim_gen: 0,
+        lease_until: None,
+        in_reply_to: None,
+    };
+    // The worktree does not exist, so the program cannot be started.
+    let input = BuilderInput {
+        worktree: &t.0.join("missing"),
+        message: &message,
+        task: "x",
+        previous_failure: None,
+        limit: Duration::from_secs(5),
+        round: 2,
+    };
+    assert!(b.turn(&input).is_err());
+    let c = Connection::open(&db).unwrap();
+    let (role, round, note, model): (String, i64, String, Option<String>) = c
+        .query_row("SELECT role, round, note, model FROM usage", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(model, None);
+    assert_eq!((role.as_str(), round), ("builder", 2));
+    assert!(note.starts_with("run failed: "), "{note}");
+}

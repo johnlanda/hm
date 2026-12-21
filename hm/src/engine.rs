@@ -200,6 +200,9 @@ pub struct BuilderInput<'a> {
     /// recent release reason in the store). `None` on a first attempt.
     pub previous_failure: Option<&'a str>,
     pub limit: Duration,
+    /// The thread's review rounds used: 0 for the first build, r for the
+    /// turn that answers review r.
+    pub round: i64,
 }
 
 /// What the reviewer said in an earlier round, as recorded in the store.
@@ -489,6 +492,7 @@ impl Engine {
             task: &self.cfg.task,
             previous_failure: previous_failure.as_deref(),
             limit,
+            round: t.round,
         };
 
         let turn = self.builder.turn(&input);

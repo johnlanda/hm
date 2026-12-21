@@ -199,6 +199,7 @@ pub struct ClaudeBuilder {
     pub session_file: PathBuf,
     pub gate_command: String,
     pub allow: Vec<String>,
+    pub usage: Option<crate::usage::ThreadSink>,
 }
 
 /// The builder's rules, including exactly which shell commands it may run.
@@ -332,14 +333,27 @@ impl Builder for ClaudeBuilder {
         let events = self
             .logs
             .join(format!("builder-message-{}.events.jsonl", input.message.id));
-        let done = proc::run_watched_to(cmd, input.limit, &events)?;
-        if done.stopped {
-            return Err(Stopped.into());
-        }
+        let done = match proc::run_watched_to(cmd, input.limit, &events) {
+            Ok(done) => done,
+            Err(e) => {
+                if let Some(sink) = &self.usage {
+                    let row = crate::usage::failed_row(None, None, &e);
+                    sink.record("builder", input.round, &[row]);
+                }
+                return Err(e);
+            }
+        };
         let result = done.stdout.lines().rev().find_map(|line| {
             let v: Value = serde_json::from_str(line).ok()?;
             (v.get("type").and_then(Value::as_str) == Some("result")).then_some((line, v))
         });
+        if let Some(sink) = &self.usage {
+            let rows = crate::usage::from_claude_result(result.as_ref().map(|r| &r.1));
+            sink.record("builder", input.round, &rows);
+        }
+        if done.stopped {
+            return Err(Stopped.into());
+        }
         let log = self
             .logs
             .join(format!("builder-message-{}.json", input.message.id));
@@ -452,6 +466,7 @@ pub struct CodexReviewer {
     pub logs: PathBuf,
     /// Passed as `-m`; `None` leaves the model to Codex's own configuration.
     pub model: Option<String>,
+    pub usage: Option<crate::usage::ThreadSink>,
 }
 
 impl CodexReviewer {
@@ -610,7 +625,26 @@ impl Reviewer for CodexReviewer {
             .arg(prompt)
             .current_dir(input.worktree);
         let events = out_file.with_extension("events.jsonl");
-        let done = proc::run_watched_to(cmd, input.limit, &events)?;
+        let started = std::time::Instant::now();
+        let done = proc::run_watched_to(cmd, input.limit, &events);
+        let ms = i64::try_from(started.elapsed().as_millis()).ok();
+        let done = match done {
+            Ok(done) => {
+                if let Some(sink) = &self.usage {
+                    let model = self.model.as_deref();
+                    let row = crate::usage::from_codex_stream(&done.stdout, model, ms);
+                    sink.record("reviewer", input.round, &[row]);
+                }
+                done
+            }
+            Err(e) => {
+                if let Some(sink) = &self.usage {
+                    let row = crate::usage::failed_row(self.model.as_deref(), ms, &e);
+                    sink.record("reviewer", input.round, &[row]);
+                }
+                return Err(e);
+            }
+        };
         if done.stopped {
             return Err(Stopped.into());
         }

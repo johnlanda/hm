@@ -40,6 +40,7 @@ fn run(body: &str, ids: &[i64]) -> (TempDir, Vec<anyhow::Result<hm::engine::Buil
         session_file: root.0.join("session"),
         gate_command: "sh gate.sh".into(),
         allow: vec![],
+        usage: None,
     };
     let reports = ids
         .iter()
@@ -63,6 +64,7 @@ fn run(body: &str, ids: &[i64]) -> (TempDir, Vec<anyhow::Result<hm::engine::Buil
                 task: "Do it.",
                 previous_failure: None,
                 limit: Duration::from_secs(30),
+                round: 0,
             })
         })
         .collect();

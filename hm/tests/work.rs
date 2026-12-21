@@ -142,7 +142,9 @@ impl Setup {
                  [ -f \"$D/protect1\" ] && case \"$t\" in *-1) mkdir -p .hm; echo x > .hm/x; git add .hm/x;; esac\n\
                  git commit -q -m work\n\
                  [ -f \"$D/linger\" ] && while [ -f \"$D/linger\" ]; do sleep 0.1; done\n\
-                 printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}}}}'\n"
+                 printf '{{\"type\":\"result\",\"session_id\":\"s1\",\"structured_output\":{{\"summary\":\"done\"}},\
+                 \"modelUsage\":{{\"claude-sonnet-5-5\":{{\"inputTokens\":5,\"outputTokens\":6,\
+                 \"costUSD\":0.5}}}}}}'\n"
             ),
         );
         script(
@@ -155,7 +157,9 @@ impl Setup {
                  case \"$t\" in *{stall}*) issues='[{{\"id\":\"i1\",\"severity\":\"blocking\",\
                  \"scope\":\"task\",\"summary\":\"bad\"}}]';; esac\n\
                  printf '{{\"commit\":\"%s\",\"approach_sound\":%s,\"summary\":\"s\",\"issues\":%s}}' \
-                 \"$c\" \"$sound\" \"$issues\" > \"$out\"\n"
+                 \"$c\" \"$sound\" \"$issues\" > \"$out\"\n\
+                 echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\
+                 \"cached_input_tokens\":40,\"output_tokens\":7}}}}'\n"
             ),
         );
         // A `gh` that opens pull request 1 and 2 in turn and shows what the
@@ -405,6 +409,22 @@ fn three_independent_tasks_run_two_at_a_time_and_all_are_approved() {
             .contains("max_parallel: 2")
     );
     assert!(dir.join("supervisor.log").exists());
+    // Each attempt's builder and reviewer runs left rows tied to it.
+    for (role, model, input) in [("builder", "claude-sonnet-5-5", 5), ("reviewer", "", 60)] {
+        let (n, m, i): (i64, Option<String>, Option<i64>) = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*), MIN(model), MIN(input_tokens) FROM usage
+                 WHERE role = ?1 AND plan_id = ?2 AND task_key = 'a' AND attempt = 1
+                   AND thread_id = ?3",
+                rusqlite::params![role, id, format!("{id}-a-1")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(n >= 1, "{role}");
+        assert_eq!(m.unwrap_or_default(), model, "{role}");
+        assert_eq!(i, Some(input), "{role}");
+    }
 }
 
 #[test]

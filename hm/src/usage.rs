@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, TransactionBehavior, params};
+use std::os::unix::ffi::OsStrExt;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::engine::system_clock;
@@ -291,8 +293,18 @@ pub struct Owner<'a> {
 pub fn insert(db: &Path, owner: &Owner, rows: &[Figures], wait: Duration) -> Result<()> {
     let deadline = Instant::now() + wait;
     let _scope = DeadlineScope::set(deadline);
-    let expired = || anyhow!("the wait of {wait:?} ran out");
     let mut conn = open_inner(db, deadline)?;
+    insert_on(&mut conn, deadline, owner, rows)
+}
+
+/// The insert on an open connection, under a deadline already in force.
+fn insert_on(
+    conn: &mut Connection,
+    deadline: Instant,
+    owner: &Owner,
+    rows: &[Figures],
+) -> Result<()> {
+    let expired = || anyhow!("the usage recording ran out of time");
     if Instant::now() >= deadline {
         return Err(expired());
     }
@@ -344,6 +356,74 @@ pub fn insert(db: &Path, owner: &Owner, rows: &[Figures], wait: Duration) -> Res
 pub fn record(db: &Path, owner: &Owner, rows: &[Figures], wait: Duration) {
     if let Err(e) = insert(db, owner, rows, wait) {
         eprintln!("hm: usage not recorded: {e:#}");
+    }
+}
+
+/// How long a thread's recording waits for locks in all: a quarter of the
+/// 2 s the engine keeps in hand before a claim expires.
+const SINK_WAIT: Duration = Duration::from_millis(500);
+
+/// Where the runs of one supervised thread record their usage.
+#[derive(Debug, Clone)]
+pub struct ThreadSink {
+    pub db: PathBuf,
+    pub thread_id: String,
+    pub run_dir: PathBuf,
+}
+
+impl ThreadSink {
+    /// Record `rows` for this thread's `role`, owned by its attempt when the
+    /// database has one for this thread id and run folder. Never fails: an
+    /// error is printed on stderr.
+    pub fn record(&self, role: &str, round: i64, rows: &[Figures]) {
+        if let Err(e) = self.try_record(role, round, rows) {
+            eprintln!("hm: usage not recorded: {e:#}");
+        }
+    }
+
+    fn try_record(&self, role: &str, round: i64, rows: &[Figures]) -> Result<()> {
+        let deadline = Instant::now() + SINK_WAIT;
+        let mut conn = open_until(&self.db, deadline)?;
+        let _scope = DeadlineScope::set(deadline);
+        let has_table = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attempts'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let attempt: Option<(String, String, i64)> = if has_table {
+            conn.query_row(
+                "SELECT plan_id, key, number FROM attempts WHERE thread_id = ? AND run_dir = ?",
+                params![self.thread_id, self.run_dir.as_os_str().as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let owner = Owner {
+            role,
+            plan_id: attempt.as_ref().map(|a| a.0.as_str()),
+            task_key: attempt.as_ref().map(|a| a.1.as_str()),
+            attempt: attempt.as_ref().map(|a| a.2),
+            round: Some(round),
+            thread_id: Some(&self.thread_id),
+            planner_run: None,
+        };
+        insert_on(&mut conn, deadline, &owner, rows)
+    }
+}
+
+/// The row of a run that did not finish: no figures, the first line of why.
+pub fn failed_row(model: Option<&str>, duration_ms: Option<i64>, err: &anyhow::Error) -> Figures {
+    let msg = format!("{err:#}");
+    Figures {
+        model: model.map(str::to_string),
+        duration_ms,
+        note: Some(format!("run failed: {}", msg.lines().next().unwrap_or(""))),
+        ..Figures::default()
     }
 }
 

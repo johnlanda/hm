@@ -72,6 +72,17 @@ pub struct Record {
     pub finished_at: u64,
     pub gate: GateResult,
     pub review: ReviewResult,
+    /// The backlog entries filed from this result; absent when the backlog
+    /// could not be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed: Option<Filed>,
+}
+
+/// The ids of the backlog entries filed for a record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filed {
+    pub gate: Option<i64>,
+    pub parts: Vec<i64>,
 }
 
 fn one_line(s: &str) -> String {
@@ -617,13 +628,95 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
         finished_at: now().max(started_at),
         gate,
         review,
+        filed: None,
     };
     write_record(&plan_dir, &record)?;
+    let record = file_results(repo, &plan_dir, record);
     // Only a folder this run made, and only once the record is stored.
     if let Some(folder) = created {
         let _ = fs::remove_dir_all(folder);
     }
     Ok(record)
+}
+
+/// File a failed gate and the parts that are partly met or missing into the
+/// repository backlog, and store the ids in the record. A backlog that cannot
+/// be used leaves `filed` absent and costs one line on stderr.
+fn file_results(repo: &Path, plan_dir: &Path, record: Record) -> Record {
+    // Neither step ran: there is nothing to file.
+    if matches!(record.gate, GateResult::DidNotRun { .. })
+        && matches!(record.review, ReviewResult::DidNotRun { .. })
+    {
+        return record;
+    }
+    match file_entries(repo, &record) {
+        Ok(filed) => {
+            let stored = Record {
+                filed: Some(filed),
+                ..record.clone()
+            };
+            match write_record(plan_dir, &stored) {
+                Ok(()) => stored,
+                Err(e) => {
+                    eprintln!("acceptance: the filed ids were not stored: {e:#}");
+                    record
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("acceptance: the backlog was not filled: {e:#}");
+            record
+        }
+    }
+}
+
+fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
+    use crate::backlog::{Backlog, Filer, NewEntry, Severity};
+    use crate::filing;
+    let mut backlog = Backlog::open_waiting(repo, filing::COPY_WAIT)?;
+    let plan = &record.plan;
+    let created = i64::try_from(now()).unwrap_or(i64::MAX);
+    let entry = |severity, key: String, title: String, detail: String| NewEntry {
+        title,
+        detail,
+        severity,
+        filed_by: Filer::Reviewer,
+        source_run: Some(format!("acceptance:{plan}")),
+        source_key: Some(key),
+        commit: record.commit.clone(),
+        created,
+    };
+    let mut filed = Filed {
+        gate: None,
+        parts: Vec::new(),
+    };
+    if let GateResult::Failed { tail, .. } = &record.gate {
+        let branch = record.branch.as_deref().unwrap_or("the destination");
+        let e = entry(
+            Severity::Serious,
+            "gate".to_string(),
+            filing::title_of(&format!("the gate fails on {branch} after {plan}")),
+            tail.clone(),
+        );
+        filed.gate = Some(backlog.file(&e)?);
+    }
+    if let ReviewResult::Done { parts, .. } = &record.review {
+        for p in parts.iter().filter(|p| p.verdict != Verdict::Met) {
+            let word = if p.verdict == Verdict::Partly {
+                "partly"
+            } else {
+                "missing"
+            };
+            let e = entry(
+                Severity::Minor,
+                format!("part:{}", git::hash_bytes_sha1(p.part.as_bytes())?),
+                filing::title_of(&format!("{plan}: {word}: {}", p.part)),
+                format!("{}\n\n{}", p.part, p.evidence),
+            );
+            filed.parts.push(backlog.file(&e)?);
+        }
+    }
+    Ok(filed)
 }
 
 /// Make the run's folder, closed to other users, failing if it exists.
@@ -741,6 +834,7 @@ mod tests {
                     },
                 ],
             },
+            filed: None,
         };
         assert_eq!(
             describe(&r),

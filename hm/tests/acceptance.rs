@@ -585,3 +585,70 @@ fn an_events_file_that_cannot_be_written_stops_the_run() {
     assert!(!fx.plan_dir().join("acceptance.json").exists());
     assert!(!fx.state().join("codex_head").exists());
 }
+
+fn backlog(fx: &Fx) -> Vec<hm::backlog::Entry> {
+    hm::backlog::Backlog::open_waiting(&fx.repo, Duration::from_secs(5))
+        .unwrap()
+        .list(hm::backlog::Filter::All)
+        .unwrap()
+}
+
+#[test]
+fn parts_and_a_failed_gate_are_filed_once() {
+    let fx = Fx::new("filing", "merged", true);
+    fx.gate("echo boom >&2\nexit 1\n");
+    let first = fx.run().unwrap();
+    let filed = first.filed.clone().unwrap();
+    assert!(filed.gate.is_some());
+    assert_eq!(filed.parts.len(), 2);
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 3);
+    let gate = entries.iter().find(|e| Some(e.id) == filed.gate).unwrap();
+    assert_eq!(gate.severity, hm::backlog::Severity::Serious);
+    assert_eq!(gate.title, "the gate fails on main after p1");
+    assert_eq!(gate.source_run.as_deref(), Some("acceptance:p1"));
+    assert_eq!(gate.source_key.as_deref(), Some("gate"));
+    assert_eq!(gate.commit.as_deref(), Some(fx.tip.as_str()));
+    assert!(gate.detail.contains("boom"));
+    let part = entries.iter().find(|e| e.id == filed.parts[0]).unwrap();
+    assert_eq!(part.severity, hm::backlog::Severity::Minor);
+    assert_eq!(part.title, "p1: partly: adds c");
+    assert_eq!(part.detail, "adds c\n\nc.txt is short");
+    assert!(part.source_key.as_deref().unwrap().starts_with("part:"));
+    let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
+    assert_eq!(v["filed"]["parts"].as_array().unwrap().len(), 2);
+
+    let second = fx.run().unwrap();
+    assert_eq!(second.filed, first.filed);
+    assert_eq!(backlog(&fx).len(), 3);
+}
+
+#[test]
+fn nothing_to_file_stores_empty_ids() {
+    let fx = Fx::new("nofile", "merged", true);
+    std::fs::write(
+        fx.state().join("answer"),
+        r#"{"summary":"s","parts":[{"part":"p","verdict":"met","evidence":"e"}]}"#,
+    )
+    .unwrap();
+    let r = fx.run().unwrap();
+    let filed = r.filed.unwrap();
+    assert_eq!((filed.gate, filed.parts), (None, vec![]));
+    assert!(backlog(&fx).is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
+    assert!(v["filed"]["gate"].is_null());
+}
+
+#[test]
+fn a_failed_gate_is_filed_when_the_answer_is_invalid() {
+    let fx = Fx::new("gateonly", "merged", true);
+    fx.gate("exit 1\n");
+    std::fs::write(fx.state().join("answer"), r#"{"summary":"s","parts":[]}"#).unwrap();
+    let r = fx.run().unwrap();
+    assert!(matches!(r.review, ReviewResult::DidNotRun { .. }));
+    let filed = r.filed.unwrap();
+    assert!(filed.gate.is_some() && filed.parts.is_empty());
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].severity, hm::backlog::Severity::Serious);
+}

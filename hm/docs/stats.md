@@ -41,3 +41,48 @@ A planner run of `hm plan --goal` has `role` `planner` and its run id in `planne
 The plan reviewer's one `codex` run leaves one row, `role` `plan_reviewer`, with the plan's `plan_id`, summed as in "Codex"; a run that could not be started leaves the `run failed` row.
 
 Each planner recording and the `plan_id` update wait at most 250 ms for locks, the plan review's recording 500 ms. A failed recording prints `hm: usage not recorded: <error>` on stderr and changes nothing else. So does a database path that cannot be found: no row is recorded for that run. A failed `plan_id` update prints `hm: usage not attributed to <plan id>: <error>`; the rows already recorded stay, and the rows whose `plan_id` could not be set stay unattributed (NULL).
+
+## `hm stats`
+
+`hm stats [--repo <dir>] [--plan <id>] [--json]` prints outcome figures per plan and task. The module is `hm/src/stats.rs`; options are parsed as for `hm queue`.
+
+It only reads. With no `work.db` it prints `no work database` (JSON: empty `plans`, zero totals) and exits 0, also with `--plan`. The work database is opened as `hm queue` opens it and the run databases as it opens those, so rows a live supervisor has committed are read. All work database reads share one read transaction, each run database is read in one transaction. None of hm's locks is taken, no migration is run and hm writes no file (SQLite may create `-wal` and `-shm` files beside a database it opens read-only). A missing table or column (for example `merged_at`) reads as empty or unknown.
+
+The report covers what the work database holds: a plan that was stored but never approved, and a task of an approved plan with no `tasks` row yet, are not listed. `approved` means only that the plan has an approvals row; it is not re-verified.
+
+### Definitions
+
+- Plans are the ids with rows in `tasks`, `approvals` or `actions`, ordered by number. With `--plan` only that plan; an id with no rows exits 1 with `plan <id> has no rows in the work database`. With `--plan`, `total` equals that plan's figures: no other plan and no action without a plan is counted.
+- Tasks by state: `merged`, `cancelled`, `needs_person`, and `open` (any other state).
+- Attempts: total, `approved`, `stalled` and `open` (no outcome yet).
+- `rounds` of a task: the sum of `threads.round` from each attempt's `run.db` (the row whose id is the attempt's thread id). A round counts a review request, also one that got no verdict.
+- The verdicts of a thread are the bodies of its `review.feedback` messages and `notice` messages, in order, that parse as `engine::Verdict`.
+- `blocking_rounds`: the verdicts with at least one issue of severity `blocking`, of either scope. `outside_blocking`: the distinct issue ids with scope `outside` and severity `blocking`. Both are counted per attempt and summed over the attempts.
+- `rounds`, `blocking_rounds` and `outside_blocking` are null (unknown) when the `run.db` of any attempt cannot be read.
+- `first_round`: true when the task has exactly one attempt, it is approved and its round is 1; null when that cannot be known; false otherwise. In a plan's figures, `first_round.of` is the number of tasks that have attempts and `approved` those among them that are true.
+- `approval_to_merge_secs`: `tasks.merged_at` minus `approvals.approved_at` of the approval named by the newest approved attempt; null if either is missing.
+- Plan and total figures of rounds, blocking rounds and outside findings are over the known tasks; `unknown_tasks` counts the others.
+- `actions`: rows of `actions` counted by name (the total also counts rows with no plan).
+
+### JSON
+
+One object:
+
+```
+{"version":1,"plans":[{"id":"p54","approved":true,
+ "tasks":{"merged":3,"cancelled":1,"needs_person":1,"open":0},
+ "attempts":{"total":6,"approved":4,"stalled":2,"open":0},
+ "first_round":{"approved":2,"of":5},
+ "rounds":{"total":11,"unknown_tasks":2},"blocking_rounds":4,"outside_blocking":1,
+ "actions":{"continue":2},
+ "task_lines":[{"key":"a","state":"merged","attempts":1,"approved":1,
+   "stalled":0,"rounds":1,"blocking_rounds":0,"outside_blocking":0,"first_round":true,
+   "approval_to_merge_secs":12600}]}],
+ "total":{...}}
+```
+
+`total` has the plan keys except `id`, `approved` and `task_lines`.
+
+### Text
+
+One block per plan, then `total`: the task states, the attempts with first-round approvals, the review rounds, the actions, and a table with one row per task (state, attempts with approved and stalled counts, first round `yes`, `no` or `unknown`, rounds, blocking rounds, outside findings and the approval-to-merge time in hours with one decimal). Unknown figures read `unknown`.

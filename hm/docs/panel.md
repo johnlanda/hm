@@ -156,7 +156,9 @@ P10. **Needs you.** A list at the top of everything waiting on the person,
         on, so a stack reads bottom first. The count is the plan's
         `planned` tasks. The line does not say which merge lets which
         task start; the wait line of each task says that. It has no
-        action;
+        action besides `View pull request`, a button shown when the line
+        carries a non-empty `pr_url`, which opens that URL as the `ready`
+        button does. The panel only opens what `hm` gives;
      6. a plan that is halted. A plan never approved is listed as waiting
         for the person's approval, in a neutral colour; a plan changed
         since it was approved, or that no longer loads, is listed as
@@ -248,6 +250,12 @@ P15. Actions that change what will happen open a dialog that shows exactly
      | Hold / Release | repository | `hm hold` / `hm release` |
      | Publish | attempt | `hm pr --run-dir <dir>` |
      | Clean up | attempt | `hm clean --run-dir <dir>`, with `--abandon` when `hm` says the attempt was abandoned |
+
+     The Approve dialog shows the forecast of the preview as given: when
+     `forecast` has a string `summary` and a string `note`, they are two
+     lines before `Tasks:`; under each task, after its `needs:` line, a
+     line `starts: <text>` when the task's `forecast.text` is a string. A
+     missing member shows nothing. The panel computes and parses nothing.
 
      The Reword dialog shows the stalled attempt and the text of the task
      before, above the text after, as `--preview` reports them. The

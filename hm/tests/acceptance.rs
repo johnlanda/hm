@@ -557,9 +557,23 @@ fn the_run_folder_stays_when_the_record_cannot_be_written() {
 fn a_refusal_does_not_touch_the_database() {
     let fx = Fx::new("readonly", "running", true);
     let db = approval::db_path(&fx.repo).unwrap();
+    // Nothing else has the database open: a closed WAL database.
+    let _ = std::fs::remove_file(db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    let entries = |d: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let dir = db.parent().unwrap().to_path_buf();
+    let names = entries(&dir);
     let before = std::fs::read(&db).unwrap();
     assert!(fx.run().is_err());
     assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert_eq!(entries(&dir), names);
 }
 
 #[test]

@@ -244,7 +244,7 @@ fn snapshot(repo: &Path, id: &str, plan: &Plan) -> Result<Snapshot> {
         bail!("{id} has no task rows");
     }
     // Read only: a refusal changes nothing, not even a migration.
-    let conn = crate::queue::open_read_only(&db)?;
+    let conn = crate::queue::open_run_db(&db)?;
     let rows = work::task_rows(&conn, id, plan)?;
     if plan.tasks.is_empty() || rows.len() != plan.tasks.len() {
         bail!("{id} has no task rows for every task");

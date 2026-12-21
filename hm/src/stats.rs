@@ -115,6 +115,40 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     )?)
 }
 
+/// The tables and columns the figures are read from. `tasks.merged_at` is
+/// the only optional one; it is not listed.
+const REQUIRED: &[(&str, &[&str])] = &[
+    ("tasks", &["plan_id", "key", "state"]),
+    (
+        "attempts",
+        &[
+            "id",
+            "plan_id",
+            "key",
+            "thread_id",
+            "run_dir",
+            "outcome",
+            "approval_id",
+        ],
+    ),
+    ("approvals", &["id", "plan_id", "approved_at"]),
+    ("actions", &["plan_id", "action"]),
+];
+
+fn check_schema(conn: &Connection) -> Result<()> {
+    for (table, columns) in REQUIRED {
+        if !work::has_table(conn, table)? {
+            bail!("work database lacks {table}");
+        }
+        for column in *columns {
+            if !has_column(conn, table, column)? {
+                bail!("work database lacks {table}.{column}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn plan_order(id: &str) -> (u64, String) {
     let n = id
         .strip_prefix('p')
@@ -180,8 +214,8 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     let mut approvals: BTreeMap<i64, i64> = BTreeMap::new();
     let mut approved_plans: BTreeSet<String> = BTreeSet::new();
     let mut tasks: BTreeMap<String, Vec<(String, String, Option<i64>)>> = BTreeMap::new();
-    // A column that is missing reads as NULL, and a row without the
-    // columns that identify it is skipped.
+    check_schema(conn)?;
+    // Only `tasks.merged_at` may be absent; it reads as NULL.
     let col = |table: &str, name: &str| -> Result<String> {
         Ok(if has_column(conn, table, name)? {
             name.to_string()
@@ -189,7 +223,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
             "NULL".to_string()
         })
     };
-    if work::has_table(conn, "tasks")? {
+    {
         let mut stmt = conn.prepare(&format!(
             "SELECT {}, {}, {}, {} FROM tasks ORDER BY 2",
             col("tasks", "plan_id")?,
@@ -219,7 +253,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
             ));
         }
     }
-    if work::has_table(conn, "approvals")? {
+    {
         let mut stmt = conn.prepare(&format!(
             "SELECT {}, {}, {} FROM approvals",
             col("approvals", "id")?,
@@ -244,7 +278,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
         }
     }
     let mut actions: Vec<(Option<String>, String)> = Vec::new();
-    if work::has_table(conn, "actions")? {
+    {
         let mut stmt = conn.prepare(&format!(
             "SELECT {}, {} FROM actions",
             col("actions", "plan_id")?,
@@ -266,7 +300,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
         }
     }
     let mut attempts: BTreeMap<(String, String), Vec<AttemptRow>> = BTreeMap::new();
-    if work::has_table(conn, "attempts")? {
+    {
         let mut stmt = conn.prepare(&format!(
             "SELECT {}, {}, {}, {}, {}, {} FROM attempts ORDER BY {}",
             col("attempts", "plan_id")?,
@@ -275,12 +309,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
             col("attempts", "run_dir")?,
             col("attempts", "outcome")?,
             col("attempts", "approval_id")?,
-            // Without an id the stored order stands.
-            if has_column(conn, "attempts", "id")? {
-                "id"
-            } else {
-                "rowid"
-            },
+            "id",
         ))?;
         for row in stmt.query_map([], |r| {
             Ok((

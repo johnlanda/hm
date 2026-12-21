@@ -505,62 +505,57 @@ fn old_database_without_merged_at_or_tables() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let c = Connection::open(path).unwrap();
     c.execute_batch(
-        "CREATE TABLE tasks (plan_id TEXT, key TEXT, state TEXT, reason TEXT, pr_url TEXT, merge_commit TEXT);
-         INSERT INTO tasks (plan_id, key, state) VALUES ('p1', 'a', 'merged');",
+        "CREATE TABLE tasks (plan_id TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL);
+         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, thread_id TEXT,
+             run_dir BLOB, approval_id INTEGER, outcome TEXT);
+         CREATE TABLE approvals (id INTEGER PRIMARY KEY, plan_id TEXT, approved_at INTEGER);
+         CREATE TABLE actions (plan_id TEXT, action TEXT);
+         INSERT INTO approvals VALUES (1, 'p1', 100);
+         INSERT INTO tasks VALUES ('p1', 'a', 'merged');
+         INSERT INTO attempts VALUES (1, 'p1', 'a', 'ta', NULL, 1, 'approved');",
     )
     .unwrap();
     let v = fx.json(&[]);
     let a = line(plan(&v, "p1"), "a").clone();
     assert!(a["approval_to_merge_secs"].is_null());
-    assert_eq!(a["attempts"], 0);
-    assert_eq!(plan(&v, "p1")["approved"], false);
+    assert_eq!(a["attempts"], 1);
+    assert_eq!(plan(&v, "p1")["approved"], true);
 }
 
 #[test]
-fn partial_schema_keeps_the_figures_it_has() {
+fn any_other_missing_column_or_table_is_an_error() {
+    for (drop, message) in [
+        ("actions.plan_id", "work database lacks actions.plan_id"),
+        (
+            "approvals.approved_at",
+            "work database lacks approvals.approved_at",
+        ),
+        (
+            "attempts.approval_id",
+            "work database lacks attempts.approval_id",
+        ),
+        ("tasks.state", "work database lacks tasks.state"),
+    ] {
+        let fx = Fx::new();
+        let c = fx.work();
+        let (table, column) = drop.split_once('.').unwrap();
+        c.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+            .unwrap();
+        let o = fx.hm(&[]);
+        assert_eq!(o.status.code(), Some(1), "{drop}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(message),
+            "{drop}: {o:?}"
+        );
+    }
     let fx = Fx::new();
-    let path = fx.db_path();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let c = Connection::open(path).unwrap();
-    c.execute_batch(
-        "CREATE TABLE tasks (plan_id TEXT, key TEXT);
-         CREATE TABLE approvals (id INTEGER PRIMARY KEY, plan_id TEXT);
-         CREATE TABLE actions (plan_id TEXT, action TEXT);
-         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, outcome TEXT);
-         INSERT INTO tasks VALUES ('p1', 'a');
-         INSERT INTO approvals (plan_id) VALUES ('p1');
-         INSERT INTO actions VALUES (NULL, 'hold'), ('p1', 'cont');
-         INSERT INTO attempts (plan_id, key, outcome) VALUES ('p1', 'a', 'approved');",
-    )
-    .unwrap();
-    let v = fx.json(&[]);
-    let p = plan(&v, "p1");
-    assert_eq!(p["approved"], true);
-    assert_eq!(p["tasks"]["open"], 1);
-    assert_eq!(p["attempts"]["approved"], 1);
-    let a = line(p, "a");
-    assert!(a["approval_to_merge_secs"].is_null());
-    assert!(a["rounds"].is_null());
-    assert_eq!(v["total"]["actions"], json!({"hold": 1, "cont": 1}));
-    assert_eq!(p["actions"], json!({"cont": 1}));
-}
-
-#[test]
-fn plan_ids_survive_incomplete_detail_rows() {
-    let fx = Fx::new();
-    let path = fx.db_path();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let c = Connection::open(path).unwrap();
-    c.execute_batch(
-        "CREATE TABLE tasks (plan_id TEXT);
-         CREATE TABLE actions (plan_id TEXT);
-         INSERT INTO tasks VALUES ('p1');
-         INSERT INTO actions VALUES ('p2');",
-    )
-    .unwrap();
-    let v = fx.json(&[]);
-    plan(&v, "p1");
-    plan(&v, "p2");
+    let c = fx.work();
+    c.execute_batch("DROP TABLE approvals").unwrap();
+    let o = fx.hm(&["--json"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("work database lacks approvals"), "{err}");
+    assert!(!err.contains("approvals."), "{err}");
 }
 
 #[test]
@@ -571,7 +566,10 @@ fn missing_run_dir_is_unknown_not_the_current_directory() {
     let c = Connection::open(path).unwrap();
     c.execute_batch(
         "CREATE TABLE tasks (plan_id TEXT, key TEXT, state TEXT);
-         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, thread_id TEXT, outcome TEXT);
+         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, thread_id TEXT,
+             run_dir BLOB, approval_id INTEGER, outcome TEXT);
+         CREATE TABLE approvals (id INTEGER PRIMARY KEY, plan_id TEXT, approved_at INTEGER);
+         CREATE TABLE actions (plan_id TEXT, action TEXT);
          INSERT INTO tasks VALUES ('p1', 'a', 'merged');
          INSERT INTO attempts (plan_id, key, thread_id, outcome) VALUES ('p1', 'a', 'ta', 'approved');",
     )

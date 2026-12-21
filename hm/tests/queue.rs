@@ -356,6 +356,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         assert_eq!(
             keys(p),
             [
+                "acceptance",
                 "actions",
                 "approval",
                 "approval_id",
@@ -2553,4 +2554,200 @@ fn preview_and_queue_forecast_how_each_task_starts() {
         Value::Null
     );
     assert!(!fx.ok(&["queue"]).contains("forecast:"));
+}
+
+/// A one-task plan whose task is merged, so the plan is finished; returns
+/// its id and its stored folder.
+fn finished_plan(fx: &Fx) -> (String, PathBuf) {
+    let id = imported(fx, &[("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    let stored = plan::load_stored(&id, &fx.repo).unwrap();
+    work::ensure_tasks(&mut fx.db(), &id, &stored).unwrap();
+    fx.set(
+        &id,
+        "a",
+        "merged",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    (id, dir)
+}
+
+fn acceptance_record(id: &str, review: Value, gate: Value) -> Value {
+    json!({"version": 1, "plan": id, "commit": "abc", "branch": "main",
+           "started_at": 10, "finished_at": 20, "gate": gate, "review": review})
+}
+
+fn done_review() -> Value {
+    json!({"state": "done", "summary": "mostly",
+           "parts": [
+               {"part": "one", "verdict": "met", "evidence": "e1"},
+               {"part": "two", "verdict": "partly", "evidence": "e2"},
+               {"part": "three", "verdict": "missing", "evidence": "e3"}]})
+}
+
+fn plan_of(fx: &Fx, id: &str) -> Value {
+    let v = queue_json(fx);
+    v["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn abs(dir: &Path) -> String {
+    std::path::absolute(dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn a_finished_plan_shows_its_acceptance_in_text_and_json() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    assert_eq!(plan_of(&fx, &id)["acceptance"], Value::Null);
+    assert!(fx.ok(&["queue"]).starts_with(&format!("{id}  finished\n")));
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let rec = acceptance_record(&id, done_review(), gate.clone());
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "done", "dir": abs(&dir), "commit": "abc", "branch": "main",
+               "summary": "mostly", "met": 1, "partly": 1, "missing": 1,
+               "parts": done_review()["parts"], "gate": gate})
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains(&format!(
+            "{id}  finished  acceptance: 1 met, 1 partly, 1 missing; gate passed\n"
+        )),
+        "{text}"
+    );
+    // A failed gate and a gate that did not run.
+    let failed = json!({"state": "failed", "duration_ms": 5, "tail": "t"});
+    let rec = acceptance_record(&id, done_review(), failed);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert!(fx.ok(&["queue"]).contains("; gate failed\n"));
+    let gate = json!({"state": "did not run", "reason": "g"});
+    let rec = acceptance_record(&id, done_review(), gate);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert!(fx.ok(&["queue"]).contains("; gate did not run\n"));
+}
+
+#[test]
+fn a_review_that_did_not_run_and_a_missing_record_show_as_did_not_run() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let review = json!({"state": "did not run", "reason": "no codex"});
+    let rec = acceptance_record(&id, review, gate.clone());
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "did not run", "reason": "no codex", "dir": abs(&dir), "gate": gate})
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains(&format!("{id}  finished  acceptance did not run\n")),
+        "{text}"
+    );
+    // A lock that nobody holds and no record.
+    std::fs::remove_file(dir.join("acceptance.json")).unwrap();
+    std::fs::write(dir.join("acceptance.lock"), "").unwrap();
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "did not run", "reason": "the acceptance ended without a record",
+               "dir": abs(&dir), "gate": null})
+    );
+    assert!(fx.ok(&["queue"]).contains("acceptance did not run\n"));
+}
+
+#[test]
+fn a_held_lock_is_a_running_acceptance_and_an_unfinished_plan_has_none() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    let lock = std::fs::File::create(dir.join("acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "running", "dir": abs(&dir)})
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains(&format!("{id}  finished  acceptance running\n")),
+        "{text}"
+    );
+    drop(lock);
+    // A plan that is not finished shows nothing, even with a record.
+    let other = imported(&fx, &[("a", &[])]);
+    let odir = plan::stored_dir(&fx.repo, &other).unwrap();
+    let rec = acceptance_record(
+        &other,
+        done_review(),
+        json!({"state": "passed", "duration_ms": 1}),
+    );
+    std::fs::write(odir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(plan_of(&fx, &other)["acceptance"], Value::Null);
+    assert!(!fx.ok(&["queue"]).contains("acceptance:"));
+}
+
+fn file_gate(fx: &Fx, plan: &str, title: &str) -> i64 {
+    use hm::backlog::{Backlog, Filer, NewEntry, Severity};
+    Backlog::open(&fx.repo)
+        .unwrap()
+        .file(&NewEntry {
+            title: title.into(),
+            detail: "tail".into(),
+            severity: Severity::Serious,
+            filed_by: Filer::Reviewer,
+            source_run: Some(format!("acceptance:{plan}")),
+            source_key: Some("gate".into()),
+            commit: None,
+            created: 1,
+        })
+        .unwrap()
+}
+
+fn gate_lines(fx: &Fx) -> Vec<Value> {
+    queue_json(fx)["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == "gate_fails")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn an_open_gate_entry_is_a_need_until_it_is_closed() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    assert!(gate_lines(&fx).is_empty());
+    let n = file_gate(&fx, &id, &format!("the gate fails on main after {id}"));
+    let want = json!({"id": format!("gate_fails:{id}"), "kind": "gate_fails",
+        "text": format!("the gate fails on main after {id}: see backlog {n}"),
+        "plan": id, "key": null, "thread": null, "actions": []});
+    // No acceptance.json at all.
+    assert_eq!(gate_lines(&fx), std::slice::from_ref(&want));
+    assert!(fx.ok(&["queue"]).contains(&format!(
+        "Needs you:\n  the gate fails on main after {id}: see backlog {n}\n"
+    )));
+    // A record with a passed gate does not remove it.
+    let rec = acceptance_record(
+        &id,
+        done_review(),
+        json!({"state": "passed", "duration_ms": 1}),
+    );
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(gate_lines(&fx), std::slice::from_ref(&want));
+    // Nor does a task that is no longer merged.
+    fx.set(&id, "a", "planned", None, None);
+    assert_eq!(gate_lines(&fx), std::slice::from_ref(&want));
+    // Closing the entry does.
+    fx.ok(&["backlog", "close", "--id", &n.to_string()]);
+    assert!(gate_lines(&fx).is_empty());
 }

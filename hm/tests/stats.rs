@@ -312,6 +312,53 @@ fn blocking_rounds_and_distinct_outside_findings() {
 }
 
 #[test]
+fn same_outside_issue_in_two_attempts_counts_once() {
+    let fx = Fx::new();
+    let c = fx.work();
+    task(&c, "p1", "a", "merged", None);
+    let msg = |ids: &[&str]| {
+        let issues: Vec<Value> = ids
+            .iter()
+            .map(|i| issue(i, "blocking", "outside"))
+            .collect();
+        verdict(json!(issues))
+    };
+    let d1 = fx.run_db("r1", "t1", 1, &[("review.feedback", msg(&["o1"]))]);
+    attempt(&c, "p1", "a", 1, "t1", &d1, 1, Some("stalled"));
+    let d2 = fx.run_db("r2", "t2", 1, &[("review.feedback", msg(&["o1", "o2"]))]);
+    attempt(&c, "p1", "a", 2, "t2", &d2, 1, Some("approved"));
+    let v = fx.json(&[]);
+    let p = plan(&v, "p1");
+    assert_eq!(line(p, "a")["outside_blocking"], 2);
+    assert_eq!(line(p, "a")["blocking_rounds"], 2);
+    assert_eq!(p["outside_blocking"], 2);
+    assert_eq!(v["total"]["outside_blocking"], 2);
+}
+
+#[test]
+fn first_round_unknown_when_an_unapproved_attempt_is_unreadable() {
+    let fx = Fx::new();
+    let c = fx.work();
+    task(&c, "p1", "a", "running", None);
+    task(&c, "p1", "b", "running", None);
+    let gone = fx.run_dir("gone");
+    attempt(&c, "p1", "a", 1, "ta", &gone, 1, Some("stalled"));
+    attempt(&c, "p1", "b", 1, "tb", &gone, 1, None);
+    let v = fx.json(&[]);
+    let p = plan(&v, "p1");
+    for k in ["a", "b"] {
+        assert!(line(p, k)["rounds"].is_null());
+        assert!(line(p, k)["first_round"].is_null(), "{k}");
+    }
+    let text = String::from_utf8(fx.hm(&[]).stdout).unwrap();
+    let row = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("a "))
+        .unwrap();
+    assert!(row.contains("unknown"), "{row}");
+}
+
+#[test]
 fn approval_to_merge_null_without_merged_at() {
     let fx = Fx::new();
     standard(&fx);
@@ -599,6 +646,8 @@ fn non_utf8_plan_filter_is_refused() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("--plan is not valid UTF-8"), "{err}");
 }
 
 #[test]

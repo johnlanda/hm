@@ -160,7 +160,7 @@ fn plan_order(id: &str) -> (u64, String) {
 /// What a run database says of one thread: its rounds, the verdicts with a
 /// blocking issue and the distinct blocking outside issues. `None` when it
 /// cannot be read.
-fn thread_figures(dir: &Path, thread: &str) -> Option<(i64, i64, i64)> {
+fn thread_figures(dir: &Path, thread: &str) -> Option<(i64, i64, BTreeSet<String>)> {
     let db = dir.join("run.db");
     if !db.is_file() {
         return None;
@@ -198,7 +198,7 @@ fn thread_figures(dir: &Path, thread: &str) -> Option<(i64, i64, i64)> {
             }
         }
     }
-    Some((round, blocking_rounds, outside.len() as i64))
+    Some((round, blocking_rounds, outside))
 }
 
 struct AttemptRow {
@@ -362,19 +362,22 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 .iter()
                 .filter(|a| a.outcome.as_deref() == Some("stalled"))
                 .count() as i64;
-            let per_thread: Option<Vec<(i64, i64, i64)>> = rows
+            let per_thread: Option<Vec<(i64, i64, BTreeSet<String>)>> = rows
                 .iter()
                 .map(|a| thread_figures(a.dir.as_deref()?, a.thread.as_deref()?))
                 .collect();
-            let sum = |f: fn(&(i64, i64, i64)) -> i64| {
+            let sum = |f: fn(&(i64, i64, BTreeSet<String>)) -> i64| {
                 per_thread.as_ref().map(|v| v.iter().map(f).sum::<i64>())
             };
             let rounds = sum(|t| t.0);
-            let first_round = if rows.len() == 1 && approved == 1 {
-                rounds.map(|r| r == 1)
-            } else {
-                Some(false)
-            };
+            // The same outside issue named by several attempts counts once.
+            let outside_blocking = per_thread.as_ref().map(|v| {
+                v.iter()
+                    .flat_map(|t| t.2.iter())
+                    .collect::<BTreeSet<_>>()
+                    .len() as i64
+            });
+            let first_round = rounds.map(|r| rows.len() == 1 && approved == 1 && r == 1);
             let approval_at = rows
                 .iter()
                 .rev()
@@ -389,7 +392,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 stalled,
                 rounds,
                 blocking_rounds: sum(|t| t.1),
-                outside_blocking: sum(|t| t.2),
+                outside_blocking,
                 first_round,
                 approval_to_merge_secs: merged_at.zip(approval_at).map(|(m, a)| m - a),
             });

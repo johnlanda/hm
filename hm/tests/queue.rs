@@ -294,13 +294,13 @@ p1  approved
   c  needs_person  stalled  blocking per round: 2, 1
   d  planned  needs c, which is needs_person
   e  planned
-  f  planned  needs e, which is planned
+  f  planned  starts after e is merged: needs it
   g  cancelled
   h  running
   i  approved
 p2  waiting for approval  not reviewed
   x  planned
-  y  planned  needs x, which is planned
+  y  planned  starts after x is merged: needs it
 p3  CHANGED since it was approved: it will not run  not reviewed
   k  planned
 ";
@@ -386,6 +386,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                     "state",
                     "thread",
                     "title",
+                    "waits_for",
                     "waits_on"
                 ]
             );
@@ -402,7 +403,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[2],
         json!({"key": "c", "title": "Title of c", "state": "needs_person",
-               "waits_on": "stalled", "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
+               "waits_on": "stalled", "waits_for": null, "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
                "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
                "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"], "proposal": null})
@@ -410,7 +411,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     assert_eq!(
         tasks[0],
         json!({"key": "a", "title": "Title of a", "state": "merged",
-               "waits_on": "https://github.com/org/repo/pull/1", "conflicts_with": null,
+               "waits_on": "https://github.com/org/repo/pull/1", "waits_for": null, "conflicts_with": null,
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
                "reason": null, "parent": null, "attempt": null, "starts_used": 0,
@@ -427,7 +428,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
     // needs it waits on nothing.
     assert_eq!(tasks[3]["waits_on"], "needs c, which is needs_person");
     assert_eq!(tasks[4]["waits_on"], Value::Null);
-    assert_eq!(tasks[5]["waits_on"], "needs e, which is planned");
+    assert_eq!(tasks[5]["waits_on"], "starts after e is merged: needs it");
 }
 
 #[test]
@@ -445,7 +446,7 @@ fn a_planned_task_waits_on_a_running_need() {
     let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
     let tasks = v["plans"][0]["tasks"].as_array().unwrap();
     assert_eq!(tasks[0]["waits_on"], Value::Null);
-    assert_eq!(tasks[1]["waits_on"], "needs a, which is running");
+    assert_eq!(tasks[1]["waits_on"], "starts after a is merged: needs it");
 }
 
 #[test]
@@ -469,14 +470,32 @@ fn a_planned_task_waits_on_a_pr_open_task_of_another_plan_that_overlaps() {
             .as_array()
             .unwrap();
         assert_eq!(tasks[1]["waits_on"], Value::Null, "{state}");
-        tasks[0]["waits_on"].clone()
+        (tasks[0]["waits_on"].clone(), tasks[0]["waits_for"].clone())
     };
-    let held = json!(format!("waits for {p1}/a, which changes the same paths"));
-    for state in ["running", "approved", "pushing", "pr_open"] {
-        assert_eq!(waits(state), held, "{state}");
+    let held = json!(format!(
+        "starts after {p1}/a is merged: it changes the same files"
+    ));
+    for state in ["running", "approved", "pushing"] {
+        let (on, for_) = waits(state);
+        assert_eq!(on, held, "{state}");
+        assert_eq!(
+            for_,
+            json!({"plan": p1, "key": "a", "pr_url": null, "until": "merged"}),
+            "{state}"
+        );
     }
+    let (on, for_) = waits("pr_open");
+    assert_eq!(
+        on,
+        json!("starts after #1 is merged: p1/a changes the same files")
+    );
+    assert_eq!(
+        for_,
+        json!({"plan": p1, "key": "a", "pr_url": "https://github.com/org/repo/pull/1",
+               "until": "merged"})
+    );
     for state in ["needs_person", "cancelling", "merged", "cancelled"] {
-        assert_eq!(waits(state), Value::Null, "{state}");
+        assert_eq!(waits(state), (Value::Null, Value::Null), "{state}");
     }
 }
 
@@ -672,7 +691,7 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
         fx.ok(&["queue"]),
         format!(
             "Needs you:\n  {id} is waiting for your approval\n\
-             {id}  waiting for approval  not reviewed\n  a  planned\n  b  planned  needs a, which is planned\n"
+             {id}  waiting for approval  not reviewed\n  a  planned\n  b  planned  starts after a is merged: needs it\n"
         )
     );
     assert_eq!(
@@ -787,7 +806,7 @@ fn what_a_task_waits_on_does_not_depend_on_the_plan() {
     common::write_editable(&stored, plan_text(&[("a", &[]), ("b", &["a"])]));
     assert!(
         fx.ok(&["queue"])
-            .ends_with("  a  planned\n  b  planned  needs a, which is planned\n")
+            .ends_with("  a  planned\n  b  planned  starts after a is merged: needs it\n")
     );
 }
 

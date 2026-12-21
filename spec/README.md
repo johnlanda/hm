@@ -12,6 +12,15 @@ Quint models of `hm`, checked with the simulator and with TLC.
   `review-5-codex.md` to `review-10-codex.md` are its six rounds, the last
   of which lists the Git-level tests the build owes.
 
+- `hm_accept.qnt`: the acceptance review of one plan, after its last task
+  ends: the finish record, the claim, the detached automatic run, a run by
+  hand, the lock and the stored result, with a supervisor that can die at
+  any step. Rules A1 to A6 in its header are the design. It was written
+  before the plan that builds it, so that crash and race arguments are
+  settled by the checker. Each `hm_accept_bug_*` module weakens one rule and
+  must be reported as violated; each `never*` value is a witness that must
+  be violated too, showing a stated limit is reachable.
+
 ```
 npm ci
 npm test          # the scenarios

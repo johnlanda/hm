@@ -1,6 +1,6 @@
 # Revising an open pull request: specification
 
-Status: draft for review, second revision.
+Status: draft for review, third revision.
 Nothing here is built yet.
 
 The first revision ("refresh") dealt only with conflicts, replayed the work onto a new base and opened a new pull request.
@@ -43,11 +43,49 @@ V2. A revision is asked for by a person, in one of two ways:
     `hm queue` lists `revise` among the task's actions, and on a `conflict` entry before `cancel`.
     The panel shows `Resolve conflict…` and `Address review…`.
 
-V3. `--review` reads the pull request's review comments from GitHub at that moment and shows them in the dialog before anything starts.
-    Only comments by the logins in `publish.reviewers` are read (default: the owner of the publish repository); anything else on the pull request is ignored.
-    A pull request on a public repository can be commented on by anyone, and these comments become instructions to a builder, so this rule is not optional.
-    The person confirms the exact text shown; a digest of it is checked when the command runs, as the Approve dialog does for a plan.
-    A person can also pass `--note <text>` to say what to change without writing a comment on GitHub.
+V3. For a review, the person decides what is addressed. Reviewers are fallible, and a comment is a suggestion until the person adopts it.
+    `hm revise <plan id> <key> --review --dry-run --json` reads the pull request's review comments from GitHub and prints each with an id, its author, whether the author is a code owner (V3a), its file and line, its text, and whether it is resolved or outdated.
+    It starts nothing.
+
+    The person then chooses, in the panel's dialog or on the command line:
+
+    - which comments to address (`--comments <id,id>`); none need be chosen;
+    - an instruction of their own (`--note <text>`), which may restate, narrow or overrule the comments.
+
+    The builder is given exactly the chosen comments, word for word with their file and line, and the person's instruction, and is told that the instruction wins where they differ.
+    **Nothing on the pull request reaches a builder unless the person chose it.**
+    A pull request on a public repository can be commented on by anyone, so this is the rule that keeps a stranger's comment from becoming an instruction; it is not optional.
+    A digest of the chosen text is checked when the command runs, as the Approve dialog does for a plan, so what was confirmed is what is used.
+
+V3a. Code owners only set the starting selection; they never bypass the person.
+     If the repository has a `CODEOWNERS` file (`.github/`, the root or `docs/`), a comment by a login named in it starts selected and is listed first.
+     With no such file, every unresolved comment starts selected.
+     Comments by anyone else, and resolved or outdated comments, start unselected and are shown below.
+     A team entry (`@org/team`) cannot be resolved without further access; its members are treated as not listed, and the dialog says so.
+     Matching an owner to the paths they own, not just to the file as a whole, is left for later.
+
+V3b. The dialog, as a first sketch (this part needs more exploration with real pull requests):
+
+    ```
+    Address review: stats-outcomes of p55 (#200)
+
+    [x] @owner (code owner)  hm/src/stats.rs:212
+        "This sum can overflow, use checked_add."
+    [x] @owner (code owner)  general
+        "Please document the unknown case in stats.md."
+    [ ] @someone  hm/src/stats.rs:90
+        "Rename this to totals?"
+    [ ] @owner (code owner)  hm/src/stats.rs:40   resolved
+        "Typo."
+
+    Your instruction (optional):
+    > Skip the rename. Keep the overflow fix to this function only.
+
+    2 comments and your instruction will be given to the builder.
+                                        [Cancel]  [Start revision]
+    ```
+
+    Open points for that exploration: how long threads with replies are shown; whether a reply by the person on GitHub should count as their instruction; whether the choice should be saved so a second revision starts from what was left unaddressed; and how the same choice is made comfortably from the command line.
 
 V4. The command records the request (kind, the attempt it builds on, the confirmed comment text) and raises the wake counter.
     The task stays `pr_open` and the pull request stays as it is until the revision is approved.
@@ -62,7 +100,7 @@ V6. For a conflict, `hm` first runs `git merge` of the base into the new worktre
     - A clean merge is committed by `hm` and goes straight to the gate.
     - A conflicted merge is left in the worktree, and the builder's task is: resolve these files so that the task's change is kept and the base's changes are kept, and commit.
 
-V7. For a review, the builder's task is the stored task text followed by the person's confirmed comments, marked as requested by the person on the pull request.
+V7. For a review, the builder's task is the stored task text followed by the chosen comments and the person's instruction (V3), marked as requested by the person on the pull request.
 
 V8. Gate and review are as for any attempt.
     The reviewer is told what kind of revision this is and is given the diff since the previous approved commit as well as the whole diff against the base.
@@ -73,7 +111,7 @@ V8. Gate and review are as for any attempt.
 
 V9. An approved revision is pushed to the branch of the existing pull request, as a fast-forward and never forced.
     The task's approved commit becomes the revision's.
-    `hm` adds a comment to the pull request saying what the revision did (for a review, one line per comment addressed); it does not rewrite the body.
+    `hm` adds a comment to the pull request saying what the revision did (for a review, one line per chosen comment); it does not rewrite the body, and it does not mention comments the person left out.
 
 V10. If the person merges the pull request while a revision is requested or running, it was merged at an approved commit, so the task is `merged` as today and the revision is stopped.
 
@@ -87,25 +125,20 @@ V12. No special handling.
      A task above needs a revision of its own only if its pull request then conflicts, and then V6 merges its new base into it in the same way.
      A revision of a task with open tasks stacked on it is allowed; those tasks keep the older commit until they are merged or revised.
 
-## Decisions for the person
+## Decided
 
-D1. **Merge commits in pull request branches.**
-    This design puts a merge of the base into the branch. It keeps every push a fast-forward.
-    If you want linear history on `main`, squash when merging; `hm` already recognises a squashed merge.
+- **Merging the base into the branch** is accepted (V6). Every push stays a fast-forward.
+- **The person filters review comments** (V3). Code owners, where the repository names them, set the starting selection; otherwise every unresolved comment starts selected. The person can drop any comment and add an instruction of their own.
+- **Revisions are started by hand** (V2). Conflicts are to become automatic later; the first step is a conflict whose merge is clean, which needs no builder.
+- **A clean merge still gets one review round** (V8).
 
-D2. **Whose comments count** (V3).
-    Proposed: an explicit list, defaulting to the repository owner.
+## Still open
 
-D3. **Automatic or by hand.**
-    Proposed: by hand for both kinds.
-    A candidate for automation later is a conflict whose merge is clean (V6): it needs no builder, only a gate run and one review round.
-
-D4. **Review of a clean merge.**
-    Proposed: always one review round.
-    The alternative, accepting the gate alone, would be the first approval in `hm` that no reviewer gave.
+- The review dialog (V3b) needs exploration with real pull requests before it is planned.
+- Whether a conflict revision and a review revision can be asked for together, as one attempt.
 
 ## Out of scope
 
-- Reading review comments by people other than those listed.
+- Addressing a comment the person did not choose.
 - Replying to or resolving individual comment threads on GitHub.
 - Revising a pull request that has been merged or closed.

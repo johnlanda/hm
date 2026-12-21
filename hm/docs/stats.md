@@ -57,7 +57,7 @@ The report covers what the work database holds: a plan that was stored but never
 - Attempts: total, `approved`, `stalled` and `open` (no outcome yet).
 - `rounds` of a task: the sum of `threads.round` from each attempt's `run.db` (the row whose id is the attempt's thread id). A round counts a review request, also one that got no verdict.
 - The verdicts of a thread are the bodies of its `review.feedback` messages and `notice` messages, in order, that parse as `engine::Verdict`.
-- `blocking_rounds`: the verdicts with at least one issue of severity `blocking`, of either scope. `outside_blocking`: the distinct issue ids with scope `outside` and severity `blocking`. Both are counted per attempt and summed over the attempts.
+- `blocking_rounds`: the verdicts with at least one issue of severity `blocking`, of either scope. `outside_blocking`: the distinct issue ids with scope `outside` and severity `blocking`. `blocking_rounds` is counted per attempt and summed over the attempts. `outside_blocking` is counted once per task: the ids are collected across all of the task's attempts, so an id that a retry names again counts once. The plan and total figures sum the per-task counts.
 - `rounds`, `blocking_rounds` and `outside_blocking` are null (unknown) when the `run.db` of any attempt cannot be read.
 - `first_round`: true when the task has exactly one attempt, it is approved and its round is 1; null when that cannot be known; false otherwise. In a plan's figures, `first_round.of` is the number of tasks that have attempts and `approved` those among them that are true.
 - `approval_to_merge_secs`: `tasks.merged_at` minus `approvals.approved_at` of the approval named by the newest approved attempt; null if either is missing.

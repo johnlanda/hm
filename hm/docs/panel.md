@@ -32,13 +32,17 @@ P2. It takes the same repository lock, and records in it whether it serves
 
 P3. **Order.** Among the tasks that may start now, it prefers the plan
     approved first (by the database id of its newest verifying approval),
-    then plan order. A task that may not start now (it overlaps an open
-    attempt, or the live check of its stack parent fails) is skipped for
+    then plan order. A task that may not start now (it overlaps unmerged
+    work, that is a task of any plan that is running, approved, pushing or
+    pr_open, not only an open attempt; or the live check of its stack
+    parent fails) is skipped for
     this pass and the next candidate is tried. No check is relaxed to
     fill a slot.
 
-P4. **Limits.** `work.max_parallel` and the overlap rule count every open
-    attempt of the repository, whichever plan it belongs to. The hold is
+P4. **Limits.** `work.max_parallel` counts every open attempt of the
+    repository, whichever plan it belongs to. The overlap rule counts
+    unmerged work: every open attempt, and every approved, pushing or
+    pr_open task, of any plan. The hold is
     one flag for the repository: while it is set no attempt starts in any
     plan, including a plan approved after it was set and a continued
     task. Observing, publishing, recording merges and cleaning go on.
@@ -89,7 +93,8 @@ P7. **No lost wake-up.** `hm plan approve`, `hm continue` and `hm release`
 P8. **Exit status and report.** The final report lists each plan, then its
     tasks, as `hm queue` does, and names every halted plan with the
     reason. In repository mode it exits 0 only if no plan is halted and
-    the list of P10 has no line of kinds 1, 2, 3, 5 or 6; otherwise it
+    the list of P10 has no line of kinds 1, 2, 3, 6 or 7 (a `conflict` or
+    `ready` line does not count); otherwise it
     exits nonzero, even if another plan finished. Without `--watch` it
     does for all plans what `hm work <plan>` does today for one: it
     supervises what it starts until nothing is running, and does not
@@ -132,18 +137,24 @@ P10. **Needs you.** A list at the top of everything waiting on the person,
         and that the supervisor will not retry;
      3. a `planned` task that can never start as things stand, with the
         reason (a task it needs was cancelled, its live check fails);
-     4. pull requests ready to merge, as one line per group (P11);
-     5. a plan that is halted. A plan never approved is listed as waiting
+     4. a `pr_open` task whose pull request GitHub reports as conflicting:
+        `<key> of <plan>: pull request conflicts with <base>; cancel it and
+        plan it again`. Its only action is Cancel, when the task lists it;
+        there is no repair action;
+     5. pull requests ready to merge, as one line per group (P11);
+     6. a plan that is halted. A plan never approved is listed as waiting
         for the person's approval, in a neutral colour; a plan changed
         since it was approved, or that no longer loads, is listed as
         halted, in the blocked colour. The line says which;
-     6. an attempt whose cleanup failed or was skipped, with the reason.
+     7. an attempt whose cleanup failed or was skipped, with the reason.
 
      When the list is empty the panel says so in one line.
 
 P11. **Ready to merge** is decided by `hm` from what it has recorded and
      its ancestry checks, never by the panel:
 
+     - a task whose pull request is conflicting makes no group, alone or
+       as the member of a stack; it has its own line (P10, item 4);
      - with stacking off, each `pr_open` task is its own group;
      - with stacking on, a group is a stack. It is ready when every
        member is `pr_open` or merged and no task that will join it is
@@ -167,7 +178,9 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      the text form of `hm queue` words it (`proposal: none`, `running`,
      `ready  <title>`, `declined  <reason>` or `did not run  <reason>`,
      whitespace collapsed); with no proposal, or one in an unknown
-     state, it shows none. The plan line of a plan never approved reads
+     state, it shows none. A task with a `conflicts_with` has its task
+     line drawn in the blocked colour; there is no new button (Cancel is
+     the existing one). The plan line of a plan never approved reads
      `waiting for approval` followed by its review state.
 
      **Planning.** When `hm queue --json` lists planner runs in
@@ -229,7 +242,7 @@ P15. Actions that change what will happen open a dialog that shows exactly
      discards the rewording and runs the task as it is written now.
 
      Publish is offered only for a line of kind 2 in P10, and Clean up
-     only for a line of kind 6, and then only when `hm clean` would
+     only for a line of kind 7, and then only when `hm clean` would
      accept that attempt in that mode; otherwise the line gives the
      reason (its pull request is open, a pull request stacked on it is
      open). In the normal flow neither appears.

@@ -168,8 +168,8 @@ fn thread_figures(dir: &Path, thread: &str) -> Option<(i64, i64, i64)> {
 }
 
 struct AttemptRow {
-    thread: String,
-    dir: PathBuf,
+    thread: Option<String>,
+    dir: Option<PathBuf>,
     outcome: Option<String>,
     approval_id: Option<i64>,
 }
@@ -180,50 +180,82 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     let mut approvals: BTreeMap<i64, i64> = BTreeMap::new();
     let mut approved_plans: BTreeSet<String> = BTreeSet::new();
     let mut tasks: BTreeMap<String, Vec<(String, String, Option<i64>)>> = BTreeMap::new();
-    if work::has_table(conn, "tasks")? {
-        let merged_at = if has_column(conn, "tasks", "merged_at")? {
-            "merged_at"
+    // A column that is missing reads as NULL, and a row without the
+    // columns that identify it is skipped.
+    let col = |table: &str, name: &str| -> Result<String> {
+        Ok(if has_column(conn, table, name)? {
+            name.to_string()
         } else {
-            "NULL"
-        };
+            "NULL".to_string()
+        })
+    };
+    if work::has_table(conn, "tasks")? {
         let mut stmt = conn.prepare(&format!(
-            "SELECT plan_id, key, state, {merged_at} FROM tasks ORDER BY key"
+            "SELECT {}, {}, {}, {} FROM tasks ORDER BY 2",
+            col("tasks", "plan_id")?,
+            col("tasks", "key")?,
+            col("tasks", "state")?,
+            col("tasks", "merged_at")?
         ))?;
         for row in stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<i64>>(3)?,
             ))
         })? {
-            let (plan, key, state, at) = row?;
+            let (Some(plan), Some(key), state, at) = row? else {
+                continue;
+            };
             ids.insert(plan.clone());
-            tasks.entry(plan).or_default().push((key, state, at));
+            tasks.entry(plan).or_default().push((
+                key,
+                state.unwrap_or_else(|| "unknown".into()),
+                at,
+            ));
         }
     }
     if work::has_table(conn, "approvals")? {
-        let mut stmt = conn.prepare("SELECT id, plan_id, approved_at FROM approvals")?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {}, {}, {} FROM approvals",
+            col("approvals", "id")?,
+            col("approvals", "plan_id")?,
+            col("approvals", "approved_at")?
+        ))?;
         for row in stmt.query_map([], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
             ))
         })? {
-            let (id, plan, at) = row?;
+            let (id, Some(plan), at) = row? else {
+                continue;
+            };
             ids.insert(plan.clone());
             approved_plans.insert(plan);
-            approvals.insert(id, at);
+            if let (Some(id), Some(at)) = (id, at) {
+                approvals.insert(id, at);
+            }
         }
     }
     let mut actions: Vec<(Option<String>, String)> = Vec::new();
     if work::has_table(conn, "actions")? {
-        let mut stmt = conn.prepare("SELECT plan_id, action FROM actions ORDER BY id")?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {}, {} FROM actions ORDER BY id",
+            col("actions", "plan_id")?,
+            col("actions", "action")?
+        ))?;
         for row in stmt.query_map([], |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
         })? {
-            let (plan, action) = row?;
+            let (plan, Some(action)) = row? else {
+                continue;
+            };
             if let Some(p) = &plan {
                 ids.insert(p.clone());
             }
@@ -232,35 +264,38 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     }
     let mut attempts: BTreeMap<(String, String), Vec<AttemptRow>> = BTreeMap::new();
     if work::has_table(conn, "attempts")? {
-        let col = |name: &str| -> Result<String> {
-            Ok(if has_column(conn, "attempts", name)? {
-                name.to_string()
-            } else {
-                "NULL".to_string()
-            })
-        };
         let mut stmt = conn.prepare(&format!(
-            "SELECT plan_id, key, {}, {}, {}, {} FROM attempts ORDER BY id",
-            col("thread_id")?,
-            col("run_dir")?,
-            col("outcome")?,
-            col("approval_id")?
+            "SELECT {}, {}, {}, {}, {}, {} FROM attempts ORDER BY {}",
+            col("attempts", "plan_id")?,
+            col("attempts", "key")?,
+            col("attempts", "thread_id")?,
+            col("attempts", "run_dir")?,
+            col("attempts", "outcome")?,
+            col("attempts", "approval_id")?,
+            // Without an id the stored order stands.
+            if has_column(conn, "attempts", "id")? {
+                "id"
+            } else {
+                "rowid"
+            },
         ))?;
         for row in stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
                 AttemptRow {
-                    thread: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    dir: PathBuf::from(OsString::from_vec(
-                        r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
-                    )),
+                    thread: r.get::<_, Option<String>>(2)?,
+                    dir: r
+                        .get::<_, Option<Vec<u8>>>(3)?
+                        .map(|b| PathBuf::from(OsString::from_vec(b))),
                     outcome: r.get(4)?,
                     approval_id: r.get(5)?,
                 },
             ))
         })? {
-            let (plan, key, a) = row?;
+            let (Some(plan), Some(key), a) = row? else {
+                continue;
+            };
             attempts.entry((plan, key)).or_default().push(a);
         }
     }
@@ -297,7 +332,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 .count() as i64;
             let per_thread: Option<Vec<(i64, i64, i64)>> = rows
                 .iter()
-                .map(|a| thread_figures(&a.dir, &a.thread))
+                .map(|a| thread_figures(a.dir.as_deref()?, a.thread.as_deref()?))
                 .collect();
             let sum = |f: fn(&(i64, i64, i64)) -> i64| {
                 per_thread.as_ref().map(|v| v.iter().map(f).sum::<i64>())

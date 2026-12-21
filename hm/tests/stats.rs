@@ -514,6 +514,74 @@ fn old_database_without_merged_at_or_tables() {
 }
 
 #[test]
+fn partial_schema_keeps_the_figures_it_has() {
+    let fx = Fx::new();
+    let path = fx.db_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE tasks (plan_id TEXT, key TEXT);
+         CREATE TABLE approvals (id INTEGER PRIMARY KEY, plan_id TEXT);
+         CREATE TABLE actions (id INTEGER PRIMARY KEY, action TEXT);
+         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, outcome TEXT);
+         INSERT INTO tasks VALUES ('p1', 'a');
+         INSERT INTO approvals (plan_id) VALUES ('p1');
+         INSERT INTO actions (action) VALUES ('hold');
+         INSERT INTO attempts (plan_id, key, outcome) VALUES ('p1', 'a', 'approved');",
+    )
+    .unwrap();
+    let v = fx.json(&[]);
+    let p = plan(&v, "p1");
+    assert_eq!(p["approved"], true);
+    assert_eq!(p["tasks"]["open"], 1);
+    assert_eq!(p["attempts"]["approved"], 1);
+    let a = line(p, "a");
+    assert!(a["approval_to_merge_secs"].is_null());
+    assert!(a["rounds"].is_null());
+    assert_eq!(v["total"]["actions"], json!({"hold": 1}));
+}
+
+#[test]
+fn missing_run_dir_is_unknown_not_the_current_directory() {
+    let fx = Fx::new();
+    let path = fx.db_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE tasks (plan_id TEXT, key TEXT, state TEXT);
+         CREATE TABLE attempts (id INTEGER PRIMARY KEY, plan_id TEXT, key TEXT, thread_id TEXT, outcome TEXT);
+         INSERT INTO tasks VALUES ('p1', 'a', 'merged');
+         INSERT INTO attempts (plan_id, key, thread_id, outcome) VALUES ('p1', 'a', 'ta', 'approved');",
+    )
+    .unwrap();
+    let cwd = fx.run_db("cwd", "ta", 1, &[]);
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .current_dir(&cwd)
+        .args(["stats", "--json", "--repo"])
+        .arg(&fx.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(line(plan(&v, "p1"), "a")["rounds"].is_null());
+}
+
+#[test]
+fn non_utf8_plan_filter_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fx::new();
+    standard(&fx);
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["stats", "--repo"])
+        .arg(&fx.repo)
+        .arg("--plan")
+        .arg(std::ffi::OsStr::from_bytes(b"p\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+}
+
+#[test]
 fn help_lists_stats() {
     let o = Command::new(env!("CARGO_BIN_EXE_hm"))
         .arg("help")

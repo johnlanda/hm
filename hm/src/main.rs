@@ -692,7 +692,7 @@ fn real_main() -> Result<ExitCode> {
             })
             .collect();
         let (opts, raw) = parse_os_options(rest.into_iter())?;
-        require_utf8(&raw, &["repo", "plan"])?;
+        require_utf8(&raw, &["repo"])?;
         if let Some(name) = opts.keys().find(|n| !matches!(n.as_str(), "repo" | "plan")) {
             bail!("--{name} is not an option of `hm stats`");
         }

@@ -395,15 +395,14 @@ fn text_shows_hours_and_two_attempt_row() {
         .find(|l| l.trim_start().starts_with("a "))
         .unwrap();
     assert!(
-        a.contains("1 (1, 0)") && a.contains("yes") && a.trim_end().ends_with("3.5 h"),
+        a.contains("1 (1, 0)") && a.contains("yes") && a.contains("3.5 h"),
         "{a}"
     );
     let b = text
         .lines()
         .find(|l| l.trim_start().starts_with("b "))
         .unwrap();
-    let cells: Vec<&str> = b.split_whitespace().collect();
-    assert_eq!(&cells[2..6], ["2", "(1,", "1)", "no"], "{b}");
+    assert!(b.contains("2 (1, 1)") && b.contains(" no "), "{b}");
     assert!(text.contains("\ntotal\n"), "{text}");
 }
 
@@ -662,4 +661,290 @@ fn help_lists_stats() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(text.contains("hm stats"), "{text}");
+}
+
+const USAGE: &str = "
+CREATE TABLE usage (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL, model TEXT, plan_id TEXT, task_key TEXT, attempt INTEGER, round INTEGER,
+    thread_id TEXT, planner_run TEXT, input_tokens INTEGER, cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER, cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER,
+    output_tokens INTEGER, reasoning_tokens INTEGER, cost_usd REAL, duration_ms INTEGER,
+    turns INTEGER, note TEXT);
+";
+
+type Nums = [Option<i64>; 7];
+const N: Option<i64> = None;
+
+fn urow(
+    c: &Connection,
+    role: &str,
+    plan: Option<&str>,
+    key: Option<&str>,
+    attempt: Option<i64>,
+    n: Nums,
+    cost: Option<f64>,
+) {
+    c.execute(
+        "INSERT INTO usage (role, plan_id, task_key, attempt, input_tokens, cache_read_tokens,
+            cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
+            reasoning_tokens, cost_usd) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![
+            role, plan, key, attempt, n[0], n[1], n[2], n[3], n[4], n[5], n[6], cost
+        ],
+    )
+    .unwrap();
+}
+
+fn inp(i: i64) -> Nums {
+    [Some(i), N, N, N, N, N, N]
+}
+
+fn near(v: &Value, want: f64) {
+    let got = v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"));
+    assert!((got - want).abs() < 1e-9, "{got} != {want}");
+}
+
+/// Plan p1 (approved) with tasks a (merged), b (merged, second attempt),
+/// c (cancelled), d (stalled, no rows), e (running), f (merged after a stalled
+/// attempt), usage rows of every kind, a plan p9 only in usage and NULL planner rows.
+fn usage_fx() -> Fx {
+    let fx = Fx::new();
+    let c = fx.work();
+    c.execute_batch(USAGE).unwrap();
+    c.execute(
+        "INSERT INTO approvals (plan_id, approved_at) VALUES ('p1', 1000)",
+        [],
+    )
+    .unwrap();
+    for (k, s) in [
+        ("a", "merged"),
+        ("b", "merged"),
+        ("c", "cancelled"),
+        ("d", "needs_person"),
+        ("e", "running"),
+        ("f", "merged"),
+    ] {
+        task(&c, "p1", k, s, None);
+    }
+    let atts = [
+        ("a", 1, Some("approved")),
+        ("b", 1, Some("stalled")),
+        ("b", 2, Some("approved")),
+        ("c", 1, None),
+        ("d", 1, Some("stalled")),
+        ("e", 1, None),
+        ("f", 1, Some("stalled")),
+        ("f", 2, Some("approved")),
+    ];
+    for (k, n, o) in atts {
+        let t = format!("t{k}{n}");
+        let d = fx.run_db(&format!("r{k}{n}"), &t, 1, &[]);
+        attempt(&c, "p1", k, n, &t, &d, 1, o);
+    }
+    let p1 = Some("p1");
+    let full = [Some(10), Some(100), Some(20), Some(5), Some(15), Some(4), N];
+    urow(&c, "builder", p1, Some("a"), Some(1), full, Some(0.5));
+    urow(
+        &c,
+        "reviewer",
+        p1,
+        Some("a"),
+        Some(1),
+        [Some(30), N, N, N, N, Some(6), N],
+        None,
+    );
+    urow(&c, "planner", p1, Some("a"), None, inp(100), Some(0.2));
+    urow(
+        &c,
+        "builder",
+        p1,
+        Some("b"),
+        Some(2),
+        [Some(2), N, N, N, N, Some(1), N],
+        Some(0.1),
+    );
+    urow(&c, "builder", p1, Some("c"), Some(1), inp(3), Some(0.3));
+    urow(
+        &c,
+        "reviewer",
+        p1,
+        Some("e"),
+        Some(1),
+        [Some(7), N, N, N, N, Some(3), N],
+        None,
+    );
+    urow(&c, "builder", p1, Some("f"), Some(1), inp(1), Some(0.05));
+    urow(&c, "plan_reviewer", p1, None, None, inp(9), Some(0.4));
+    urow(&c, "planner", None, None, None, inp(50), Some(0.1));
+    urow(&c, "builder", Some("p9"), Some("x"), Some(1), inp(5), None);
+    urow(&c, "planner", Some("p9"), None, None, inp(6), Some(0.2));
+    fx
+}
+
+fn text(fx: &Fx, args: &[&str]) -> String {
+    String::from_utf8(fx.hm(args).stdout).unwrap()
+}
+
+#[test]
+fn task_sums_text_and_not_recorded() {
+    let fx = usage_fx();
+    let v = fx.json(&[]);
+    let p = plan(&v, "p1");
+    let a = &line(p, "a")["usage"];
+    assert_eq!(a["rows"], 3);
+    assert_eq!(a["input"], 140);
+    assert_eq!(a["cache_write_5m"], 5);
+    assert_eq!(a["cache_write_1h"], 15);
+    assert_eq!(a["reasoning"], Value::Null);
+    assert_eq!(a["tokens"], 270);
+    assert_eq!(a["cost_rows"], 2);
+    near(&a["cost_usd"], 0.7);
+    let d = &line(p, "d")["usage"];
+    assert_eq!(d["rows"], 0);
+    assert_eq!(d["input"], Value::Null);
+    assert_eq!(line(p, "f")["attempts_recorded"], 1);
+    assert_eq!(line(p, "a")["attempts_recorded"], 1);
+    assert_eq!(p["attempts_recorded"], 5);
+
+    let t = text(&fx, &[]);
+    assert!(t.contains("cache write 20 (5 m 5, 1 h 15)"), "{t}");
+    assert!(t.contains("$0.70 (partial: 2 of 3 rows)"), "{t}");
+    assert!(t.contains("f (1 of 2 attempts recorded)"), "{t}");
+    let dline = t
+        .lines()
+        .find(|l| l.trim_start().starts_with("d "))
+        .unwrap();
+    assert!(dline.contains("not recorded"), "{dline}");
+    let eline = t
+        .lines()
+        .find(|l| l.trim_start().starts_with("e "))
+        .unwrap();
+    assert!(eline.contains("no dollar figure"), "{eline}");
+    assert!(t.contains("(5 of 8 attempts recorded)"), "{t}");
+}
+
+#[test]
+fn buckets_roles_and_shares() {
+    let fx = usage_fx();
+    let v = fx.json(&[]);
+    let p = plan(&v, "p1");
+    let s = &p["spent"];
+    assert_eq!(s["merged"]["rows"], 3);
+    assert_eq!(s["merged"]["input"], 42);
+    assert_eq!(s["did_not_merge"]["rows"], 2);
+    near(&s["did_not_merge"]["cost_usd"], 0.35);
+    assert_eq!(s["open"]["rows"], 1);
+    assert_eq!(s["open"]["cost_usd"], Value::Null);
+    assert_eq!(s["planning_approved"]["rows"], 2);
+    assert_eq!(s["planning_approved"]["input"], 109);
+    assert_eq!(s["planning_unapproved"]["rows"], 0);
+    let r = &p["roles"];
+    assert_eq!(r["builder"]["tokens"], 141);
+    near(&r["builder"]["share_tokens"], 141.0 / 296.0);
+    near(&r["builder"]["share_cost"], 0.95 / 1.55);
+    assert_eq!(r["reviewer"]["tokens"], 46);
+    assert_eq!(r["reviewer"]["share_cost"], Value::Null);
+    near(&r["planner"]["share_tokens"], 100.0 / 296.0);
+    let t = text(&fx, &[]);
+    assert!(t.contains("role reviewer:"), "{t}");
+    assert!(t.contains("share of reported dollars n/a"), "{t}");
+}
+
+#[test]
+fn usage_only_plan_and_unattributed() {
+    let fx = usage_fx();
+    let v = fx.json(&[]);
+    assert!(
+        v["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "p9")
+    );
+    assert_eq!(v["total"]["usage"]["rows"], 11);
+    assert_eq!(v["total"]["spent"]["planning_unapproved"]["rows"], 2);
+    assert_eq!(v["total"]["spent"]["planning_unapproved"]["input"], 56);
+    assert_eq!(v["unattributed"]["rows"], 1);
+    assert_eq!(v["unattributed"]["input"], 50);
+    let t = text(&fx, &[]);
+    assert!(t.contains("\nunattributed\n  in 50,"), "{t}");
+}
+
+#[test]
+fn plan_filter_leaves_other_rows_out() {
+    let fx = usage_fx();
+    let v = fx.json(&["--plan", "p1"]);
+    assert_eq!(v["unattributed"], Value::Null);
+    assert_eq!(v["total"]["usage"], plan(&v, "p1")["usage"]);
+    assert_eq!(v["total"]["usage"]["rows"], 8);
+    assert_eq!(v["total"]["spent"]["planning_unapproved"]["rows"], 0);
+    let t = text(&fx, &["--plan", "p1"]);
+    assert!(!t.contains("unattributed"), "{t}");
+}
+
+#[test]
+fn shares_are_null_without_a_cost_and_a_missing_table_is_no_rows() {
+    let fx = Fx::new();
+    let c = fx.work();
+    task(&c, "p1", "a", "running", None);
+    let d = fx.run_db("ra", "ta", 1, &[]);
+    attempt(&c, "p1", "a", 1, "ta", &d, 1, None);
+    let v = fx.json(&[]);
+    assert_eq!(plan(&v, "p1")["usage"]["rows"], 0);
+    let t = text(&fx, &[]);
+    assert!(
+        t.contains("not recorded") && !t.contains("unattributed"),
+        "{t}"
+    );
+    c.execute_batch(USAGE).unwrap();
+    urow(&c, "builder", Some("p1"), Some("a"), Some(1), inp(4), None);
+    urow(&c, "reviewer", Some("p1"), Some("a"), Some(1), inp(6), None);
+    let v = fx.json(&[]);
+    let r = &plan(&v, "p1")["roles"];
+    near(&r["builder"]["share_tokens"], 0.4);
+    assert_eq!(r["builder"]["share_cost"], Value::Null);
+    assert_eq!(r["planner"]["share_tokens"], Value::Null);
+}
+
+#[test]
+fn a_sum_past_i64_max_is_null_and_overflow() {
+    let fx = Fx::new();
+    let c = fx.work();
+    c.execute_batch(USAGE).unwrap();
+    task(&c, "p1", "a", "running", None);
+    urow(
+        &c,
+        "builder",
+        Some("p1"),
+        Some("a"),
+        Some(1),
+        inp(i64::MAX),
+        Some(1.0),
+    );
+    urow(
+        &c,
+        "builder",
+        Some("p1"),
+        Some("a"),
+        Some(1),
+        inp(i64::MAX),
+        Some(1.0),
+    );
+    let v = fx.json(&[]);
+    let u = &plan(&v, "p1")["usage"];
+    assert_eq!(u["input"], Value::Null);
+    assert_eq!(u["tokens"], Value::Null);
+    near(&u["cost_usd"], 2.0);
+    assert_eq!(
+        plan(&v, "p1")["roles"]["builder"]["share_tokens"],
+        Value::Null
+    );
+    let o = fx.hm(&[]);
+    assert!(o.status.success());
+    let t = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        t.contains("in overflow,") && t.contains("tokens overflow"),
+        "{t}"
+    );
+    assert!(t.contains("share of tokens overflow"), "{t}");
 }

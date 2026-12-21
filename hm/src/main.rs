@@ -124,7 +124,9 @@ USAGE
   hm stats [--repo <path>] [--plan <id>] [--json]
       Show outcome figures per plan and task from the work database and the
       run databases of its attempts: tasks by state, attempts, first-round
-      approvals, review rounds, blocking findings and actions. Reads only.
+      approvals, review rounds, blocking findings and actions, and the
+      tokens and dollars of the usage rows by task, plan, role and outcome.
+      Reads only.
       --json prints one JSON object instead.
   hm cancel <plan id> <key> [--repo <path>]
       Cancel a task; the planned tasks that need it stay planned, and hm

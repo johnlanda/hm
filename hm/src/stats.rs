@@ -30,6 +30,255 @@ pub struct TaskStats {
     pub outside_blocking: Option<i64>,
     pub first_round: Option<bool>,
     pub approval_to_merge_secs: Option<i64>,
+    pub usage: Usage,
+    pub attempts_recorded: i64,
+}
+
+/// A sum that may be absent (no value) or past what can be added.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Fig<T> {
+    #[default]
+    Absent,
+    Val(T),
+    Overflow,
+}
+
+impl<T: Copy + serde::Serialize> Fig<T> {
+    fn json(self) -> Value {
+        match self {
+            Fig::Val(v) => json!(v),
+            _ => Value::Null,
+        }
+    }
+}
+
+fn sum_int(vals: impl Iterator<Item = Option<i64>>) -> Fig<i64> {
+    let mut acc = Fig::Absent;
+    for v in vals.flatten() {
+        acc = match acc {
+            Fig::Absent => Fig::Val(v),
+            Fig::Val(a) => a.checked_add(v).map_or(Fig::Overflow, Fig::Val),
+            Fig::Overflow => Fig::Overflow,
+        };
+    }
+    acc
+}
+
+fn add_cost(acc: Fig<f64>, v: f64) -> Fig<f64> {
+    let s = match acc {
+        Fig::Absent => v,
+        Fig::Val(a) => a + v,
+        Fig::Overflow => return Fig::Overflow,
+    };
+    if s.is_finite() {
+        Fig::Val(s)
+    } else {
+        Fig::Overflow
+    }
+}
+
+/// One row of the `usage` table, as far as stats reads it.
+#[derive(Debug, Clone)]
+struct UsageRow {
+    role: String,
+    plan: Option<String>,
+    key: Option<String>,
+    attempt: Option<i64>,
+    /// input, cache read, cache write, 5m, 1h, output, reasoning.
+    n: [Option<i64>; 7],
+    cost: Option<f64>,
+}
+
+/// The sum of some usage rows.
+#[derive(Debug, Clone, Default)]
+pub struct Usage {
+    pub rows: i64,
+    pub input: Fig<i64>,
+    pub cache_read: Fig<i64>,
+    pub cache_write: Fig<i64>,
+    pub cache_write_5m: Fig<i64>,
+    pub cache_write_1h: Fig<i64>,
+    pub output: Fig<i64>,
+    pub reasoning: Fig<i64>,
+    pub cost: Fig<f64>,
+    pub cost_rows: i64,
+}
+
+impl Usage {
+    fn of<'a>(rows: impl Iterator<Item = &'a UsageRow>) -> Usage {
+        let rows: Vec<&UsageRow> = rows.collect();
+        let col = |i: usize| sum_int(rows.iter().map(|r| r.n[i]));
+        let mut cost = Fig::Absent;
+        for c in rows.iter().filter_map(|r| r.cost) {
+            cost = add_cost(cost, c);
+        }
+        Usage {
+            rows: rows.len() as i64,
+            input: col(0),
+            cache_read: col(1),
+            cache_write: col(2),
+            cache_write_5m: col(3),
+            cache_write_1h: col(4),
+            output: col(5),
+            reasoning: col(6),
+            cost,
+            cost_rows: rows.iter().filter(|r| r.cost.is_some()).count() as i64,
+        }
+    }
+
+    /// input + cache read + cache write + output, null counting as 0.
+    pub fn tokens(&self) -> Fig<i64> {
+        let mut t = 0i64;
+        for f in [self.input, self.cache_read, self.cache_write, self.output] {
+            match f {
+                Fig::Overflow => return Fig::Overflow,
+                Fig::Val(v) => match t.checked_add(v) {
+                    Some(x) => t = x,
+                    None => return Fig::Overflow,
+                },
+                Fig::Absent => {}
+            }
+        }
+        Fig::Val(t)
+    }
+
+    fn tokens_reported(&self) -> bool {
+        [self.input, self.cache_read, self.cache_write, self.output]
+            .iter()
+            .any(|f| *f != Fig::Absent)
+    }
+}
+
+const ROLES: [&str; 4] = ["builder", "reviewer", "planner", "plan_reviewer"];
+const BUCKETS: [&str; 5] = [
+    "merged",
+    "did_not_merge",
+    "open",
+    "planning_approved",
+    "planning_unapproved",
+];
+
+/// Usage of a plan, or of all rows: whole, by role, and by where it went.
+#[derive(Debug, Clone, Default)]
+pub struct Spend {
+    pub usage: Usage,
+    pub attempts_recorded: i64,
+    pub roles: Vec<(&'static str, Usage)>,
+    pub spent: Vec<(&'static str, Usage)>,
+}
+
+impl Spend {
+    /// `(share_tokens, share_cost)` of role `i`.
+    fn share(&self, i: usize) -> (Fig<f64>, Fig<f64>) {
+        let u = &self.roles[i].1;
+        let mut den_t = Fig::Val(0i64);
+        let mut den_c: Fig<f64> = Fig::Absent;
+        for (_, r) in &self.roles {
+            den_t = match (den_t, r.tokens()) {
+                (Fig::Val(a), Fig::Val(b)) => a.checked_add(b).map_or(Fig::Overflow, Fig::Val),
+                _ => Fig::Overflow,
+            };
+            den_c = match r.cost {
+                Fig::Absent => den_c,
+                Fig::Overflow => Fig::Overflow,
+                Fig::Val(c) => add_cost(den_c, c),
+            };
+        }
+        let tokens = match (u.tokens(), den_t) {
+            (Fig::Val(_), _) if !u.tokens_reported() => Fig::Absent,
+            (Fig::Overflow, _) | (_, Fig::Overflow) => Fig::Overflow,
+            (Fig::Val(_), Fig::Val(0)) => Fig::Absent,
+            (Fig::Val(t), Fig::Val(d)) => Fig::Val(t as f64 / d as f64),
+            _ => Fig::Absent,
+        };
+        let cost = match (u.cost, den_c) {
+            (Fig::Absent, _) => Fig::Absent,
+            (Fig::Overflow, _) | (_, Fig::Overflow) => Fig::Overflow,
+            (Fig::Val(_), Fig::Val(0.0)) => Fig::Absent,
+            (Fig::Val(c), Fig::Val(d)) => Fig::Val(c / d),
+            _ => Fig::Absent,
+        };
+        (tokens, cost)
+    }
+}
+
+/// What the work database says about where a row's spending went.
+struct Owners<'a> {
+    approved_plans: &'a BTreeSet<String>,
+    states: BTreeMap<(&'a str, &'a str), &'a str>,
+    outcomes: BTreeMap<(&'a str, &'a str, i64), Option<&'a str>>,
+}
+
+impl Owners<'_> {
+    /// The index in `BUCKETS`, or none.
+    fn bucket(&self, r: &UsageRow) -> Option<usize> {
+        if r.role == "planner" || r.role == "plan_reviewer" {
+            return match &r.plan {
+                Some(p) if self.approved_plans.contains(p) => Some(3),
+                Some(_) => Some(4),
+                None if r.role == "planner" => Some(4),
+                None => None,
+            };
+        }
+        let (Some(p), Some(k)) = (r.plan.as_deref(), r.key.as_deref()) else {
+            return Some(2);
+        };
+        let state = self.states.get(&(p, k)).copied();
+        if state == Some("cancelled") {
+            return Some(1);
+        }
+        let outcome = r
+            .attempt
+            .and_then(|n| self.outcomes.get(&(p, k, n)).copied().flatten());
+        Some(match (outcome, state) {
+            (Some("stalled"), _) => 1,
+            (Some("approved"), Some("merged")) => 0,
+            _ => 2,
+        })
+    }
+}
+
+fn spend(rows: &[&UsageRow], attempts_recorded: i64, owners: &Owners) -> Spend {
+    let mut spent = Vec::new();
+    for (i, name) in BUCKETS.iter().enumerate() {
+        let u = Usage::of(rows.iter().copied().filter(|r| owners.bucket(r) == Some(i)));
+        spent.push((*name, u));
+    }
+    Spend {
+        usage: Usage::of(rows.iter().copied()),
+        attempts_recorded,
+        roles: ROLES
+            .iter()
+            .map(|n| (*n, Usage::of(rows.iter().copied().filter(|r| r.role == *n))))
+            .collect(),
+        spent,
+    }
+}
+
+fn read_usage(conn: &Connection) -> Result<Vec<UsageRow>> {
+    if !work::has_table(conn, "usage")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT role, plan_id, task_key, attempt, input_tokens, cache_read_tokens,
+                cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+                output_tokens, reasoning_tokens, cost_usd FROM usage ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let mut n = [None; 7];
+        for (i, slot) in n.iter_mut().enumerate() {
+            *slot = r.get::<_, Option<i64>>(4 + i)?;
+        }
+        Ok(UsageRow {
+            role: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            plan: r.get(1)?,
+            key: r.get(2)?,
+            attempt: r.get(3)?,
+            n,
+            cost: r.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The figures of one plan, or of all of them.
@@ -59,12 +308,16 @@ pub struct PlanStats {
     pub approved: bool,
     pub tasks: Vec<TaskStats>,
     pub figures: Figures,
+    pub spend: Spend,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
     pub plans: Vec<PlanStats>,
     pub total: Figures,
+    pub total_spend: Spend,
+    /// Rows with no plan; none with `--plan`.
+    pub unattributed: Option<Usage>,
     /// There was no work database.
     pub no_database: bool,
 }
@@ -202,6 +455,7 @@ fn thread_figures(dir: &Path, thread: &str) -> Option<(i64, i64, BTreeSet<String
 }
 
 struct AttemptRow {
+    number: Option<i64>,
     thread: Option<String>,
     dir: Option<PathBuf>,
     outcome: Option<String>,
@@ -302,9 +556,10 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     let mut attempts: BTreeMap<(String, String), Vec<AttemptRow>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(&format!(
-            "SELECT {}, {}, {}, {}, {}, {} FROM attempts ORDER BY {}",
+            "SELECT {}, {}, {}, {}, {}, {}, {} FROM attempts ORDER BY {}",
             col("attempts", "plan_id")?,
             col("attempts", "key")?,
+            col("attempts", "number")?,
             col("attempts", "thread_id")?,
             col("attempts", "run_dir")?,
             col("attempts", "outcome")?,
@@ -316,12 +571,13 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 AttemptRow {
-                    thread: r.get::<_, Option<String>>(2)?,
+                    number: r.get(2)?,
+                    thread: r.get::<_, Option<String>>(3)?,
                     dir: r
-                        .get::<_, Option<Vec<u8>>>(3)?
+                        .get::<_, Option<Vec<u8>>>(4)?
                         .map(|b| PathBuf::from(OsString::from_vec(b))),
-                    outcome: r.get(4)?,
-                    approval_id: r.get(5)?,
+                    outcome: r.get(5)?,
+                    approval_id: r.get(6)?,
                 },
             ))
         })? {
@@ -345,6 +601,29 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
             v
         }
     };
+
+    let usage_rows = read_usage(conn)?;
+    let mut owners = Owners {
+        approved_plans: &approved_plans,
+        states: BTreeMap::new(),
+        outcomes: BTreeMap::new(),
+    };
+    for (plan, list) in &tasks {
+        for (key, state, _) in list {
+            owners.states.insert((plan, key), state);
+        }
+    }
+    for ((plan, key), list) in &attempts {
+        for a in list {
+            if let Some(n) = a.number {
+                owners.outcomes.insert((plan, key, n), a.outcome.as_deref());
+            }
+        }
+    }
+    let recorded: BTreeSet<(&str, &str, i64)> = usage_rows
+        .iter()
+        .filter_map(|r| Some((r.plan.as_deref()?, r.key.as_deref()?, r.attempt?)))
+        .collect();
 
     let mut out = Stats::default();
     for id in &wanted {
@@ -395,6 +674,16 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
                 outside_blocking,
                 first_round,
                 approval_to_merge_secs: merged_at.zip(approval_at).map(|(m, a)| m - a),
+                usage: Usage::of(
+                    usage_rows
+                        .iter()
+                        .filter(|r| r.plan.as_deref() == Some(id) && r.key.as_deref() == Some(key)),
+                ),
+                attempts_recorded: rows
+                    .iter()
+                    .filter_map(|a| a.number)
+                    .filter(|n| recorded.contains(&(id.as_str(), key.as_str(), *n)))
+                    .count() as i64,
             });
         }
         let mut counts = BTreeMap::new();
@@ -405,13 +694,32 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
         }
         let refs: Vec<&TaskStats> = lines.iter().collect();
         let f = figures(&refs, counts);
+        let plan_rows: Vec<&UsageRow> = usage_rows
+            .iter()
+            .filter(|r| r.plan.as_deref() == Some(id))
+            .collect();
+        let rec = lines.iter().map(|t| t.attempts_recorded).sum();
         out.plans.push(PlanStats {
             id: id.clone(),
             approved: approved_plans.contains(id),
             tasks: lines,
             figures: f,
+            spend: spend(&plan_rows, rec, &owners),
         });
     }
+    let total_rows: Vec<&UsageRow> = usage_rows
+        .iter()
+        .filter(|r| only.is_none() || r.plan.as_deref() == only)
+        .collect();
+    out.total_spend = spend(
+        &total_rows,
+        out.plans.iter().map(|p| p.spend.attempts_recorded).sum(),
+        &owners,
+    );
+    out.unattributed = match only {
+        None => Some(Usage::of(usage_rows.iter().filter(|r| r.plan.is_none()))),
+        Some(_) => None,
+    };
     let mut counts = BTreeMap::new();
     for (plan, action) in &actions {
         if only.is_none() || plan.as_deref() == only {
@@ -427,8 +735,15 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
 pub fn gather(repo: &Path, plan: Option<&str>) -> Result<Stats> {
     let db = approval::db_path(repo)?;
     if !db.exists() {
+        let none = Spend {
+            roles: ROLES.iter().map(|n| (*n, Usage::default())).collect(),
+            spent: BUCKETS.iter().map(|n| (*n, Usage::default())).collect(),
+            ..Spend::default()
+        };
         return Ok(Stats {
             no_database: true,
+            total_spend: none,
+            unattributed: plan.is_none().then(Usage::default),
             ..Stats::default()
         });
     }
@@ -470,6 +785,44 @@ fn figures_json(f: &Figures) -> serde_json::Map<String, Value> {
     m
 }
 
+fn usage_json(u: &Usage) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("rows".into(), json!(u.rows));
+    m.insert("input".into(), u.input.json());
+    m.insert("cache_read".into(), u.cache_read.json());
+    m.insert("cache_write".into(), u.cache_write.json());
+    m.insert("cache_write_5m".into(), u.cache_write_5m.json());
+    m.insert("cache_write_1h".into(), u.cache_write_1h.json());
+    m.insert("output".into(), u.output.json());
+    m.insert("reasoning".into(), u.reasoning.json());
+    m.insert("tokens".into(), u.tokens().json());
+    m.insert("cost_usd".into(), u.cost.json());
+    m.insert("cost_rows".into(), json!(u.cost_rows));
+    m
+}
+
+fn spend_json(s: &Spend) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("usage".into(), Value::Object(usage_json(&s.usage)));
+    m.insert("attempts_recorded".into(), json!(s.attempts_recorded));
+    let mut roles = serde_json::Map::new();
+    for (i, (name, u)) in s.roles.iter().enumerate() {
+        let (t, c) = s.share(i);
+        let mut o = usage_json(u);
+        o.insert("share_tokens".into(), t.json());
+        o.insert("share_cost".into(), c.json());
+        roles.insert((*name).into(), Value::Object(o));
+    }
+    m.insert("roles".into(), Value::Object(roles));
+    let spent: serde_json::Map<String, Value> = s
+        .spent
+        .iter()
+        .map(|(n, u)| ((*n).to_string(), Value::Object(usage_json(u))))
+        .collect();
+    m.insert("spent".into(), Value::Object(spent));
+    m
+}
+
 pub fn to_json(s: &Stats) -> Value {
     let plans: Vec<Value> = s
         .plans
@@ -479,6 +832,7 @@ pub fn to_json(s: &Stats) -> Value {
             m.insert("id".into(), json!(p.id));
             m.insert("approved".into(), json!(p.approved));
             m.extend(figures_json(&p.figures));
+            m.extend(spend_json(&p.spend));
             let lines: Vec<Value> = p
                 .tasks
                 .iter()
@@ -488,14 +842,114 @@ pub fn to_json(s: &Stats) -> Value {
                            "rounds": t.rounds, "blocking_rounds": t.blocking_rounds,
                            "outside_blocking": t.outside_blocking,
                            "first_round": t.first_round,
-                           "approval_to_merge_secs": t.approval_to_merge_secs})
+                           "approval_to_merge_secs": t.approval_to_merge_secs,
+                           "usage": usage_json(&t.usage),
+                           "attempts_recorded": t.attempts_recorded})
                 })
                 .collect();
             m.insert("task_lines".into(), Value::Array(lines));
             Value::Object(m)
         })
         .collect();
-    json!({"version": 1, "plans": plans, "total": figures_json(&s.total)})
+    let mut total = figures_json(&s.total);
+    total.extend(spend_json(&s.total_spend));
+    json!({"version": 1, "plans": plans, "total": total,
+           "unattributed": s.unattributed.as_ref().map(|u| Value::Object(usage_json(u)))})
+}
+
+fn fig_text(f: Fig<i64>) -> String {
+    match f {
+        Fig::Val(v) => v.to_string(),
+        Fig::Overflow => "overflow".into(),
+        Fig::Absent => "-".into(),
+    }
+}
+
+fn dollars(u: &Usage) -> String {
+    if u.rows == 0 {
+        return "not recorded".into();
+    }
+    match u.cost {
+        Fig::Overflow => "overflow".into(),
+        Fig::Absent => "no dollar figure".into(),
+        Fig::Val(c) if u.cost_rows < u.rows => {
+            format!("${c:.2} (partial: {} of {} rows)", u.cost_rows, u.rows)
+        }
+        Fig::Val(c) => format!("${c:.2}"),
+    }
+}
+
+fn usage_cells(u: &Usage) -> Vec<String> {
+    vec![
+        fig_text(u.input),
+        fig_text(u.cache_read),
+        fig_text(u.cache_write),
+        fig_text(u.cache_write_5m),
+        fig_text(u.cache_write_1h),
+        fig_text(u.output),
+        fig_text(u.reasoning),
+        dollars(u),
+    ]
+}
+
+fn usage_line(u: &Usage) -> String {
+    if u.rows == 0 {
+        return "not recorded".into();
+    }
+    format!(
+        "in {}, cache read {}, cache write {} (5 m {}, 1 h {}), out {}, reasoning {}, tokens {}, dollars {}",
+        fig_text(u.input),
+        fig_text(u.cache_read),
+        fig_text(u.cache_write),
+        fig_text(u.cache_write_5m),
+        fig_text(u.cache_write_1h),
+        fig_text(u.output),
+        fig_text(u.reasoning),
+        fig_text(u.tokens()),
+        dollars(u)
+    )
+}
+
+fn recorded_note(recorded: i64, attempts: i64) -> String {
+    if recorded < attempts {
+        format!(" ({recorded} of {attempts} attempts recorded)")
+    } else {
+        String::new()
+    }
+}
+
+fn pct(f: Fig<f64>) -> String {
+    match f {
+        Fig::Val(v) => format!("{:.1}%", v * 100.0),
+        Fig::Overflow => "overflow".into(),
+        Fig::Absent => "n/a".into(),
+    }
+}
+
+fn spend_block(out: &mut String, s: &Spend, attempts: i64) {
+    let _ = writeln!(
+        out,
+        "  usage: {}{}",
+        usage_line(&s.usage),
+        recorded_note(s.attempts_recorded, attempts)
+    );
+    let _ = writeln!(
+        out,
+        "  token totals and shares cover only the figures that were reported; an attempt counts as recorded with one row"
+    );
+    for (i, (name, u)) in s.roles.iter().enumerate() {
+        let (t, c) = s.share(i);
+        let _ = writeln!(
+            out,
+            "  role {name}: {}; share of tokens {}, share of reported dollars {}",
+            usage_line(u),
+            pct(t),
+            pct(c)
+        );
+    }
+    for (name, u) in &s.spent {
+        let _ = writeln!(out, "  spent {name}: {}", usage_line(u));
+    }
 }
 
 fn unknown<T: ToString>(v: Option<T>) -> String {
@@ -552,20 +1006,36 @@ pub fn to_text(s: &Stats) -> String {
             }
         );
         block(&mut out, &p.figures);
+        spend_block(&mut out, &p.spend, p.figures.attempts);
         if !p.tasks.is_empty() {
-            let mut rows = vec![[
-                "task".to_string(),
-                "state".into(),
-                "attempts (approved, stalled)".into(),
-                "first round".into(),
-                "rounds".into(),
-                "blocking".into(),
-                "outside".into(),
-                "approval to merge".into(),
-            ]];
+            let head: Vec<String> = [
+                "task",
+                "state",
+                "attempts (approved, stalled)",
+                "first round",
+                "rounds",
+                "blocking",
+                "outside",
+                "approval to merge",
+                "in",
+                "cache read",
+                "cache write",
+                "of which 5 m",
+                "of which 1 h",
+                "out",
+                "reasoning",
+                "dollars",
+            ]
+            .map(String::from)
+            .to_vec();
+            let mut rows = vec![head];
             for t in &p.tasks {
-                rows.push([
-                    t.key.clone(),
+                let mut row = vec![
+                    format!(
+                        "{}{}",
+                        t.key,
+                        recorded_note(t.attempts_recorded, t.attempts)
+                    ),
                     t.state.clone(),
                     format!("{} ({}, {})", t.attempts, t.approved, t.stalled),
                     match t.first_round {
@@ -579,16 +1049,19 @@ pub fn to_text(s: &Stats) -> String {
                     t.approval_to_merge_secs.map_or("unknown".to_string(), |s| {
                         format!("{:.1} h", s as f64 / 3600.0)
                     }),
-                ]);
+                ];
+                row.extend(usage_cells(&t.usage));
+                rows.push(row);
             }
-            let widths: Vec<usize> = (0..7)
+            let last = rows[0].len() - 1;
+            let widths: Vec<usize> = (0..=last)
                 .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
                 .collect();
             for r in &rows {
                 let mut line = String::from(" ");
                 for (c, cell) in r.iter().enumerate() {
                     line.push(' ');
-                    if c < 7 {
+                    if c < last {
                         let _ = write!(line, "{cell:<w$} ", w = widths[c]);
                     } else {
                         line.push_str(cell);
@@ -601,5 +1074,10 @@ pub fn to_text(s: &Stats) -> String {
     }
     out.push_str("total\n");
     block(&mut out, &s.total);
+    spend_block(&mut out, &s.total_spend, s.total.attempts);
+    if let Some(u) = s.unattributed.as_ref().filter(|u| u.rows > 0) {
+        out.push_str("\nunattributed\n");
+        let _ = writeln!(out, "  {}", usage_line(u));
+    }
     out
 }

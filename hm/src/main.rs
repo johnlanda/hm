@@ -445,6 +445,7 @@ fn real_main() -> Result<ExitCode> {
                 done.approval,
                 if done.repaired { " (repaired)" } else { "" }
             );
+            note_action(&repo, "amend_approve", Some(&plan_id), Some(&key));
             return Ok(ExitCode::SUCCESS);
         }
         if opts.contains_key("preview") {
@@ -643,6 +644,7 @@ fn real_main() -> Result<ExitCode> {
                     if done.tasks == 1 { "" } else { "s" },
                     done.approval.destination.describe()
                 );
+                note_action(&repo, "plan_approve", Some(id), None);
             }
         }
         return Ok(ExitCode::SUCCESS);
@@ -684,6 +686,7 @@ fn real_main() -> Result<ExitCode> {
         let hold = command == "hold";
         hm::work::set_held(&mut hm::approval::open(&repo)?, hold)?;
         println!("starts are {}", if hold { "held" } else { "released" });
+        note_action(&repo, &command, None, None);
         return Ok(ExitCode::SUCCESS);
     }
     if command == "cancel" {
@@ -698,6 +701,7 @@ fn real_main() -> Result<ExitCode> {
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         check_expected_repo(expect_repo.as_deref(), &repo)?;
         print!("{}", hm::queue::cancel(&repo, &plan_id, &key, &expect)?);
+        note_action(&repo, "cancel", Some(&plan_id), Some(&key));
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stop" {
@@ -712,6 +716,7 @@ fn real_main() -> Result<ExitCode> {
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         check_expected_repo(expect_repo.as_deref(), &repo)?;
         print!("{}", hm::queue::stop_task(&repo, &plan_id, &key, &expect)?);
+        note_action(&repo, "stop", Some(&plan_id), Some(&key));
         return Ok(ExitCode::SUCCESS);
     }
     if command == "continue" {
@@ -729,6 +734,7 @@ fn real_main() -> Result<ExitCode> {
             "{}",
             hm::queue::continue_task(&repo, &plan_id, &key, &expect)?
         );
+        note_action(&repo, "continue", Some(&plan_id), Some(&key));
         return Ok(ExitCode::SUCCESS);
     }
     if command == "work" {
@@ -1951,6 +1957,18 @@ fn pr(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
             Err(e) => eprintln!("the pull request was opened but not linked into a stack: {e:#}"),
         }
     }
+    // The supervisor's own `hm pr` is not an action of a person.
+    if std::env::var_os("HM_SUPERVISOR").is_none()
+        && let Some(conn) = &conn
+    {
+        let (plan, key) = task_now
+            .as_ref()
+            .map(|(p, k, _)| (p.as_str(), k.as_str()))
+            .unzip();
+        if let Err(e) = hm::work::record_action(conn, "pr", plan, key) {
+            eprintln!("hm: could not record the action: {e:#}");
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1981,6 +1999,35 @@ fn print_pr_json(
     Ok(())
 }
 
+/// Record that a person took `action`, once it has succeeded. A failure is
+/// reported and does not change the command's exit status.
+fn note_action(repo: &Path, action: &str, plan_id: Option<&str>, key: Option<&str>) {
+    let done = hm::approval::open(repo)
+        .and_then(|conn| hm::work::record_action(&conn, action, plan_id, key));
+    if let Err(e) = done {
+        eprintln!("hm: could not record the action: {e:#}");
+    }
+}
+
+/// The task of a run folder in an existing work database: `None` when there
+/// is no database (it is never created here), else the plan and key of the
+/// run's task, if it has one.
+fn task_of_run_dir(repo: &Path, run_dir: &Path) -> Option<Option<(String, String)>> {
+    let found = (|| -> Result<Option<Option<(String, String)>>> {
+        if !hm::approval::db_path(repo)?.exists() {
+            return Ok(None);
+        }
+        let conn = hm::approval::open(repo)?;
+        Ok(Some(
+            hm::work::task_of_run(&conn, run_dir)?.map(|(plan, key, _)| (plan, key)),
+        ))
+    })();
+    found.unwrap_or_else(|e| {
+        eprintln!("hm: could not record the action: {e:#}");
+        None
+    })
+}
+
 fn clean(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
     let (keep_remote, abandon) = (
         opts.contains_key("keep-remote"),
@@ -1996,7 +2043,14 @@ fn clean(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
         raw.get("expect-repo").map(PathBuf::from).as_deref(),
         Path::new(str_field(&cfg, "repo")?),
     )?;
+    // Looked up first: cleaning may remove the run folder.
+    let repo = Path::new(str_field(&cfg, "repo")?);
+    let task = task_of_run_dir(repo, &run_dir);
     hm::clean::clean(&mut store, &cfg, keep_remote, abandon)?;
+    if let Some(task) = task {
+        let (plan, key) = task.unzip();
+        note_action(repo, "clean", plan.as_deref(), key.as_deref());
+    }
     Ok(ExitCode::SUCCESS)
 }
 

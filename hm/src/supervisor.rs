@@ -942,6 +942,7 @@ impl Supervisor {
             }
             let mut cmd = Command::new(&self.exe);
             cmd.arg("pr").arg("--run-dir").arg(&t.run_dir);
+            cmd.env("HM_SUPERVISOR", "1");
             git::clear_repo_env(&mut cmd);
             let why = match proc::run(cmd, PUBLISH_LIMIT) {
                 Ok(d) if d.success() => {

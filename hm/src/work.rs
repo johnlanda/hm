@@ -53,7 +53,28 @@ CREATE TABLE IF NOT EXISTS stop_requests (
     key     TEXT NOT NULL,
     PRIMARY KEY (plan_id, key)
 );
+CREATE TABLE IF NOT EXISTS actions (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    action  TEXT NOT NULL,
+    plan_id TEXT,
+    key     TEXT
+);
 ";
+
+/// Append a row to `actions`: a person did `action`, at the time now.
+pub fn record_action(
+    conn: &Connection,
+    action: &str,
+    plan_id: Option<&str>,
+    key: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO actions (at, action, plan_id, key) VALUES (?1, ?2, ?3, ?4)",
+        params![system_clock(), action, plan_id, key],
+    )?;
+    Ok(())
+}
 
 /// Bring a database created earlier up to date: add `attempts.task_hash` and
 /// `attempts.parent_key`, and rename `attempts.config_json` to `config_text`.
@@ -2555,6 +2576,41 @@ mod tests {
         assert_eq!(merged_at(&c), Some(5));
         assert!(observed(&mut c, "p3", "a", "merged", url, &Observation::PrOpen).unwrap());
         assert_eq!(merged_at(&c), None);
+    }
+
+    #[test]
+    fn record_action_writes_one_row_with_the_time() {
+        let (mut c, _, _) = setup();
+        let before = system_clock();
+        record_action(&c, "stop", Some("p3"), Some("a")).unwrap();
+        record_action(&c, "hold", None, None).unwrap();
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = c
+            .prepare("SELECT at, action, plan_id, key FROM actions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!((before..=system_clock()).contains(&rows[0].0));
+        assert_eq!(
+            (&rows[0].1, &rows[0].2, &rows[0].3),
+            (
+                &"stop".to_string(),
+                &Some("p3".to_string()),
+                &Some("a".to_string())
+            )
+        );
+        assert_eq!(
+            (&rows[1].1, &rows[1].2, &rows[1].3),
+            (&"hold".to_string(), &None, &None)
+        );
+
+        // A database made without the table gets it.
+        c.execute_batch("DROP TABLE actions").unwrap();
+        migrate(&mut c).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        record_action(&c, "release", None, None).unwrap();
     }
 
     #[test]

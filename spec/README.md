@@ -29,6 +29,17 @@ Quint models of `hm`, checked with the simulator and with TLC.
   `hm_super_today_one_plan` are hm as it is and are reported as violated:
   findings F1 and F2 in the header.
 
+- `hm_start.qnt`: the start of one task while the person acts on its plan:
+  the supervisor's reads and its one transaction, against an amendment
+  being approved, a new approval, a cancel, a continue and a hold. Rules T1
+  to T7 are the code as it is. `hm_start_ok` is the design and holds;
+  `hm_start_today` is hm as it is and is reported as violated: finding F3.
+
+`hm_work.qnt` was compared with the code on December 21, 2026. Its header
+says what the code does differently; `hm_work_today_squash` is hm as built
+for a pull request merged by squash, and is reported as violated (`wayOut`):
+finding F5.
+
 ```
 npm ci
 npm test          # the scenarios

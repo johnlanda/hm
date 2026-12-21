@@ -473,6 +473,13 @@ fn dump(db: &Path) -> (String, Vec<String>) {
     (sql, rows)
 }
 
+fn schema_version(db: &Path) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .unwrap()
+}
+
 fn accept_owner() -> Owner<'static> {
     Owner {
         role: "acceptance_reviewer",
@@ -504,8 +511,10 @@ fn an_old_usage_table_is_rebuilt_once_and_keeps_its_rows() {
     assert!(sql.contains("acceptance_reviewer"));
     assert_eq!(after, before);
     assert_eq!(count(&db), 3);
-    // Opening again changes nothing.
+    // Opening again changes nothing, and does not rebuild the table.
+    let version = schema_version(&db);
     drop(usage::open_until(&db, Instant::now() + wait).unwrap());
+    assert_eq!(schema_version(&db), version);
     assert_eq!(dump(&db), (sql, after));
     assert_eq!(count(&db), 3);
 }
@@ -532,6 +541,19 @@ fn a_fresh_database_accepts_the_new_role_without_a_rebuild() {
     let wait = Duration::from_secs(1);
     usage::insert(&db, &accept_owner(), &[Default::default()], wait).unwrap();
     assert_eq!(count(&db), 1);
+    // A database holding only the schema is opened without any rebuild: a
+    // rebuild would change the schema version.
+    let bare = root.0.join("bare.db");
+    let b = Connection::open(&bare).unwrap();
+    b.execute_batch(
+        &OLD_USAGE.replace("'plan_reviewer')", "'plan_reviewer','acceptance_reviewer')"),
+    )
+    .unwrap();
+    b.execute_batch("DELETE FROM usage").unwrap();
+    let before = schema_version(&bare);
+    drop(b);
+    drop(usage::open_until(&bare, Instant::now() + wait).unwrap());
+    assert_eq!(schema_version(&bare), before);
     let c = Connection::open(&db).unwrap();
     let old: i64 = c
         .query_row(

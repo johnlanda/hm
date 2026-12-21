@@ -1,0 +1,750 @@
+//! `hm plan acceptance`: the merged result of a finished plan is checked at
+//! the destination, by the gate and then by a read-only reviewer who is asked
+//! whether the work did what the goal asked. A person runs it by hand.
+//!
+//! The lock and the stored result follow rules A3, A4 and A6 of
+//! `spec/hm_accept.qnt`. Nothing here reverts, reopens, blocks or files.
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::approval::{self, Destination};
+use crate::config::Config;
+use crate::plan::{self, GoalState, Plan};
+use crate::plan_review::Strict;
+use crate::{git, proc, supervisor, usage, work};
+
+const TAIL_BYTES: usize = 4000;
+const DEFAULT_REVIEW_MINUTES: u64 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum GateResult {
+    #[serde(rename = "passed")]
+    Passed { duration_ms: u64 },
+    #[serde(rename = "failed")]
+    Failed { duration_ms: u64, tail: String },
+    #[serde(rename = "did not run")]
+    DidNotRun { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Met,
+    Partly,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub part: String,
+    pub verdict: Verdict,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum ReviewResult {
+    #[serde(rename = "done")]
+    Done { summary: String, parts: Vec<Part> },
+    #[serde(rename = "did not run")]
+    DidNotRun { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub version: u32,
+    pub plan: String,
+    pub commit: Option<String>,
+    pub branch: Option<String>,
+    pub started_at: u64,
+    pub finished_at: u64,
+    pub gate: GateResult,
+    pub review: ReviewResult,
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The lines a person reads: the gate, the review, then each part.
+pub fn describe(r: &Record) -> String {
+    let mut s = match &r.gate {
+        GateResult::Passed { .. } => "gate: passed\n".to_string(),
+        GateResult::Failed { .. } => "gate: failed\n".to_string(),
+        GateResult::DidNotRun { reason } => format!("gate: did not run: {}\n", one_line(reason)),
+    };
+    match &r.review {
+        ReviewResult::DidNotRun { reason } => {
+            s.push_str(&format!("review: did not run: {}\n", one_line(reason)));
+        }
+        ReviewResult::Done { parts, .. } => {
+            let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
+            s.push_str(&format!(
+                "review: {} met, {} partly, {} missing\n",
+                count(Verdict::Met),
+                count(Verdict::Partly),
+                count(Verdict::Missing)
+            ));
+            for p in parts {
+                let word = match p.verdict {
+                    Verdict::Met => "met",
+                    Verdict::Partly => "partly",
+                    Verdict::Missing => "missing",
+                };
+                s.push_str(&format!("{word}  {}\n", one_line(&p.part)));
+            }
+        }
+    }
+    s
+}
+
+/// Write the record to `acceptance.json` through a temporary file, which
+/// replaces the earlier record in one step.
+pub fn write_record(plan_dir: &Path, r: &Record) -> Result<()> {
+    let tmp = plan_dir.join(format!(".acceptance.json.{}.tmp", std::process::id()));
+    let dest = plan_dir.join("acceptance.json");
+    let mut bytes = serde_json::to_vec(r)?;
+    bytes.push(b'\n');
+    // The temporary name is per process, so writers in one process take turns.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let result = fs::write(&tmp, bytes)
+        .with_context(|| tmp.display().to_string())
+        .and_then(|()| fs::rename(&tmp, &dest).map_err(|e| anyhow!("{}: {e}", dest.display())));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The answer's schema, given to codex.
+pub fn answer_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["summary","parts"],"properties":{"summary":{"type":"string"},"parts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["part","verdict","evidence"],"properties":{"part":{"type":"string"},"verdict":{"type":"string","enum":["met","partly","missing"]},"evidence":{"type":"string"}}}}}})
+}
+
+/// Check the reviewer's answer; the error is a one-line reason.
+pub fn check_answer(text: &str) -> Result<(String, Vec<Part>), String> {
+    let Strict(v) = serde_json::from_str(text)
+        .map_err(|e| format!("not JSON: {}", one_line(&e.to_string())))?;
+    let obj = v.as_object().ok_or("the answer is not an object")?;
+    if obj.len() != 2 || !obj.contains_key("summary") || !obj.contains_key("parts") {
+        return Err("the answer must have exactly summary and parts".into());
+    }
+    let summary = match obj["summary"].as_str() {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => return Err("the summary is not a non-empty string".into()),
+    };
+    let list = obj["parts"].as_array().ok_or("parts is not a list")?;
+    if list.is_empty() {
+        return Err("parts is empty".into());
+    }
+    let mut parts = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        let n = i + 1;
+        let o = item
+            .as_object()
+            .ok_or_else(|| format!("part {n} is not an object"))?;
+        if o.len() != 3
+            || ["part", "verdict", "evidence"]
+                .iter()
+                .any(|k| !o.contains_key(*k))
+        {
+            return Err(format!(
+                "part {n} must have exactly part, verdict and evidence"
+            ));
+        }
+        let text = |k: &str| match o[k].as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(s.to_string()),
+            _ => Err(format!("part {n} has no {k}")),
+        };
+        let verdict = match o["verdict"].as_str() {
+            Some("met") => Verdict::Met,
+            Some("partly") => Verdict::Partly,
+            Some("missing") => Verdict::Missing,
+            _ => {
+                return Err(format!(
+                    "part {n} has a verdict that is not met, partly or missing"
+                ));
+            }
+        };
+        parts.push(Part {
+            part: text("part")?,
+            verdict,
+            evidence: text("evidence")?,
+        });
+    }
+    Ok((summary, parts))
+}
+
+/// The exclusive lock a running acceptance holds. The file is never deleted.
+struct Lock {
+    _file: File,
+}
+
+impl Lock {
+    fn take(plan_dir: &Path) -> Result<Lock> {
+        let path = plan_dir.join("acceptance.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Lock { _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                bail!("an acceptance of this plan is already running")
+            }
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("cannot lock {}", path.display()))
+            }
+        }
+    }
+}
+
+/// One task as the reviewer is told of it.
+struct TaskInfo {
+    key: String,
+    title: String,
+    done_when: Vec<String>,
+    state: String,
+    pr_url: Option<String>,
+    approved: Vec<String>,
+}
+
+/// What the work database says of the plan, read once.
+struct Snapshot {
+    tasks: Vec<TaskInfo>,
+    /// The newest attempt's configuration text and approval row.
+    newest: Result<(String, i64)>,
+    approvals: Option<Connection>,
+}
+
+fn snapshot(repo: &Path, id: &str, plan: &Plan) -> Result<Snapshot> {
+    let db = approval::db_path(repo)?;
+    if !db.exists() {
+        bail!("{id} has no task rows");
+    }
+    // Read only: a refusal changes nothing, not even a migration.
+    let conn = crate::queue::open_run_db(&db)?;
+    let rows = work::task_rows(&conn, id, plan)?;
+    if plan.tasks.is_empty() || rows.len() != plan.tasks.len() {
+        bail!("{id} has no task rows for every task");
+    }
+    if let Some(r) = rows
+        .iter()
+        .find(|r| r.state != "merged" && r.state != "cancelled")
+    {
+        bail!("{id} is not finished: task {} is {}", r.key, r.state);
+    }
+    if !rows.iter().any(|r| r.state == "merged") {
+        bail!("nothing of {id} was merged");
+    }
+    let mut tasks = Vec::new();
+    for (t, r) in plan.tasks.iter().zip(&rows) {
+        let pr_url: Option<String> = conn.query_row(
+            "SELECT pr_url FROM tasks WHERE plan_id = ?1 AND key = ?2",
+            params![id, t.key],
+            |row| row.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT approved_commit FROM attempts
+             WHERE plan_id = ?1 AND key = ?2 AND outcome = 'approved' AND approved_commit IS NOT NULL
+             ORDER BY number",
+        )?;
+        let approved = stmt
+            .query_map(params![id, t.key], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tasks.push(TaskInfo {
+            key: t.key.clone(),
+            title: t.title.clone(),
+            done_when: t.done_when.clone(),
+            state: r.state.clone(),
+            pr_url,
+            approved,
+        });
+    }
+    let newest = conn
+        .query_row(
+            "SELECT config_text, approval_id FROM attempts WHERE plan_id = ?1
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+        .and_then(|o| o.ok_or_else(|| anyhow!("the plan has no attempt")));
+    Ok(Snapshot {
+        tasks,
+        newest,
+        approvals: Some(conn),
+    })
+}
+
+/// The destination of the approval row `approval_id`.
+fn destination(conn: &Connection, approval_id: i64) -> Result<Destination> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT destination FROM approvals WHERE id = ?1",
+            params![approval_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let text = text.ok_or_else(|| anyhow!("approval {approval_id} is not recorded"))?;
+    serde_json::from_str(&text).context("the recorded destination is not readable")
+}
+
+/// The inputs of a run: the configuration, and the destination commit.
+struct Inputs {
+    config: Config,
+    commit: String,
+}
+
+fn prepare(repo: &Path, snap: &mut Snapshot) -> (Option<String>, Result<Inputs, String>) {
+    let reason = |what: &str, e: &anyhow::Error| format!("{what}: {}", one_line(&format!("{e:#}")));
+    let (text, approval_id) = match &snap.newest {
+        Ok(n) => n.clone(),
+        Err(e) => return (None, Err(reason("the configuration is missing", e))),
+    };
+    let conn = snap.approvals.take();
+    let dest = match conn
+        .as_ref()
+        .ok_or_else(|| anyhow!("no database"))
+        .and_then(|c| destination(c, approval_id))
+    {
+        Ok(d) => d,
+        Err(e) => return (None, Err(reason("the approval is missing", &e))),
+    };
+    drop(conn);
+    let branch = Some(dest.branch.clone());
+    let config = match Config::parse(&text, "the configuration of the newest attempt") {
+        Ok(c) => c,
+        Err(e) => return (branch, Err(reason("the configuration cannot be read", &e))),
+    };
+    match git::fetch_destination(repo, &dest.push_url, &dest.branch) {
+        Ok(commit) => (branch, Ok(Inputs { config, commit })),
+        Err(e) => (branch, Err(reason("fetching the destination failed", &e))),
+    }
+}
+
+/// `git worktree add --detach <path> <commit>`.
+fn add_worktree(repo: &Path, path: &Path, commit: &str) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["worktree", "add", "--detach"])
+        .arg(path)
+        .arg(commit);
+    git::clear_repo_env(&mut cmd);
+    let done = proc::run(cmd, Duration::from_secs(120)).context("git worktree add")?;
+    if !done.success() {
+        bail!("git worktree add failed: {}", one_line(&done.stderr));
+    }
+    Ok(())
+}
+
+/// Remove a worktree; a failure changes nothing.
+fn remove_worktree(repo: &Path, path: &Path) {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(path);
+    git::clear_repo_env(&mut cmd);
+    let _ = proc::run(cmd, Duration::from_secs(120));
+}
+
+fn run_gate(worktree: &Path, command: &str, limit: Duration) -> GateResult {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command).current_dir(worktree);
+    git::clear_repo_env(&mut cmd);
+    let started = Instant::now();
+    let done = match proc::run_group(cmd, limit) {
+        Ok(d) => d,
+        Err(e) => {
+            return GateResult::DidNotRun {
+                reason: format!(
+                    "the gate could not be started: {}",
+                    one_line(&format!("{e:#}"))
+                ),
+            };
+        }
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if done.success() {
+        return GateResult::Passed { duration_ms };
+    }
+    let output = format!("{}{}", done.stdout, done.stderr);
+    if !done.timed_out && matches!(done.code, Some(126 | 127)) {
+        return GateResult::DidNotRun {
+            reason: format!(
+                "the gate could not be run (exit {}): {}",
+                done.code.unwrap_or_default(),
+                one_line(proc::tail(&output, 300))
+            ),
+        };
+    }
+    let prefix = if done.timed_out {
+        format!("The gate did not finish within {}s.\n", limit.as_secs())
+    } else {
+        String::new()
+    };
+    let room = TAIL_BYTES.saturating_sub(prefix.len());
+    GateResult::Failed {
+        duration_ms,
+        tail: format!("{prefix}{}", proc::tail(&output, room)),
+    }
+}
+
+const PROMPT_HEAD: &str = "You are checking whether work that was merged did what a goal \
+asked. The evidence is the code in this folder, which is the merged result: read it and change \
+nothing. Do not judge code quality. Split the goal into parts. For each part give a verdict, \
+met, partly or missing, and one or two sentences of evidence that name files. Answer as JSON in \
+the given schema, with a summary of the whole.\n\n";
+
+fn prompt(goal: &str, tasks: &[TaskInfo]) -> String {
+    let mut s = format!("{PROMPT_HEAD}## The goal\n\n{goal}\n\n## The tasks\n");
+    for t in tasks {
+        s.push_str(&format!(
+            "\n### {}\n\ntitle: {}\nstate: {}\ndone_when:\n",
+            t.key, t.title, t.state
+        ));
+        for d in &t.done_when {
+            s.push_str(&format!("- {d}\n"));
+        }
+        if t.state == "merged" {
+            if let Some(url) = &t.pr_url {
+                s.push_str(&format!("pr_url: {url}\n"));
+            }
+            for c in &t.approved {
+                s.push_str(&format!("approved_commit: {c}\n"));
+            }
+        }
+    }
+    s
+}
+
+/// What the reviewer step needs.
+struct Review<'a> {
+    repo: &'a Path,
+    folder: &'a Path,
+    commit: &'a str,
+    path: Option<&'a OsStr>,
+    model: Option<&'a str>,
+    prompt: &'a str,
+    limit: Duration,
+    events: Option<File>,
+    plan_id: &'a str,
+}
+
+impl Review<'_> {
+    /// The review step; any error is a reason it did not run.
+    fn run(self) -> ReviewResult {
+        let worktree = self.folder.join("review");
+        let repo = self.repo;
+        let result = match add_worktree(repo, &worktree, self.commit) {
+            Ok(()) => {
+                let r = self.codex(&worktree);
+                remove_worktree(repo, &worktree);
+                r
+            }
+            Err(e) => Err(format!(
+                "the review worktree could not be made: {}",
+                one_line(&format!("{e:#}"))
+            )),
+        };
+        match result {
+            Ok((summary, parts)) => ReviewResult::Done { summary, parts },
+            Err(reason) => ReviewResult::DidNotRun { reason },
+        }
+    }
+
+    fn codex(mut self, worktree: &Path) -> Result<(String, Vec<Part>), String> {
+        let schema = self.folder.join("schema.json");
+        let answer = self.folder.join("answer.json");
+        fs::write(&schema, answer_schema().to_string())
+            .map_err(|e| format!("codex could not be started: {}: {e}", schema.display()))?;
+        let mut cmd = Command::new("codex");
+        if let Some(path) = self.path {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("exec");
+        if let Some(m) = self.model {
+            cmd.args(["-m", m]);
+        }
+        cmd.args(["--sandbox", "read-only", "--skip-git-repo-check"])
+            .arg("--output-schema")
+            .arg(&schema)
+            .arg("-o")
+            .arg(&answer)
+            .arg("--json")
+            .arg(self.prompt)
+            .current_dir(worktree);
+        git::clear_repo_env(&mut cmd);
+        let started = Instant::now();
+        let ran = proc::run_watched_into(cmd, self.limit, self.events.take());
+        let ms = i64::try_from(started.elapsed().as_millis()).ok();
+        if let Some(db) = usage::db_or_report(approval::db_path(self.repo)) {
+            let row = match &ran {
+                Ok(d) => usage::from_codex_stream(&d.stdout, self.model, ms),
+                Err(e) => usage::failed_row(self.model, None, e),
+            };
+            let owner = usage::Owner {
+                role: "acceptance_reviewer",
+                plan_id: Some(self.plan_id),
+                ..Default::default()
+            };
+            usage::record(&db, &owner, &[row], Duration::from_millis(500));
+        }
+        let done = ran.map_err(|e| {
+            format!(
+                "codex could not be started: {}",
+                one_line(&format!("{e:#}"))
+            )
+        })?;
+        if done.timed_out {
+            return Err(format!(
+                "the review did not finish within {}s",
+                self.limit.as_secs()
+            ));
+        }
+        if !done.success() {
+            let code = done.code.map_or("a signal".to_string(), |c| c.to_string());
+            return Err(format!(
+                "codex exited with {code}: {}",
+                one_line(proc::tail(done.stderr.trim(), 500))
+            ));
+        }
+        let text = fs::read_to_string(&answer).map_err(|e| format!("no answer file: {e}"))?;
+        check_answer(&text).map_err(|r| format!("the answer is invalid: {}", one_line(&r)))
+    }
+}
+
+/// Create (truncating) `acceptance.events.jsonl` with its first line.
+fn start_events(plan_dir: &Path, started_at: u64) -> Result<Option<File>> {
+    let path = plan_dir.join("acceptance.events.jsonl");
+    let mut file =
+        File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
+    writeln!(
+        file,
+        r#"{{"type":"hm.acceptance","started_at":{started_at}}}"#
+    )
+    .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(Some(file))
+}
+
+/// Check the merged result of the finished stored plan `id` against its goal,
+/// and store the record. `path` replaces `PATH` when looking up `codex`;
+/// `run_root` is where the run's worktrees are made (the default run root
+/// when None).
+pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>) -> Result<Record> {
+    let plan_dir = plan::stored_dir(repo, id)?;
+    let file = plan_dir.join("plan.yaml");
+    let bytes = fs::read(&file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+    let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX)?;
+    let mut snap = snapshot(repo, id, &plan)?;
+    let goal = match plan::goal_state(&plan, &plan_dir) {
+        GoalState::Bytes(g) => String::from_utf8_lossy(&g).into_owned(),
+        _ => bail!("the goal of {id} is not stored"),
+    };
+    // Held until the record is written and the run's folder is gone.
+    let _lock = Lock::take(&plan_dir)?;
+    let started_at = now();
+    let events = start_events(&plan_dir, started_at)?;
+
+    let (branch, prepared) = prepare(repo, &mut snap);
+    let mut commit = None;
+    let mut created: Option<PathBuf> = None;
+    let (gate, review) = match prepared {
+        Err(reason) => (
+            GateResult::DidNotRun {
+                reason: reason.clone(),
+            },
+            ReviewResult::DidNotRun { reason },
+        ),
+        Ok(inputs) => {
+            commit = Some(inputs.commit.clone());
+            // Absolute, so that git and codex resolve every path alike
+            // whatever their working directories are.
+            let root = match run_root {
+                Some(r) => std::path::absolute(r)?,
+                None => supervisor::default_run_root(repo)?,
+            };
+            let folder = root
+                .join("acceptance")
+                .join(format!("{id}-{started_at}-{}", std::process::id()));
+            match make_folder(&folder) {
+                Ok(()) => {
+                    created = Some(folder.clone());
+                    steps(repo, id, path, &folder, &inputs, &goal, &snap.tasks, events)
+                }
+                Err(e) => {
+                    let reason = format!("{}: {e}", folder.display());
+                    (
+                        GateResult::DidNotRun {
+                            reason: reason.clone(),
+                        },
+                        ReviewResult::DidNotRun { reason },
+                    )
+                }
+            }
+        }
+    };
+    let record = Record {
+        version: 1,
+        plan: id.to_string(),
+        commit,
+        branch,
+        started_at,
+        finished_at: now().max(started_at),
+        gate,
+        review,
+    };
+    write_record(&plan_dir, &record)?;
+    // Only a folder this run made, and only once the record is stored.
+    if let Some(folder) = created {
+        let _ = fs::remove_dir_all(folder);
+    }
+    Ok(record)
+}
+
+/// Make the run's folder, closed to other users, failing if it exists.
+fn make_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(acceptance) = folder.parent() {
+        if let Some(root) = acceptance.parent() {
+            fs::create_dir_all(root)?;
+        }
+        crate::private::create_dir_all(acceptance)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(folder)
+}
+
+/// The gate and then the review, each in a worktree of its own.
+#[allow(clippy::too_many_arguments)]
+fn steps(
+    repo: &Path,
+    id: &str,
+    path: Option<&OsStr>,
+    folder: &Path,
+    inputs: &Inputs,
+    goal: &str,
+    tasks: &[TaskInfo],
+    events: Option<File>,
+) -> (GateResult, ReviewResult) {
+    let did_not = |e: String| {
+        (
+            GateResult::DidNotRun { reason: e.clone() },
+            ReviewResult::DidNotRun { reason: e },
+        )
+    };
+    let gate_dir: PathBuf = folder.join("gate");
+    if let Err(e) = add_worktree(repo, &gate_dir, &inputs.commit) {
+        return did_not(one_line(&format!("{e:#}")));
+    }
+    let turn = u64::try_from(inputs.config.thread.turn_mins).unwrap_or(1);
+    let gate = run_gate(
+        &gate_dir,
+        &inputs.config.gate,
+        Duration::from_secs(turn * 60),
+    );
+    remove_worktree(repo, &gate_dir);
+
+    let minutes = crate::config::load(repo)
+        .ok()
+        .flatten()
+        .and_then(|c| u64::try_from(c.plan.review_minutes).ok())
+        .unwrap_or(DEFAULT_REVIEW_MINUTES);
+    let prompt = prompt(goal, tasks);
+    let review = Review {
+        repo,
+        folder,
+        commit: &inputs.commit,
+        path,
+        model: inputs.config.thread.reviewer_model.as_deref(),
+        prompt: &prompt,
+        limit: Duration::from_secs(minutes * 60),
+        events,
+        plan_id: id,
+    }
+    .run();
+    (gate, review)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers() {
+        let ok = r#"{"summary":"s","parts":[{"part":"p","verdict":"partly","evidence":"e"}]}"#;
+        let (s, parts) = check_answer(ok).unwrap();
+        assert_eq!(s, "s");
+        assert_eq!(parts[0].verdict, Verdict::Partly);
+        for bad in [
+            "nope",
+            r#"{"summary":"s","parts":[]}"#,
+            r#"{"summary":" ","parts":[{"part":"p","verdict":"met","evidence":"e"}]}"#,
+            r#"{"summary":"s","parts":[{"part":"p","verdict":"ok","evidence":"e"}]}"#,
+            r#"{"summary":"s","parts":[{"part":"p","verdict":"met","evidence":""}]}"#,
+            r#"{"summary":"s","summary":"t","parts":[{"part":"p","verdict":"met","evidence":"e"}]}"#,
+            r#"{"summary":"s","parts":[{"part":"p","verdict":"met","evidence":"e","x":1}]}"#,
+            r#"{"summary":"s","parts":[{"part":"p","verdict":"met","evidence":"e"}],"x":1}"#,
+        ] {
+            let e = check_answer(bad).unwrap_err();
+            assert!(!e.contains('\n'), "{e}");
+        }
+    }
+
+    #[test]
+    fn describes_a_record() {
+        let r = Record {
+            version: 1,
+            plan: "p1".into(),
+            commit: None,
+            branch: None,
+            started_at: 1,
+            finished_at: 2,
+            gate: GateResult::DidNotRun {
+                reason: "a\nb".into(),
+            },
+            review: ReviewResult::Done {
+                summary: "s".into(),
+                parts: vec![
+                    Part {
+                        part: "x  y".into(),
+                        verdict: Verdict::Met,
+                        evidence: "e".into(),
+                    },
+                    Part {
+                        part: "z".into(),
+                        verdict: Verdict::Missing,
+                        evidence: "e".into(),
+                    },
+                ],
+            },
+        };
+        assert_eq!(
+            describe(&r),
+            "gate: did not run: a b\nreview: 1 met, 0 partly, 1 missing\nmet  x y\nmissing  z\n"
+        );
+    }
+}

@@ -315,7 +315,18 @@ pub struct Run<'a> {
     pub limit: Duration,
     /// Where claude's events are appended as they arrive, if anywhere.
     pub events: Option<&'a Path>,
+    /// Where each try's usage is recorded, if anywhere.
+    pub usage: Option<PlannerUsage<'a>>,
 }
+
+/// Where and for whom a planner's tries are recorded.
+pub struct PlannerUsage<'a> {
+    pub db: &'a Path,
+    pub owner: crate::usage::Owner<'a>,
+}
+
+/// How long recording one try waits for locks.
+const RECORD_WAIT: Duration = Duration::from_millis(250);
 
 /// Ask the planner and decide on its answer (rules G6, G9 and G12). A
 /// rejection is put back to it in the same session with the reasons; the
@@ -329,6 +340,10 @@ pub fn run(run: &Run) -> Result<Outcome> {
         prompt: run.prompt,
         limit: run.limit,
         events: run.events,
+        usage: run.usage.as_ref().map(|u| PlannerUsage {
+            db: u.db,
+            owner: u.owner.clone(),
+        }),
     };
     let turn = converse(&session, &answer_schema(), |text| {
         Ok(match answer(text, run.backlog, run.commit, run.max_tasks) {
@@ -354,6 +369,8 @@ pub struct Session<'a> {
     pub limit: Duration,
     /// Where claude's events are appended as they arrive, if anywhere.
     pub events: Option<&'a Path>,
+    /// Where each try's usage is recorded, if anywhere.
+    pub usage: Option<PlannerUsage<'a>>,
 }
 
 /// What `decide` says about an answer.
@@ -384,7 +401,7 @@ pub fn converse<T>(
         serde_json::to_string_pretty(&agents::planner_settings(&exe, &source))?,
     )?;
     let schema = schema.to_string();
-    let deadline = Instant::now() + run.limit;
+    let mut deadline = Instant::now() + run.limit;
     let mut session: Option<String> = None;
     let mut text = run.prompt.to_string();
     let mut rejections = 0;
@@ -418,13 +435,36 @@ pub fn converse<T>(
         if let Some(id) = &session {
             cmd.args(["--resume", id]);
         }
-        let done = match run.events {
-            None => proc::run_watched(cmd, left)?,
+        let ran = match run.events {
+            None => proc::run_watched(cmd, left),
             Some(path) => {
                 let file = OpenOptions::new().create(true).append(true).open(path).ok();
-                proc::run_watched_into(cmd, left, file)?
+                proc::run_watched_into(cmd, left, file)
             }
         };
+        // The result is taken first: every try counts, whatever comes of it.
+        let result: Option<Value> = ran.as_ref().ok().and_then(|done| {
+            if run.events.is_some() {
+                done.stdout
+                    .lines()
+                    .rev()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+            } else {
+                serde_json::from_str(&done.stdout).ok()
+            }
+        });
+        if let Some(u) = &run.usage {
+            let recording = Instant::now();
+            let rows = match &ran {
+                Ok(_) => crate::usage::from_claude_result(result.as_ref()),
+                Err(e) => vec![crate::usage::failed_row(run.model, None, e)],
+            };
+            crate::usage::record(u.db, &u.owner, &rows, RECORD_WAIT);
+            // Recording must not use up the tries' time.
+            deadline += recording.elapsed();
+        }
+        let done = ran?;
         if done.stopped {
             return Err(crate::engine::Stopped.into());
         }
@@ -438,16 +478,7 @@ pub fn converse<T>(
                 proc::tail(done.stderr.trim(), 500)
             );
         }
-        let out: Value = if run.events.is_some() {
-            done.stdout
-                .lines()
-                .rev()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
-                .context("claude did not return JSON")?
-        } else {
-            serde_json::from_str(&done.stdout).context("claude did not return JSON")?
-        };
+        let out = result.context("claude did not return JSON")?;
         if out
             .get("is_error")
             .and_then(Value::as_bool)
@@ -530,6 +561,7 @@ pub fn plan_goal(
     repo: &Path,
     path: Option<&OsStr>,
     events: Option<&Path>,
+    run_id: Option<&str>,
     on_stored: impl FnOnce(&str),
 ) -> Result<Planned> {
     let goal = crate::goal::read(goal_bytes).map_err(|e| anyhow!(e))?;
@@ -565,6 +597,7 @@ pub fn plan_goal(
     let run_root = crate::supervisor::default_run_root(repo)?;
     let folder = crate::planning::make(&run_root, repo, &commit)?;
     let prompt = prompt(&goal.text, &items, &writing, config.work.max_tasks);
+    let db = crate::usage::db_or_report(crate::approval::db_path(repo));
     let result = run(&Run {
         path,
         dir: folder.dir(),
@@ -575,6 +608,14 @@ pub fn plan_goal(
         max_tasks: config.work.max_tasks,
         limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
         events,
+        usage: db.as_deref().map(|db| PlannerUsage {
+            db,
+            owner: crate::usage::Owner {
+                role: "planner",
+                planner_run: run_id,
+                ..Default::default()
+            },
+        }),
     });
     folder.remove()?;
     match result? {
@@ -583,6 +624,11 @@ pub fn plan_goal(
         Outcome::Plan(bytes) => {
             let parsed = plan::parse(&bytes, "plan.yaml", config.work.max_tasks)?;
             let id = plan::store_in(repo, &bytes, Some(goal.text.as_bytes()))?;
+            if let (Some(db), Some(run_id)) = (&db, run_id)
+                && let Err(e) = crate::usage::set_planner_plan(db, run_id, &id, RECORD_WAIT)
+            {
+                eprintln!("hm: usage not attributed to {id}: {e:#}");
+            }
             on_stored(&id);
             let unnamed = numbers
                 .iter()

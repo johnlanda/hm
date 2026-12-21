@@ -31,3 +31,13 @@ The row is attributed through the thread. The recording looks in `attempts` for 
 `round` is the number of review rounds the thread has used when the run starts. A builder row has round 0 for the first build and r for the turn that answers review r (a gate-feedback turn after review r keeps r). A reviewer row has the number of the review it makes, from 1.
 
 The owner lookup and the insert share one connection and one deadline of 500 ms for locks, inside the 2 s the engine keeps in hand before a claim expires. A failure prints `hm: usage not recorded: <error>` on stderr (a supervised thread's `supervisor.log`) and never changes the turn's result.
+
+## Planner and plan reviewer rows
+
+Each try of the planner leaves its own rows (one per model, as in "Claude"; tries are not summed), taken from the `result` event when the try returns, whether it finished, timed out or failed. A try that timed out gets its figures from a result it printed, else one row with the note `no result`. A `claude` that could not be started, or whose wait failed, leaves one row with every figure NULL and the note `run failed: <first line of the error>`. The time recording takes is added to the planner's limit.
+
+A planner run of `hm plan --goal` has `role` `planner` and its run id in `planner_run`. Its `plan_id` is filled once the plan is stored, for all its rows that have none; for questions, a rejection or a failure it stays NULL. A planner row of an amendment proposal has the stalled plan's `plan_id` and the stalled task's `task_key`, and no `planner_run`.
+
+The plan reviewer's one `codex` run leaves one row, `role` `plan_reviewer`, with the plan's `plan_id`, summed as in "Codex"; a run that could not be started leaves the `run failed` row.
+
+Each planner recording and the `plan_id` update wait at most 250 ms for locks, the plan review's recording 500 ms. A failure prints `hm: usage not recorded: <error>` on stderr and changes nothing else. So does a database path that cannot be found: no row is recorded for that run. Rows whose `plan_id` could not be set stay unattributed (NULL).

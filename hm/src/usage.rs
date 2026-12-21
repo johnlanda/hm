@@ -416,6 +416,20 @@ impl ThreadSink {
     }
 }
 
+/// Set `plan_id` on the planner rows of `planner_run` that have none, waiting
+/// at most `wait` for locks.
+pub fn set_planner_plan(db: &Path, planner_run: &str, plan_id: &str, wait: Duration) -> Result<()> {
+    let deadline = Instant::now() + wait;
+    let conn = open_until(db, deadline)?;
+    let _scope = DeadlineScope::set(deadline);
+    conn.execute(
+        "UPDATE usage SET plan_id = ?1
+         WHERE role = 'planner' AND planner_run = ?2 AND plan_id IS NULL",
+        params![plan_id, planner_run],
+    )?;
+    Ok(())
+}
+
 /// The row of a run that did not finish: no figures, the first line of why.
 pub fn failed_row(model: Option<&str>, duration_ms: Option<i64>, err: &anyhow::Error) -> Figures {
     let msg = format!("{err:#}");

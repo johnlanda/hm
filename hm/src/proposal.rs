@@ -491,6 +491,7 @@ fn run_planner(
         &stall.commit,
     )?;
     let prompt = prompt(task, &rounds, &writing);
+    let db = crate::usage::db_or_report(approval::db_path(repo));
     let turn = planner::converse(
         &Session {
             path,
@@ -499,6 +500,15 @@ fn run_planner(
             prompt: &prompt,
             limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
             events: None,
+            usage: db.as_deref().map(|db| planner::PlannerUsage {
+                db,
+                owner: crate::usage::Owner {
+                    role: "planner",
+                    plan_id: Some(&stall.plan_id),
+                    task_key: Some(&stall.task),
+                    ..Default::default()
+                },
+            }),
         },
         &amend::answer_schema(),
         |text| {

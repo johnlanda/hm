@@ -680,7 +680,9 @@ impl Claude {
     }
 
     fn put(&self, n: usize, structured: &str) {
-        let out = format!(r#"{{"session_id":"s","result":"","structured_output":{structured}}}"#);
+        let out = format!(
+            r#"{{"session_id":"s","result":"","modelUsage":{{"m1":{{"inputTokens":3}}}},"structured_output":{structured}}}"#
+        );
         std::fs::write(self.state.join(format!("answer{n}")), out).unwrap();
     }
 
@@ -741,6 +743,27 @@ fn amend_files(fx: &Fx) -> Vec<String> {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("amend-") && n.ends_with(".json"))
         .collect()
+}
+
+#[test]
+fn a_proposal_records_a_planner_row_for_the_stalled_task() {
+    let fx = Fx::with_plan(PLAN2);
+    stall(&fx);
+    fx.reviewed_thread(true);
+    let c = Claude::answering(&fx, &[REWORD]);
+    written(propose(&fx, &c));
+    let rows: Vec<String> = fx
+        .db()
+        .prepare(
+            "SELECT plan_id || '/' || task_key || '/' || input_tokens FROM usage
+             WHERE role = 'planner' AND planner_run IS NULL",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows, ["p1/a/3"]);
 }
 
 #[test]

@@ -78,6 +78,31 @@ impl Setup {
             max_tasks: 8,
             limit,
             events: None,
+            usage: None,
+        })
+    }
+
+    /// `run`, recording each try in `db` as a planner of run `r1`.
+    fn run_recording(&self, db: &Path) -> anyhow::Result<Outcome> {
+        let path = format!("{}:/usr/bin:/bin", self.root.0.join("bin").display());
+        planner::run(&Run {
+            path: Some(OsStr::new(&path)),
+            dir: &self.dir,
+            model: Some("m1"),
+            prompt: "FIRST PROMPT",
+            backlog: &[1, 2],
+            commit: COMMIT,
+            max_tasks: 8,
+            limit: Duration::from_secs(30),
+            events: None,
+            usage: Some(planner::PlannerUsage {
+                db,
+                owner: hm::usage::Owner {
+                    role: "planner",
+                    planner_run: Some("r1"),
+                    ..Default::default()
+                },
+            }),
         })
     }
 
@@ -93,6 +118,7 @@ impl Setup {
             max_tasks: 8,
             limit: Duration::from_secs(30),
             events: Some(events),
+            usage: None,
         })
     }
 }
@@ -106,8 +132,39 @@ fn task(key: &str, backlog: &str) -> String {
 /// What `claude -p --output-format json` prints for a structured answer.
 fn reply(session: &str, structured: &str) -> String {
     format!(
-        r#"{{"type":"result","session_id":"{session}","result":"","structured_output":{structured}}}"#
+        r#"{{"type":"result","session_id":"{session}","result":"","duration_ms":7,"num_turns":1,"modelUsage":{{"m1":{{"inputTokens":10,"outputTokens":5,"costUSD":0.5}}}},"structured_output":{structured}}}"#
     )
+}
+
+#[test]
+fn a_locked_usage_database_does_not_stop_the_tries() {
+    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let s = Setup::answering("locked", &[&reply("s7", &bad), &reply("s7", &ok)]);
+    let db = s.root.0.join("work.db");
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let out = s.run_recording(&db).unwrap();
+    assert!(matches!(out, Outcome::Plan(_)), "{out:?}");
+    assert_eq!(s.calls(), 2);
+}
+
+#[test]
+fn each_try_is_recorded_as_its_own_row() {
+    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let s = Setup::answering("rows", &[&reply("s7", &bad), &reply("s7", &ok)]);
+    let db = s.root.0.join("work.db");
+    s.run_recording(&db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let rows: Vec<(String, String, i64)> = conn
+        .prepare("SELECT role, planner_run, input_tokens FROM usage")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows, vec![("planner".to_string(), "r1".to_string(), 10); 2]);
 }
 
 #[test]
@@ -325,6 +382,7 @@ fn converse_sends_a_rejection_back_and_returns_the_accepted_answer() {
         prompt: "FIRST PROMPT",
         limit: Duration::from_secs(30),
         events: None,
+        usage: None,
     };
     let schema = serde_json::json!({"type": "object", "title": "my-own-schema"});
     let mut seen = 0;
@@ -627,6 +685,50 @@ mod command {
         assert!(!env.root.0.join("state/codex-calls").exists());
         assert!(env.stored().is_empty());
         assert!(env.left_in_planning().is_empty());
+    }
+
+    /// The `(planner_run, plan_id)` of every planner row, oldest first.
+    fn planner_rows(env: &Env) -> Vec<(Option<String>, Option<String>)> {
+        let conn = rusqlite::Connection::open(env.repo.join(".git/hm/work.db")).unwrap();
+        conn.prepare("SELECT planner_run, plan_id FROM usage WHERE role = 'planner' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn the_tries_of_a_stored_plan_get_its_id() {
+        let bad = reply("s1", r#"{"questions":[]}"#);
+        let env = Env::new("cmd-usage", true, &[bad, tasks(&[task("a", "")])]);
+        let other = hm::usage::Owner {
+            role: "planner",
+            planner_run: Some("other"),
+            ..Default::default()
+        };
+        let db = env.repo.join(".git/hm/work.db");
+        let one = [hm::usage::Figures::default()];
+        hm::usage::insert(&db, &other, &one, std::time::Duration::from_secs(5)).unwrap();
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        let rows = planner_rows(&env);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0], (Some("other".to_string()), None));
+        let run = rows[1].0.clone().unwrap();
+        assert_eq!(rows[1], (Some(run.clone()), Some("p1".to_string())));
+        assert_eq!(rows[2], (Some(run), Some("p1".to_string())));
+    }
+
+    #[test]
+    fn the_tries_of_a_run_with_questions_have_no_plan() {
+        let q = reply("s1", r#"{"questions":["Which file?"]}"#);
+        let env = Env::new("cmd-usage-q", true, &[q]);
+        let o = env.plan(&["--goal-text", "Vague."]);
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        let rows = planner_rows(&env);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].0.is_some() && rows[0].1.is_none(), "{rows:?}");
     }
 
     #[test]

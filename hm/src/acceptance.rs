@@ -243,7 +243,8 @@ fn snapshot(repo: &Path, id: &str, plan: &Plan) -> Result<Snapshot> {
     if !db.exists() {
         bail!("{id} has no task rows");
     }
-    let conn = approval::open(repo)?;
+    // Read only: a refusal changes nothing, not even a migration.
+    let conn = crate::queue::open_read_only(&db)?;
     let rows = work::task_rows(&conn, id, plan)?;
     if plan.tasks.is_empty() || rows.len() != plan.tasks.len() {
         bail!("{id} has no task rows for every task");
@@ -537,16 +538,17 @@ impl Review<'_> {
     }
 }
 
-/// Create (truncating) `acceptance.events.jsonl` with its first line; None
-/// when either fails, which never changes the outcome.
-fn start_events(plan_dir: &Path, started_at: u64) -> Option<File> {
-    let mut file = File::create(plan_dir.join("acceptance.events.jsonl")).ok()?;
+/// Create (truncating) `acceptance.events.jsonl` with its first line.
+fn start_events(plan_dir: &Path, started_at: u64) -> Result<Option<File>> {
+    let path = plan_dir.join("acceptance.events.jsonl");
+    let mut file =
+        File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
     writeln!(
         file,
         r#"{{"type":"hm.acceptance","started_at":{started_at}}}"#
     )
-    .ok()?;
-    Some(file)
+    .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(Some(file))
 }
 
 /// Check the merged result of the finished stored plan `id` against its goal,
@@ -566,10 +568,11 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
     // Held until the record is written and the run's folder is gone.
     let _lock = Lock::take(&plan_dir)?;
     let started_at = now();
-    let events = start_events(&plan_dir, started_at);
+    let events = start_events(&plan_dir, started_at)?;
 
     let (branch, prepared) = prepare(repo, &mut snap);
     let mut commit = None;
+    let mut created: Option<PathBuf> = None;
     let (gate, review) = match prepared {
         Err(reason) => (
             GateResult::DidNotRun {
@@ -579,16 +582,30 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
         ),
         Ok(inputs) => {
             commit = Some(inputs.commit.clone());
+            // Absolute, so that git and codex resolve every path alike
+            // whatever their working directories are.
             let root = match run_root {
-                Some(r) => r.to_path_buf(),
+                Some(r) => std::path::absolute(r)?,
                 None => supervisor::default_run_root(repo)?,
             };
             let folder = root
                 .join("acceptance")
                 .join(format!("{id}-{started_at}-{}", std::process::id()));
-            let outcome = steps(repo, id, path, &folder, &inputs, &goal, &snap.tasks, events);
-            let _ = fs::remove_dir_all(&folder);
-            outcome
+            match make_folder(&folder) {
+                Ok(()) => {
+                    created = Some(folder.clone());
+                    steps(repo, id, path, &folder, &inputs, &goal, &snap.tasks, events)
+                }
+                Err(e) => {
+                    let reason = format!("{}: {e}", folder.display());
+                    (
+                        GateResult::DidNotRun {
+                            reason: reason.clone(),
+                        },
+                        ReviewResult::DidNotRun { reason },
+                    )
+                }
+            }
         }
     };
     let record = Record {
@@ -602,7 +619,23 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
         review,
     };
     write_record(&plan_dir, &record)?;
+    // Only a folder this run made, and only once the record is stored.
+    if let Some(folder) = created {
+        let _ = fs::remove_dir_all(folder);
+    }
     Ok(record)
+}
+
+/// Make the run's folder, closed to other users, failing if it exists.
+fn make_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(acceptance) = folder.parent() {
+        if let Some(root) = acceptance.parent() {
+            fs::create_dir_all(root)?;
+        }
+        crate::private::create_dir_all(acceptance)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(folder)
 }
 
 /// The gate and then the review, each in a worktree of its own.
@@ -623,11 +656,6 @@ fn steps(
             ReviewResult::DidNotRun { reason: e },
         )
     };
-    if let Some(parent) = folder.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return did_not(format!("{}: {e}", parent.display()));
-    }
     let gate_dir: PathBuf = folder.join("gate");
     if let Err(e) = add_worktree(repo, &gate_dir, &inputs.commit) {
         return did_not(one_line(&format!("{e:#}")));

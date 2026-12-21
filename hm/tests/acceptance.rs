@@ -515,3 +515,59 @@ fn the_command_prints_and_exits_by_the_review() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("review: did not run"));
 }
+
+#[test]
+fn a_relative_run_root_works_from_another_directory() {
+    let fx = Fx::new("relroot", "merged", true);
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["plan", "acceptance", "p1", "--repo"])
+        .arg(&fx.repo)
+        .args(["--run-root", "rel-runs"])
+        .current_dir(&fx.root.0)
+        .env("PATH", fx.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("review: 1 met"));
+    let mode = std::fs::metadata(fx.root.0.join("rel-runs/acceptance"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn the_run_folder_stays_when_the_record_cannot_be_written() {
+    let fx = Fx::new("keep", "merged", true);
+    // A folder where the record goes: the replacement fails.
+    std::fs::create_dir(fx.plan_dir().join("acceptance.json")).unwrap();
+    assert!(fx.run().is_err());
+    let acc = fx.runs().join("acceptance");
+    let folders: Vec<_> = std::fs::read_dir(&acc).unwrap().collect();
+    assert_eq!(folders.len(), 1);
+    let folder = folders[0].as_ref().unwrap().path();
+    assert!(folder.join("answer.json").exists());
+    assert_eq!(
+        std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn a_refusal_does_not_touch_the_database() {
+    let fx = Fx::new("readonly", "running", true);
+    let db = approval::db_path(&fx.repo).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    assert!(fx.run().is_err());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn an_events_file_that_cannot_be_written_stops_the_run() {
+    let fx = Fx::new("events", "merged", true);
+    std::fs::create_dir(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
+    let e = fx.run().unwrap_err();
+    assert!(e.to_string().contains("acceptance.events.jsonl"), "{e}");
+    assert!(!fx.plan_dir().join("acceptance.json").exists());
+    assert!(!fx.state().join("codex_head").exists());
+}

@@ -45,4 +45,5 @@ pub mod session_install;
 pub mod steps;
 pub mod store;
 pub mod supervisor;
+pub mod usage;
 pub mod work;

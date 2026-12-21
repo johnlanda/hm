@@ -197,12 +197,14 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
             work::check_attempts_unchanged(&conn, id, &loaded)?;
         }
     }
+    let forecast = crate::forecast::forecast(id, &loaded, cfg.work.stack);
     let tasks: Vec<_> = loaded
         .tasks
         .iter()
         .map(|t| {
             serde_json::json!({
                 "key": t.key, "title": t.title, "needs": t.needs, "text": plan::render(t),
+                "forecast": forecast.task(&t.key).map(crate::forecast::Forecast::task_json),
             })
         })
         .collect();
@@ -225,6 +227,7 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
         "goal": goal_text,
         "backlog": backlog,
         "review": review,
+        "forecast": forecast.json(),
     }))
 }
 

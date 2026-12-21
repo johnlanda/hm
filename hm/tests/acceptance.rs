@@ -615,6 +615,10 @@ fn parts_and_a_failed_gate_are_filed_once() {
     assert_eq!(part.title, "p1: partly: adds c");
     assert_eq!(part.detail, "adds c\n\nc.txt is short");
     assert!(part.source_key.as_deref().unwrap().starts_with("part:"));
+    let missing = entries.iter().find(|e| e.id == filed.parts[1]).unwrap();
+    assert_eq!(missing.severity, hm::backlog::Severity::Minor);
+    assert_eq!(missing.title, "p1: missing: adds d");
+    assert_eq!(missing.detail, "adds d\n\nno d.txt");
     let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
     assert_eq!(v["filed"]["parts"].as_array().unwrap().len(), 2);
 

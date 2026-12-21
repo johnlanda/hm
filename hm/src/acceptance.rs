@@ -643,12 +643,6 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
 /// repository backlog, and store the ids in the record. A backlog that cannot
 /// be used leaves `filed` absent and costs one line on stderr.
 fn file_results(repo: &Path, plan_dir: &Path, record: Record) -> Record {
-    // Neither step ran: there is nothing to file.
-    if matches!(record.gate, GateResult::DidNotRun { .. })
-        && matches!(record.review, ReviewResult::DidNotRun { .. })
-    {
-        return record;
-    }
     match file_entries(repo, &record) {
         Ok(filed) => {
             let stored = Record {
@@ -695,7 +689,7 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
         let e = entry(
             Severity::Serious,
             "gate".to_string(),
-            filing::title_of(&format!("the gate fails on {branch} after {plan}")),
+            format!("the gate fails on {branch} after {plan}"),
             tail.clone(),
         );
         filed.gate = Some(backlog.file(&e)?);

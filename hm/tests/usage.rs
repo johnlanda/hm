@@ -416,11 +416,12 @@ fn a_builder_that_cannot_start_leaves_a_failed_row() {
     };
     assert!(b.turn(&input).is_err());
     let c = Connection::open(&db).unwrap();
-    let (role, round, note): (String, i64, String) = c
-        .query_row("SELECT role, round, note FROM usage", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    let (role, round, note, model): (String, i64, String, Option<String>) = c
+        .query_row("SELECT role, round, note, model FROM usage", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .unwrap();
+    assert_eq!(model, None);
     assert_eq!((role.as_str(), round), ("builder", 2));
     assert!(note.starts_with("run failed: "), "{note}");
 }

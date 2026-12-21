@@ -337,7 +337,7 @@ impl Builder for ClaudeBuilder {
             Ok(done) => done,
             Err(e) => {
                 if let Some(sink) = &self.usage {
-                    let row = crate::usage::failed_row(Some(&self.model), None, &e);
+                    let row = crate::usage::failed_row(None, None, &e);
                     sink.record("builder", input.round, &[row]);
                 }
                 return Err(e);

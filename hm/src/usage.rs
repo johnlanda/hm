@@ -20,7 +20,7 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at INTEGER NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('builder','reviewer','planner','plan_reviewer')),
+  role TEXT NOT NULL CHECK (role IN ('builder','reviewer','planner','plan_reviewer','acceptance_reviewer')),
   model TEXT, plan_id TEXT, task_key TEXT, attempt INTEGER, round INTEGER,
   thread_id TEXT, planner_run TEXT,
   input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
@@ -90,7 +90,70 @@ fn open_inner(db: &Path, deadline: Instant) -> Result<Connection> {
         }
     }
     conn.execute_batch(SCHEMA)?;
+    migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// The stored definition of the `usage` table, if there is one.
+fn stored_sql(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Bring a `usage` table created earlier up to date: one whose role CHECK
+/// lacks `acceptance_reviewer` is rebuilt, rows and ids kept, and the id
+/// counter with them so that no id is issued twice.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let old = |sql: Option<String>| sql.is_some_and(|s| !s.contains("acceptance_reviewer"));
+    if !old(stored_sql(conn)?) {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Looked at again under the write lock: another process may have rebuilt it.
+    if old(stored_sql(&tx)?) {
+        tx.execute_batch("ALTER TABLE usage RENAME TO usage_old")?;
+        tx.execute_batch(&SCHEMA.replace("IF NOT EXISTS ", ""))?;
+        tx.execute_batch(
+            "INSERT INTO usage (id, at, role, model, plan_id, task_key, attempt, round,
+                thread_id, planner_run, input_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                cost_usd, duration_ms, turns, note)
+             SELECT id, at, role, model, plan_id, task_key, attempt, round,
+                thread_id, planner_run, input_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                cost_usd, duration_ms, turns, note
+             FROM usage_old ORDER BY id",
+        )?;
+        // The counter may be above the highest id left (rows were deleted).
+        let seq: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'usage_old'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(seq) = seq {
+            let n = tx.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'usage'",
+                [seq],
+            )?;
+            if n == 0 {
+                tx.execute(
+                    "INSERT INTO sqlite_sequence (name, seq) VALUES ('usage', ?1)",
+                    [seq],
+                )?;
+            }
+        }
+        tx.execute_batch("DROP TABLE usage_old")?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// The figures of one row. `None` is stored as NULL.

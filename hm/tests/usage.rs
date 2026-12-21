@@ -425,3 +425,120 @@ fn a_builder_that_cannot_start_leaves_a_failed_row() {
     assert_eq!((role.as_str(), round), ("builder", 2));
     assert!(note.starts_with("run failed: "), "{note}");
 }
+
+const OLD_USAGE: &str = "
+CREATE TABLE usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('builder','reviewer','planner','plan_reviewer')),
+  model TEXT, plan_id TEXT, task_key TEXT, attempt INTEGER, round INTEGER,
+  thread_id TEXT, planner_run TEXT,
+  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+  cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER,
+  output_tokens INTEGER, reasoning_tokens INTEGER,
+  cost_usd REAL, duration_ms INTEGER, turns INTEGER, note TEXT
+);
+INSERT INTO usage VALUES (1, 100, 'builder', 'm', 'p', 't', 1, 2, 'th', NULL,
+  1, 2, 3, 4, 5, 6, 7, 0.5, 8, 9, 'n');
+INSERT INTO usage VALUES (2, 200, 'plan_reviewer', NULL, 'p', NULL, NULL, NULL, NULL, 'run',
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+";
+
+/// The stored definition of the table and every row but the new role's, as text.
+fn dump(db: &Path) -> (String, Vec<String>) {
+    let c = Connection::open(db).unwrap();
+    let sql: String = c
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'usage'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut s = c
+        .prepare(
+            "SELECT quote(id) || quote(at) || quote(role) || quote(model) || quote(plan_id) ||
+                quote(task_key) || quote(attempt) || quote(round) || quote(thread_id) ||
+                quote(planner_run) || quote(input_tokens) || quote(cache_read_tokens) ||
+                quote(cache_write_tokens) || quote(cache_write_5m_tokens) ||
+                quote(cache_write_1h_tokens) || quote(output_tokens) || quote(reasoning_tokens) ||
+                quote(cost_usd) || quote(duration_ms) || quote(turns) || quote(note)
+             FROM usage WHERE role != 'acceptance_reviewer' ORDER BY id",
+        )
+        .unwrap();
+    let rows = s
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (sql, rows)
+}
+
+fn accept_owner() -> Owner<'static> {
+    Owner {
+        role: "acceptance_reviewer",
+        ..owner()
+    }
+}
+
+fn max_id(db: &Path) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row("SELECT max(id) FROM usage", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn an_old_usage_table_is_rebuilt_once_and_keeps_its_rows() {
+    let root = TempDir::new("usage-migrate");
+    let db = root.0.join("work.db");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(OLD_USAGE)
+        .unwrap();
+    let (old_sql, before) = dump(&db);
+    assert!(!old_sql.contains("acceptance_reviewer"));
+    assert_eq!(before.len(), 2);
+    let wait = Duration::from_secs(1);
+    usage::insert(&db, &accept_owner(), &[Default::default()], wait).unwrap();
+    let (sql, after) = dump(&db);
+    assert!(sql.contains("acceptance_reviewer"));
+    assert_eq!(after, before);
+    assert_eq!(count(&db), 3);
+    // Opening again changes nothing.
+    drop(usage::open_until(&db, Instant::now() + wait).unwrap());
+    assert_eq!(dump(&db), (sql, after));
+    assert_eq!(count(&db), 3);
+}
+
+#[test]
+fn a_rebuilt_usage_table_never_reissues_a_deleted_id() {
+    for delete in ["DELETE FROM usage WHERE id = 2", "DELETE FROM usage"] {
+        let root = TempDir::new("usage-migrate-seq");
+        let db = root.0.join("work.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(OLD_USAGE).unwrap();
+        c.execute(delete, []).unwrap();
+        drop(c);
+        let wait = Duration::from_secs(1);
+        usage::insert(&db, &accept_owner(), &[Default::default()], wait).unwrap();
+        assert_eq!(max_id(&db), 3, "{delete}");
+    }
+}
+
+#[test]
+fn a_fresh_database_accepts_the_new_role_without_a_rebuild() {
+    let root = TempDir::new("usage-fresh-role");
+    let db = root.0.join("work.db");
+    let wait = Duration::from_secs(1);
+    usage::insert(&db, &accept_owner(), &[Default::default()], wait).unwrap();
+    assert_eq!(count(&db), 1);
+    let c = Connection::open(&db).unwrap();
+    let old: i64 = c
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'usage_old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old, 0);
+}

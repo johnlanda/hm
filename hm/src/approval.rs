@@ -136,6 +136,7 @@ pub fn open(repo: &Path) -> Result<Connection> {
     );
     let mut conn = backlog::open_database(&db_path(repo)?, Duration::from_secs(10), &schema)?;
     work::migrate(&mut conn)?;
+    crate::usage::migrate(&mut conn)?;
     Ok(conn)
 }
 

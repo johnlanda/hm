@@ -149,7 +149,13 @@ impl Usage {
     }
 }
 
-const ROLES: [&str; 4] = ["builder", "reviewer", "planner", "plan_reviewer"];
+const ROLES: [&str; 5] = [
+    "builder",
+    "reviewer",
+    "planner",
+    "plan_reviewer",
+    "acceptance_reviewer",
+];
 const BUCKETS: [&str; 5] = [
     "merged",
     "did_not_merge",
@@ -212,7 +218,10 @@ struct Owners<'a> {
 impl Owners<'_> {
     /// The index in `BUCKETS`, or none.
     fn bucket(&self, r: &UsageRow) -> Option<usize> {
-        if r.role == "planner" || r.role == "plan_reviewer" {
+        if matches!(
+            r.role.as_str(),
+            "planner" | "plan_reviewer" | "acceptance_reviewer"
+        ) {
             return match &r.plan {
                 Some(p) if self.approved_plans.contains(p) => Some(3),
                 Some(_) => Some(4),

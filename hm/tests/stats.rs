@@ -982,3 +982,25 @@ fn a_sum_past_i64_max_is_null_and_overflow() {
     );
     assert!(t.contains("share of tokens overflow"), "{t}");
 }
+
+#[test]
+fn acceptance_reviewer_rows_show_under_their_role() {
+    let fx = usage_fx();
+    let c = Connection::open(fx.db_path()).unwrap();
+    urow(
+        &c,
+        "acceptance_reviewer",
+        Some("p1"),
+        None,
+        None,
+        inp(11),
+        Some(0.2),
+    );
+    let v = fx.json(&[]);
+    let r = &plan(&v, "p1")["roles"]["acceptance_reviewer"];
+    assert_eq!(r["rows"], 1);
+    assert_eq!(r["input"], 11);
+    near(&r["cost_usd"], 0.2);
+    assert_eq!(plan(&v, "p1")["spent"]["planning_approved"]["rows"], 3);
+    assert!(text(&fx, &[]).contains("role acceptance_reviewer:"));
+}

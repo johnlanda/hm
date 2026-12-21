@@ -49,10 +49,31 @@ function terminalPane(folder) {
   return (here.find((p) => p.cwd === folder) ?? here[0])?.pane;
 }
 
+// Splits a pane below `pane` and names it, so panes that scroll stay tellable apart.
+// run() returns nothing and panes() does not list the new pane until later, so the
+// name is given on a following poll, to the unnamed pane that was not there before.
+// shortcut: two panes opened within one poll can swap names; needs pane.split to
+// return the pane's id to fix.
+const unnamed = []; // { before: Set of pane ids, name, tries }
+function openPane(name, pane, argv) {
+  unnamed.push({ before: new Set(panes().map((p) => p.pane)), name, tries: 0 });
+  run("pane.split", { direction: "down", pane, argv });
+}
+
+function nameOpenedPanes() {
+  for (let i = 0; i < unnamed.length; ) {
+    const u = unnamed[i];
+    const made = panes().find((p) => !u.before.has(p.pane) && p.terminal && !p.name);
+    if (made) run("pane.rename", { pane: made.pane, name: u.name });
+    if (made || ++u.tries > 5) unnamed.splice(i, 1);
+    else i += 1;
+  }
+}
+
 // Splits a pane running the supervisor for the whole repository.
 function startSupervisor(folder, pane) {
   setShared(STARTED_KEY, String(Date.now() + STARTED_WINDOW_MS));
-  run("pane.split", { direction: "down", pane, argv: [program, "work", "--repo", folder, "--watch"] });
+  openPane("hm work", pane, [program, "work", "--repo", folder, "--watch"]);
 }
 
 const ACTION_LABEL = { cancel: "Cancel…", stop: "Stop…", continue: "Continue…", hold: "Hold…", release: "Release…", amend: "Reword…" };
@@ -177,6 +198,7 @@ export default class Hm extends View {
   // elsewhere (a log viewer, a shell at home) leaves the shown one in place.
   poll(cx) {
     this.ticks += 1;
+    nameOpenedPanes();
     const cwd = focusedFolder();
     if (cwd && cwd !== this.cwd) {
       this.cwd = cwd;
@@ -293,9 +315,9 @@ export default class Hm extends View {
     const id = `${plan.id}-${k.key}`;
     const buttons = [];
     if (k.state === "running" && k.run_dir)
-      buttons.push(this.button(t, `log-${id}`, "Log", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`] })));
+      buttons.push(this.button(t, `log-${id}`, "Log", () => openPane(`log: ${plan.id} ${k.key}`, terminalPane(this.folder), ["tail", "-n", "200", "-f", `${k.run_dir}/supervisor.log`])));
     if (k.run_dir)
-      buttons.push(this.button(t, `peek-${id}`, "Peek", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", k.run_dir, "--follow"] })));
+      buttons.push(this.button(t, `peek-${id}`, "Peek", () => openPane(`peek: ${plan.id} ${k.key}`, terminalPane(this.folder), [program, "peek", "--run-dir", k.run_dir, "--follow"])));
     if (k.pr_url) buttons.push(this.button(t, `open-${id}`, "View pull request", () => exec("open", [k.pr_url]), k.state === "pr_open"));
     for (const a of ["cancel", "stop", "continue"])
       if ((k.actions ?? []).includes(a)) buttons.push(this.button(t, `${a}-${id}`, ACTION_LABEL[a], () => this.taskDialog(a, plan, k)));
@@ -336,7 +358,7 @@ export default class Hm extends View {
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
     }
     if (typeof plan.review_dir === "string" && plan.review_dir !== "")
-      head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", plan.review_dir, "--follow"] })));
+      head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => openPane(`peek: review of ${plan.id}`, terminalPane(this.folder), [program, "peek", "--run-dir", plan.review_dir, "--follow"])));
     if ((plan.actions ?? []).includes("approve")) {
       if (plan.review?.state === "running") head.child(this.disabledButton(t, `approve-${plan.id}`, "Review running"));
       else head.child(this.button(t, `approve-${plan.id}`, needsAnyway(plan.review) ? "Approve anyway…" : "Approve…", () => this.dialogFor("approve", { plan: plan.id }, [620, 520]), true));
@@ -353,7 +375,7 @@ export default class Hm extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(goal))
         .child(div().flex_none().text_size(12).text_color(r.state === "failed" ? t.blocked : r.state === "running" ? t.working : t.muted).child(right))
         .when(typeof r.run_dir === "string" && r.run_dir !== "", (el) => el.child(this.button(t, `planning-peek-${r.id}`, "Peek",
-          () => run("pane.split", { direction: "down", pane: terminalPane(this.folder), argv: [program, "peek", "--run-dir", r.run_dir, "--follow"] }))))
+          () => openPane(`peek: planner ${String(goal).slice(0, 40)}`, terminalPane(this.folder), [program, "peek", "--run-dir", r.run_dir, "--follow"]))))
         .when((r.actions ?? []).includes("dismiss"), (el) => el.child(this.button(t, `planning-details-${r.id}`, "Details…",
           () => this.dialogFor("planning", { run: r.id, state: r.state, questions: r.questions ?? [], reason: r.reason ?? null, goal_text: r.goal_text ?? "" }, [620, 460]))));
     });

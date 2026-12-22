@@ -1992,6 +1992,8 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
         // in the destination, however it got there, and not before.
         let mut in_dest = false;
         let mut squashed = false;
+        // The merge commit of a request squashed into the destination.
+        let mut squash_merged = None;
         // The head of a request merged by rebase, accepted for its tree.
         let mut rebased = None;
         let in_repo = url.starts_with(&format!("https://github.com/{}/pull/", dest.repo));
@@ -2059,6 +2061,23 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     let Some(m) = merge_oid else { continue };
                     rebased = Some(head.clone());
                     seen = Observation::Merged { commit: m.clone() };
+                } else if into_dest
+                    && let Some(m) = merge_oid
+                    && match git::is_ancestor(repo, m, &tip) {
+                        Ok(is_in) => is_in,
+                        Err(e) => {
+                            eprintln!("hm work: {}: {e:#}", t.key);
+                            continue;
+                        }
+                    }
+                {
+                    // Rule S7: a request merged into the destination is a
+                    // merge of its task; its merge commit is in the tip. The
+                    // task is looked at again on later passes with the same
+                    // result, and nothing is written.
+                    seen = Observation::Merged { commit: m.clone() };
+                    squash_merged = Some(m.clone());
+                    landed.insert((t.plan_id.clone(), t.key.clone()));
                 } else if into_dest {
                     squashed = true;
                     landed.insert((t.plan_id.clone(), t.key.clone()));
@@ -2157,6 +2176,13 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                 rebased.unwrap_or_default(),
                 dest.branch,
                 t.approved_commit
+            ),
+            None if squash_merged.is_some() => eprintln!(
+                "hm work: {} of {} is merged: its pull request was squashed into {} as {}",
+                t.key,
+                t.plan_id,
+                dest.branch,
+                squash_merged.unwrap_or_default()
             ),
             None if in_dest => eprintln!(
                 "hm work: {} of {} is merged: its commit is in {}",

@@ -660,12 +660,10 @@ pub fn refusal(repo: &Path, id: &str) -> Option<String> {
 /// With the lock held: store a did-not-run record unless a result or another
 /// record is stored (readable or not).
 fn write_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<Option<Record>> {
-    if plan_dir
-        .join("acceptance.json")
-        .try_exists()
-        .unwrap_or(true)
-    {
-        return Ok(None);
+    // Not following links: a dangling one is something stored too.
+    match fs::symlink_metadata(plan_dir.join("acceptance.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(None),
     }
     let at = now();
     let record = Record {
@@ -705,7 +703,19 @@ pub fn run_automatic(
     path: Option<&OsStr>,
     run_root: Option<&Path>,
 ) -> Result<Option<Record>> {
-    let Ok(token) = std::env::var("HM_ACCEPTANCE_TOKEN") else {
+    let token = std::env::var("HM_ACCEPTANCE_TOKEN").ok();
+    run_with_token(repo, id, token.as_deref(), path, run_root)
+}
+
+/// `run_automatic` with the token given, not read from the environment.
+pub fn run_with_token(
+    repo: &Path,
+    id: &str,
+    token: Option<&str>,
+    path: Option<&OsStr>,
+    run_root: Option<&Path>,
+) -> Result<Option<Record>> {
+    let Some(token) = token else {
         return Ok(None);
     };
     let plan_dir = plan::stored_dir(repo, id)?;
@@ -716,7 +726,7 @@ pub fn run_automatic(
     // Read only: nothing is created before the claim is known to match.
     let allowed = {
         let conn = crate::queue::open_run_db(&db)?;
-        crate::finish::may_start(&conn, id, &token)?
+        crate::finish::may_start(&conn, id, token)?
     };
     if !allowed {
         return Ok(None);
@@ -724,7 +734,7 @@ pub fn run_automatic(
     let Some(_lock) = Lock::try_take(&plan_dir)? else {
         return Ok(None);
     };
-    if !crate::finish::start(&approval::open(repo)?, id, &token)? {
+    if !crate::finish::start(&approval::open(repo)?, id, token)? {
         return Ok(None);
     }
     match check(repo, id, &plan_dir) {

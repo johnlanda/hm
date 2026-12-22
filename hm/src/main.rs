@@ -421,7 +421,7 @@ fn real_main() -> Result<ExitCode> {
         let (Some(plan_id), Some(key)) = (word(), word()) else {
             bail!(AMEND_USAGE);
         };
-        let (opts, raw) = parse_os_options_for(rest, true, false)?;
+        let (opts, raw) = parse_os_options_for(rest, true, false, false)?;
         require_utf8(&raw, &["repo", "expect-repo"])?;
         let approving = opts.contains_key("approve");
         if approving && opts.contains_key("preview") {
@@ -597,7 +597,7 @@ fn real_main() -> Result<ExitCode> {
         } else {
             None
         };
-        let (opts, raw) = parse_os_options(args)?;
+        let (opts, raw) = parse_os_options_for(args, false, false, sub == "acceptance")?;
         require_utf8(&raw, &["repo", "run-root", "expect-repo"])?;
         let allowed: &[&str] = if sub == "render" || sub == "acceptance" {
             if sub == "acceptance" {
@@ -884,7 +884,7 @@ fn real_main() -> Result<ExitCode> {
         }
         return result;
     }
-    let (opts, raw) = parse_os_options_for(args, false, command == "peek")?;
+    let (opts, raw) = parse_os_options_for(args, false, command == "peek", false)?;
     let paths: &[&str] = if matches!(command.as_str(), "pr" | "clean") {
         &["expect-repo"]
     } else {
@@ -976,7 +976,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
 /// value as text (lossy for bytes that are not UTF-8); `RawOptions` holds it
 /// exactly.
 fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
-    parse_os_options_for(args, false, false)
+    parse_os_options_for(args, false, false, false)
 }
 
 /// Start `hm plan run <id>` as a detached child and return once its run.json
@@ -1020,6 +1020,7 @@ fn parse_os_options_for(
     mut args: impl Iterator<Item = OsString>,
     allow_amend: bool,
     allow_follow: bool,
+    allow_automatic: bool,
 ) -> Result<(Options, RawOptions)> {
     let mut opts = Options::new();
     let mut raw = RawOptions::new();
@@ -1029,6 +1030,9 @@ fn parse_os_options_for(
         };
         if matches!(name, "preview" | "approve") && !allow_amend {
             bail!("--{name} is only an option of `hm plan amend`");
+        }
+        if name == "automatic" && !allow_automatic {
+            bail!("--automatic is only an option of `hm plan acceptance`");
         }
         if name == "follow" && !allow_follow {
             bail!("--follow is only an option of `hm peek`");

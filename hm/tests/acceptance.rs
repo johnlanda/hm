@@ -661,8 +661,6 @@ fn a_failed_gate_is_filed_when_the_answer_is_invalid() {
 
 const TOKEN: &str = "tok-1";
 
-static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl Fx {
     /// The finish row of `p1`, as the supervisor would have claimed it.
     fn finish_row(&self, kind: &str, claimed: bool, started: bool) {
@@ -680,17 +678,14 @@ impl Fx {
     }
 
     fn auto(&self, token: Option<&str>) -> Option<acceptance::Record> {
-        let _turn = ENV.lock().unwrap_or_else(|p| p.into_inner());
-        // ENV is held, and only these tests use the variable.
-        unsafe {
-            match token {
-                Some(t) => std::env::set_var("HM_ACCEPTANCE_TOKEN", t),
-                None => std::env::remove_var("HM_ACCEPTANCE_TOKEN"),
-            }
-        }
-        let r = acceptance::run_automatic(&self.repo, "p1", Some(&self.path()), Some(&self.runs()));
-        unsafe { std::env::remove_var("HM_ACCEPTANCE_TOKEN") };
-        r.unwrap()
+        acceptance::run_with_token(
+            &self.repo,
+            "p1",
+            token,
+            Some(&self.path()),
+            Some(&self.runs()),
+        )
+        .unwrap()
     }
 }
 
@@ -805,4 +800,46 @@ fn a_did_not_run_record_never_replaces_anything() {
     lock.lock().unwrap();
     assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
     assert!(!dir.join("acceptance.json").exists());
+    drop(lock);
+
+    // A dangling link is something stored: it is not replaced.
+    std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("acceptance.json")).unwrap();
+    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(
+        std::fs::symlink_metadata(dir.join("acceptance.json"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn automatic_is_only_an_option_of_plan_acceptance() {
+    let fx = Fx::new("flag-scope", "cancelled", true);
+    for args in [
+        vec!["status", "--run-dir", "x", "--automatic"],
+        vec!["plan", "review", "p1", "--automatic"],
+        vec!["queue", "--automatic"],
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+            .args(&args)
+            .arg("--repo")
+            .arg(&fx.repo)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{args:?}: {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("--automatic is only an option"),
+            "{args:?}: {err}"
+        );
+    }
+    // Without a claim it exits 1 and writes nothing.
+    let o = Command::new(env!("CARGO_BIN_EXE_hm"))
+        .args(["plan", "acceptance", "p1", "--automatic", "--repo"])
+        .arg(&fx.repo)
+        .env_remove("HM_ACCEPTANCE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    fx.untouched_plan_dir();
 }

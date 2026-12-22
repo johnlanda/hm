@@ -81,7 +81,7 @@ USAGE
       Run a read-only Codex reviewer on stored plan <id> and store its findings
       in the plan's folder, one record per plan and goal. Advisory: approve is
       not affected. Exits 0 when the review completed, 1 when it did not run.
-  hm plan acceptance <id> [--repo <path>] [--run-root <dir>]
+  hm plan acceptance <id> [--repo <path>] [--run-root <dir>] [--automatic]
       For a finished plan with a merged task and a stored goal: fetch the
       destination commit of the newest attempt's approval, run the gate on it
       and have a read-only Codex check whether the merged work did what the
@@ -89,6 +89,7 @@ USAGE
       gate, the review and a verdict per part of the goal. Changes nothing
       else. Exits 0 when the review is done, 1 when it did not run; a plan
       that is not finished, or is running an acceptance, is refused.
+      --automatic is for the supervisor: it runs only a claimed, unstarted finish.
   hm plan dismiss <run id> [--repo <path>]
       Remove an ended planner run (questions or a failure) from the planning
       list of `hm queue`. Refused for a run in progress; running it twice is
@@ -420,7 +421,7 @@ fn real_main() -> Result<ExitCode> {
         let (Some(plan_id), Some(key)) = (word(), word()) else {
             bail!(AMEND_USAGE);
         };
-        let (opts, raw) = parse_os_options_for(rest, true, false)?;
+        let (opts, raw) = parse_os_options_for(rest, true, false, false)?;
         require_utf8(&raw, &["repo", "expect-repo"])?;
         let approving = opts.contains_key("approve");
         if approving && opts.contains_key("preview") {
@@ -596,10 +597,14 @@ fn real_main() -> Result<ExitCode> {
         } else {
             None
         };
-        let (opts, raw) = parse_os_options(args)?;
+        let (opts, raw) = parse_os_options_for(args, false, false, sub == "acceptance")?;
         require_utf8(&raw, &["repo", "run-root", "expect-repo"])?;
         let allowed: &[&str] = if sub == "render" || sub == "acceptance" {
-            &["repo", "run-root"]
+            if sub == "acceptance" {
+                &["repo", "run-root", "automatic"]
+            } else {
+                &["repo", "run-root"]
+            }
         } else if sub == "approve" {
             &[
                 "repo",
@@ -632,7 +637,14 @@ fn real_main() -> Result<ExitCode> {
                 .to_str()
                 .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
             let run_root = raw.get("run-root").map(PathBuf::from);
-            let record = hm::acceptance::run(&repo, id, None, run_root.as_deref())?;
+            let record = if opts.contains_key("automatic") {
+                match hm::acceptance::run_automatic(&repo, id, None, run_root.as_deref())? {
+                    Some(r) => r,
+                    None => return Ok(ExitCode::FAILURE),
+                }
+            } else {
+                hm::acceptance::run(&repo, id, None, run_root.as_deref())?
+            };
             print!("{}", hm::acceptance::describe(&record));
             return Ok(match record.review {
                 hm::acceptance::ReviewResult::Done { .. } => ExitCode::SUCCESS,
@@ -872,7 +884,7 @@ fn real_main() -> Result<ExitCode> {
         }
         return result;
     }
-    let (opts, raw) = parse_os_options_for(args, false, command == "peek")?;
+    let (opts, raw) = parse_os_options_for(args, false, command == "peek", false)?;
     let paths: &[&str] = if matches!(command.as_str(), "pr" | "clean") {
         &["expect-repo"]
     } else {
@@ -964,7 +976,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
 /// value as text (lossy for bytes that are not UTF-8); `RawOptions` holds it
 /// exactly.
 fn parse_os_options(args: impl Iterator<Item = OsString>) -> Result<(Options, RawOptions)> {
-    parse_os_options_for(args, false, false)
+    parse_os_options_for(args, false, false, false)
 }
 
 /// Start `hm plan run <id>` as a detached child and return once its run.json
@@ -1008,6 +1020,7 @@ fn parse_os_options_for(
     mut args: impl Iterator<Item = OsString>,
     allow_amend: bool,
     allow_follow: bool,
+    allow_automatic: bool,
 ) -> Result<(Options, RawOptions)> {
     let mut opts = Options::new();
     let mut raw = RawOptions::new();
@@ -1018,6 +1031,9 @@ fn parse_os_options_for(
         if matches!(name, "preview" | "approve") && !allow_amend {
             bail!("--{name} is only an option of `hm plan amend`");
         }
+        if name == "automatic" && !allow_automatic {
+            bail!("--automatic is only an option of `hm plan acceptance`");
+        }
         if name == "follow" && !allow_follow {
             bail!("--follow is only an option of `hm peek`");
         }
@@ -1027,6 +1043,7 @@ fn parse_os_options_for(
                 | "ack"
                 | "all"
                 | "approve"
+                | "automatic"
                 | "dismiss"
                 | "draft"
                 | "dry-run"
@@ -1071,6 +1088,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "ack"
                 | "all"
                 | "approve"
+                | "automatic"
                 | "dismiss"
                 | "draft"
                 | "dry-run"

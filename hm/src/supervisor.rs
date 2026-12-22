@@ -2079,6 +2079,7 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     rebased = Some(head.clone());
                     seen = Observation::Merged { commit: m.clone() };
                 } else if into_dest
+                    && *head == t.approved_commit
                     && let Some(m) = merge_oid
                     && match git::is_ancestor(repo, m, &tip) {
                         Ok(is_in) => is_in,
@@ -2089,9 +2090,11 @@ fn observe(conn: &mut Connection, repo: &Path) -> Result<()> {
                     }
                 {
                     // Rule S7: a request merged into the destination is a
-                    // merge of its task; its merge commit is in the tip. The
-                    // task is looked at again on later passes with the same
-                    // result, and nothing is written.
+                    // merge of its task; its merge commit is in the tip. It
+                    // applies only when the head is the approved commit: a
+                    // replaced head may carry another change. The task is
+                    // looked at again on later passes with the same result,
+                    // and nothing is written.
                     seen = Observation::Merged { commit: m.clone() };
                     squash_merged = Some(m.clone());
                     landed.insert((t.plan_id.clone(), t.key.clone()));

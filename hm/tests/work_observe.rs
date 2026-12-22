@@ -1745,6 +1745,30 @@ fn a_pr_open_task_built_on_a_cancelled_task_is_closed_then_cancelled() {
 }
 
 #[test]
+fn a_supervisor_whose_last_pass_cancels_the_last_task_records_the_finish() {
+    let s = stacked_on_cancelled("CLOSED");
+    // The pull request of `a` shows open at the first look, which is the
+    // startup one, and closed at the next, in the first pass.
+    view_file(&s, "view1_open", "OPEN", &s.approved_commit("a"), None);
+    script(
+        &s.p("gh"),
+        "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
+         case \"$1 $2\" in\n\
+         \"pr view\") n=$(grep -c '^pr view .* --json state$' \"$d/calls\"); \
+         if [ \"$n\" -le 1 ]; then cat \"$d/view1_open\"; else cat \"$d/view1\"; fi;;\n\
+         *) exit 9;;\nesac\n",
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let calls = std::fs::read_to_string(s.p("calls")).unwrap();
+    assert_eq!(s.state("b"), "cancelled", "{}\n{calls}", w.err);
+    let conn = approval::open(&s.repo).unwrap();
+    let got = hm::finish::read(&conn, &s.id).unwrap().unwrap();
+    assert_eq!(got.kind, "no_merged");
+}
+
+#[test]
 fn a_cancelling_task_has_an_open_pull_request_closed_whatever_its_base() {
     let s = Setup::new();
     s.until_pr_is_opened();

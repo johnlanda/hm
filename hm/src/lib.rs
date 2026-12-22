@@ -17,6 +17,7 @@ pub mod clean;
 pub mod config;
 pub mod engine;
 pub mod filing;
+pub mod finish;
 pub mod forecast;
 pub mod git;
 pub mod goal;

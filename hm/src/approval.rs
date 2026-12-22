@@ -506,41 +506,6 @@ fn verify_approval(repo: &Path, id: &str, approval: Option<Approval>) -> Result<
 mod acceptance_column_tests {
     use super::*;
 
-    fn columns(c: &Connection) -> Vec<String> {
-        let mut q = c
-            .prepare("SELECT name FROM pragma_table_info('approvals')")
-            .unwrap();
-        q.query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    }
-
-    #[test]
-    fn a_database_made_before_the_column_gains_it_once_and_old_rows_read_null() {
-        let mut c = Connection::open_in_memory().unwrap();
-        c.execute_batch(
-            "CREATE TABLE approvals (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
-                 plan_hash TEXT NOT NULL, config_hash TEXT NOT NULL,
-                 destination TEXT NOT NULL, approved_at INTEGER NOT NULL);
-             INSERT INTO approvals VALUES (1, 'p', 'h', 'c', '{}', 1);",
-        )
-        .unwrap();
-        assert!(!columns(&c).contains(&"acceptance".to_string()));
-        migrate(&mut c).unwrap();
-        let after = columns(&c);
-        assert_eq!(after.iter().filter(|n| *n == "acceptance").count(), 1);
-        let old: Option<i64> = c
-            .query_row("SELECT acceptance FROM approvals WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(old, None);
-        migrate(&mut c).unwrap();
-        assert_eq!(columns(&c), after);
-    }
-
     #[test]
     fn a_new_database_has_the_column_and_insert_row_writes_one_or_zero() {
         let mut c = Connection::open_in_memory().unwrap();

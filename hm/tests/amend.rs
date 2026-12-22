@@ -1933,6 +1933,44 @@ fn set_acceptance_false(fx: &Fx) {
 }
 
 #[test]
+fn opening_a_database_made_before_the_column_adds_it_once() {
+    let fx = Fx::new();
+    let path = approval::db_path(&fx.repo).unwrap();
+    {
+        // Make the database as an older build left it.
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE approvals DROP COLUMN acceptance")
+            .unwrap();
+    }
+    type Shape = (Vec<String>, Vec<(i64, String, Option<i64>)>);
+    let shape = |c: &rusqlite::Connection| -> Shape {
+        let mut q = c
+            .prepare("SELECT name FROM pragma_table_info('approvals')")
+            .unwrap();
+        let cols = q
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut q = c
+            .prepare("SELECT id, plan_hash, acceptance FROM approvals ORDER BY id")
+            .unwrap();
+        let rows = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (cols, rows)
+    };
+    let first = shape(&approval::open(&fx.repo).unwrap());
+    assert_eq!(first.0.iter().filter(|n| *n == "acceptance").count(), 1);
+    assert_eq!(first.1.len(), 1);
+    assert_eq!(first.1[0].2, None);
+    let second = shape(&approval::open(&fx.repo).unwrap());
+    assert_eq!(second, first);
+}
+
+#[test]
 fn an_approval_stores_the_acceptance_setting_of_its_configuration() {
     let fx = Fx::new();
     assert_eq!(acceptances(&fx), [Some(1)]);

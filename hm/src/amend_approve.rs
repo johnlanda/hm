@@ -71,7 +71,7 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
         destination,
         approved_at: system_clock(),
     };
-    approval::insert_row(&tx, &mut approved)?;
+    approval::insert_row(&tx, &mut approved, cfg.work.acceptance)?;
     amendment::insert(
         &tx,
         &amendment::Amendment {

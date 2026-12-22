@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     plan_hash   TEXT NOT NULL,
     config_hash TEXT NOT NULL,
     destination TEXT NOT NULL,
-    approved_at INTEGER NOT NULL
+    approved_at INTEGER NOT NULL,
+    acceptance  INTEGER
 );
 CREATE INDEX IF NOT EXISTS approvals_by_plan ON approvals (plan_id, id);
 ";
@@ -135,9 +136,33 @@ pub fn open(repo: &Path) -> Result<Connection> {
         crate::usage::SCHEMA
     );
     let mut conn = backlog::open_database(&db_path(repo)?, Duration::from_secs(10), &schema)?;
+    migrate(&mut conn)?;
     work::migrate(&mut conn)?;
     crate::usage::migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// Add `approvals.acceptance` to a database made before it existed. Rows
+/// already there keep NULL.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    fn has(conn: &Connection) -> Result<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('approvals') WHERE name = 'acceptance'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+    if !has(conn)? {
+        // Looked at again under the write lock: another process may have
+        // added the column since.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has(&tx)? {
+            tx.execute_batch("ALTER TABLE approvals ADD COLUMN acceptance INTEGER")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 /// The configuration, which must exist and have `publish`.
@@ -160,12 +185,15 @@ struct Current {
     plan_hash: String,
     config_hash: String,
     destination: Destination,
+    /// `work.acceptance` of the configuration `config_hash` is the hash of.
+    acceptance: bool,
 }
 
 /// `plan_bytes` are the bytes of `plan.yaml`, read once by the caller.
 fn current(repo: &Path, plan_bytes: &[u8]) -> Result<Current> {
     let (cfg, publish) = publishing_config(repo)?;
     Ok(Current {
+        acceptance: cfg.work.acceptance,
         plan_hash: git::hash_bytes(repo, plan_bytes)?,
         config_hash: git::hash_bytes(repo, cfg.render()?.as_bytes())?,
         destination: resolve(repo, &publish)?,
@@ -342,7 +370,7 @@ pub fn approve_expecting(repo: &Path, id: &str, expected: &Expected) -> Result<A
         approved_at: system_clock(),
     };
     let mut conn = open(repo)?;
-    insert(&mut conn, &loaded, &mut approval)?;
+    insert(&mut conn, &loaded, &mut approval, now.acceptance)?;
     if let Ok(dir) = plan::stored_dir(repo, id) {
         plan::protect(&dir);
     }
@@ -358,25 +386,33 @@ pub(crate) fn insert(
     conn: &mut Connection,
     loaded: &plan::Plan,
     approval: &mut Approval,
+    acceptance: bool,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;
-    insert_row(&tx, approval)?;
+    insert_row(&tx, approval, acceptance)?;
     work::raise_wake(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
-pub(crate) fn insert_row(conn: &Connection, approval: &mut Approval) -> Result<()> {
+/// Record `approval`; `acceptance` is `work.acceptance` of the configuration
+/// whose hash it carries.
+pub(crate) fn insert_row(
+    conn: &Connection,
+    approval: &mut Approval,
+    acceptance: bool,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at, acceptance)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             approval.plan_id,
             approval.plan_hash,
             approval.config_hash,
             serde_json::to_string(&approval.destination)?,
-            approval.approved_at
+            approval.approved_at,
+            acceptance
         ],
     )?;
     approval.id = conn.last_insert_rowid();
@@ -464,6 +500,42 @@ fn verify_approval(repo: &Path, id: &str, approval: Option<Approval>) -> Result<
         bail!("{id} is not as approved: {}", changed.join("; "));
     }
     Ok(approval)
+}
+
+#[cfg(test)]
+mod acceptance_column_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_database_has_the_column_and_insert_row_writes_one_or_zero() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        migrate(&mut c).unwrap();
+        let mut a = Approval {
+            id: 0,
+            plan_id: "p".into(),
+            plan_hash: "h".into(),
+            config_hash: "c".into(),
+            destination: Destination {
+                remote: "origin".into(),
+                push_url: "/r.git".into(),
+                repo: "o/r".into(),
+                branch: "main".into(),
+            },
+            approved_at: 1,
+        };
+        insert_row(&c, &mut a, false).unwrap();
+        insert_row(&c, &mut a, true).unwrap();
+        let mut q = c
+            .prepare("SELECT acceptance FROM approvals ORDER BY id")
+            .unwrap();
+        let got: Vec<Option<i64>> = q
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(got, [Some(0), Some(1)]);
+    }
 }
 
 #[cfg(test)]

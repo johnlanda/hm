@@ -4001,9 +4001,9 @@ mod tests {
         let mut c = full_conn();
         let plan = plan_of(&[("a", &["x"], &[])]);
         let mut a = approval_row();
-        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        crate::approval::insert(&mut c, &plan, &mut a, true).unwrap();
         assert_eq!(wake_count(&c).unwrap(), 1);
-        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        crate::approval::insert(&mut c, &plan, &mut a, true).unwrap();
         assert_eq!(wake_count(&c).unwrap(), 2);
     }
 
@@ -4012,14 +4012,14 @@ mod tests {
         let mut c = full_conn();
         let plan = plan_of(&[("a", &["x"], &[])]);
         let mut a = approval_row();
-        crate::approval::insert(&mut c, &plan, &mut a).unwrap();
+        crate::approval::insert(&mut c, &plan, &mut a, true).unwrap();
         ensure_tasks(&mut c, "p3", &plan).unwrap();
         // An attempt whose recorded task hash is not the plan's.
         let mut n = new("a", a.id, 3);
         n.task_hash = "not the hash";
         record_attempt(&mut c, &n).unwrap();
         let before = wake_count(&c).unwrap();
-        let e = crate::approval::insert(&mut c, &plan, &mut approval_row()).unwrap_err();
+        let e = crate::approval::insert(&mut c, &plan, &mut approval_row(), true).unwrap_err();
         assert!(
             format!("{e:#}").contains("has changed since attempt"),
             "{e:#}"

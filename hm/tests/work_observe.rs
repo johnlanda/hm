@@ -3679,25 +3679,28 @@ fn a_rebased_head_with_the_approved_tree_in_the_destination_is_merged() {
 }
 
 #[test]
-fn a_rebased_head_with_another_tree_and_its_merge_commit_in_the_destination_is_merged() {
-    let (s, _a) = rebase_setup();
+fn a_changed_head_with_another_tree_merged_into_the_destination_needs_a_person() {
+    let s = stacked(true);
+    let a = s.approved_commit("a");
+    assert!(s.work().ok);
+    assert!(attempts_of(&s, "b").is_empty());
     let r = rebased_head(&s, "main");
     let m = merge_head(&s, &r);
     s.view("MERGED", "main", &r, Some(&m));
-    assert!(s.work().ok);
-    let (state, reason, _, merge) = s.task("a");
-    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    needs_squash_reason(&s, &a);
+    assert!(attempts_of(&s, "b").is_empty());
 }
 
 #[test]
-fn a_rebased_head_whose_request_was_squashed_into_the_destination_is_merged() {
-    let (s, _a) = rebase_setup();
-    let r = rebased_head(&s, &_a);
+fn a_changed_head_whose_request_was_squashed_into_the_destination_needs_a_person() {
+    let (s, a) = rebase_setup();
+    let r = rebased_head(&s, &a);
     let m = squash_into_main(&s, "a");
     s.view("MERGED", "main", &r, Some(&m));
     assert!(s.work().ok);
-    let (state, reason, _, merge) = s.task("a");
-    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
+    needs_squash_reason(&s, &a);
 }
 
 #[test]

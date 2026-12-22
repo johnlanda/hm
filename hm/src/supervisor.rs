@@ -1286,9 +1286,13 @@ impl Supervisor {
             }
         }
         if let Some(why) = refused {
-            eprintln!("hm work: {} needs a person: {why}", task.key);
-            work::needs_person(&mut self.conn, plan_id, &task.key, approval.id, &why)?;
-            return Ok(true);
+            match work::needs_person(&mut self.conn, plan_id, &task.key, approval.id, &why) {
+                Ok(()) => {
+                    eprintln!("hm work: {} needs a person: {why}", task.key);
+                    return Ok(true);
+                }
+                Err(e) => return not_started(e, plan_id, &task.key),
+            }
         }
         // Recorded before its folder exists: a supervisor killed in between
         // leaves an attempt with no folder, which reconcile starts.
@@ -1318,7 +1322,7 @@ impl Supervisor {
             // Held since the pass began: nothing was recorded, the task stays
             // planned, and the next look at the flag says so.
             Err(e) if e.downcast_ref::<work::Held>().is_some() => return Ok(false),
-            Err(e) => return Err(e),
+            Err(e) => return not_started(e, plan_id, &task.key),
         };
         match fs::create_dir(&attempt.run_dir)
             .and_then(|()| fs::set_permissions(&attempt.run_dir, fs::Permissions::from_mode(0o700)))
@@ -2552,6 +2556,18 @@ pub fn default_run_root(repo: &Path) -> Result<PathBuf> {
 
 /// Fetch the destination's branch from its recorded push address and return
 /// the exact commit it points at.
+/// A start refused because the approval or the task changed since it was read
+/// is skipped; any other error ends the process.
+fn not_started(e: anyhow::Error, plan_id: &str, key: &str) -> Result<bool> {
+    match e.downcast_ref::<work::Changed>() {
+        Some(c) => {
+            eprintln!("hm work: {key} of {plan_id} was not started: {c}");
+            Ok(false)
+        }
+        None => Err(e),
+    }
+}
+
 fn fetch(repo: &Path, dest: &Destination) -> Result<String> {
     git::fetch_destination(repo, &dest.push_url, &dest.branch)
 }

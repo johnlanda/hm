@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::engine::Verdict;
 use crate::model::Kind;
 use crate::queue::{open_read_only, open_run_db};
-use crate::{approval, work};
+use crate::{acceptance, approval, plan as plans, work};
 
 /// What one task shows. `None` is unknown.
 #[derive(Debug, Clone)]
@@ -329,8 +329,56 @@ pub struct Figures {
     pub actions: Vec<(String, i64)>,
 }
 
+/// What the latest acceptance record of a plan, or of all plans, shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Accept {
+    /// Plans with a readable record.
+    pub results: i64,
+    /// The record of this plan has no done review.
+    pub review_missing: bool,
+    pub met: i64,
+    pub partly: i64,
+    pub missing: i64,
+}
+
+impl Accept {
+    /// Reads `acceptance.json` of the stored plan folder directly, so a record
+    /// counts also while the lock is held. Reads only.
+    fn of(repo: &Path, id: &str) -> Accept {
+        let rec = plans::stored_dir(repo, id)
+            .ok()
+            .and_then(|d| acceptance::read_record(&d).ok().flatten());
+        let Some(rec) = rec else {
+            return Accept::default();
+        };
+        let mut a = Accept {
+            results: 1,
+            ..Accept::default()
+        };
+        match &rec.review {
+            acceptance::ReviewResult::Done { parts, .. } => {
+                for p in parts {
+                    match p.verdict {
+                        acceptance::Verdict::Met => a.met += 1,
+                        acceptance::Verdict::Partly => a.partly += 1,
+                        acceptance::Verdict::Missing => a.missing += 1,
+                    }
+                }
+            }
+            acceptance::ReviewResult::DidNotRun { .. } => a.review_missing = true,
+        }
+        a
+    }
+
+    fn json(&self) -> Value {
+        json!({"results": self.results, "met": self.met,
+               "partly": self.partly, "missing": self.missing})
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanStats {
+    pub accept: Accept,
     pub id: String,
     pub approved: bool,
     pub tasks: Vec<TaskStats>,
@@ -342,6 +390,7 @@ pub struct PlanStats {
 pub struct Stats {
     pub plans: Vec<PlanStats>,
     pub total: Figures,
+    pub total_accept: Accept,
     pub total_spend: Spend,
     /// Rows with no plan; none with `--plan`.
     pub unattributed: Option<Usage>,
@@ -490,7 +539,7 @@ struct AttemptRow {
 }
 
 /// Everything for the plans wanted, read in one transaction.
-fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
+fn read(conn: &Connection, repo: &Path, only: Option<&str>) -> Result<Stats> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     let mut approvals: BTreeMap<i64, i64> = BTreeMap::new();
     let mut approved_plans: BTreeSet<String> = BTreeSet::new();
@@ -731,6 +780,7 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
             .collect();
         let rec = lines.iter().map(|t| t.attempts_recorded).sum();
         out.plans.push(PlanStats {
+            accept: Accept::of(repo, id),
             id: id.clone(),
             approved: approved_plans.contains(id),
             tasks: lines,
@@ -759,6 +809,13 @@ fn read(conn: &Connection, only: Option<&str>) -> Result<Stats> {
     }
     let all: Vec<&TaskStats> = out.plans.iter().flat_map(|p| p.tasks.iter()).collect();
     out.total = figures(&all, counts);
+    for p in &out.plans {
+        let t = &mut out.total_accept;
+        t.results += p.accept.results;
+        t.met += p.accept.met;
+        t.partly += p.accept.partly;
+        t.missing += p.accept.missing;
+    }
     Ok(out)
 }
 
@@ -780,7 +837,7 @@ pub fn gather(repo: &Path, plan: Option<&str>) -> Result<Stats> {
     }
     let conn = open_read_only(&db)?;
     conn.execute_batch("BEGIN")?;
-    let stats = read(&conn, plan);
+    let stats = read(&conn, repo, plan);
     drop(conn);
     stats
 }
@@ -863,6 +920,7 @@ pub fn to_json(s: &Stats) -> Value {
             m.insert("id".into(), json!(p.id));
             m.insert("approved".into(), json!(p.approved));
             m.extend(figures_json(&p.figures));
+            m.insert("acceptance".into(), p.accept.json());
             m.extend(spend_json(&p.spend));
             let lines: Vec<Value> = p
                 .tasks
@@ -883,6 +941,7 @@ pub fn to_json(s: &Stats) -> Value {
         })
         .collect();
     let mut total = figures_json(&s.total);
+    total.insert("acceptance".into(), s.total_accept.json());
     total.extend(spend_json(&s.total_spend));
     json!({"version": 1, "plans": plans, "total": total,
            "unattributed": s.unattributed.as_ref().map(|u| Value::Object(usage_json(u)))})
@@ -1039,6 +1098,17 @@ pub fn to_text(s: &Stats) -> String {
             }
         );
         block(&mut out, &p.figures);
+        if p.accept.results > 0 {
+            if p.accept.review_missing {
+                out.push_str("  acceptance: review did not run\n");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  acceptance: {} met, {} partly, {} missing",
+                    p.accept.met, p.accept.partly, p.accept.missing
+                );
+            }
+        }
         spend_block(&mut out, &p.spend, p.figures.attempts);
         if !p.tasks.is_empty() {
             let head: Vec<String> = [
@@ -1107,6 +1177,14 @@ pub fn to_text(s: &Stats) -> String {
     }
     out.push_str("total\n");
     block(&mut out, &s.total);
+    let a = &s.total_accept;
+    if a.results > 0 {
+        let _ = writeln!(
+            out,
+            "  acceptance: {} plans with a result, {} met, {} partly, {} missing",
+            a.results, a.met, a.partly, a.missing
+        );
+    }
     spend_block(&mut out, &s.total_spend, s.total.attempts);
     if let Some(u) = s.unattributed.as_ref().filter(|u| u.rows > 0) {
         out.push_str("\nunattributed\n");

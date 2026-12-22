@@ -83,6 +83,12 @@ One object:
 
 `total` has the plan keys except `id`, `approved` and `task_lines`.
 
+### Acceptance figures
+
+Per plan, from the latest `acceptance.json` of its stored plan folder (`hm/plans/<id>` in the common Git directory), read directly and not through `acceptance::status`: a readable record counts also while `acceptance.lock` is held, because the run keeps the lock while it files backlog entries. A missing or unreadable record counts nothing. Any readable record counts the plan as having a result (`results` 1), also when the reviewer did not run; the parts of a record whose review is done are counted by verdict, and a record with no done review adds no parts. A rerun replaces the record, so these are figures about plans and not a count of runs; the cost of every run is in the usage rows.
+
+Each plan object and `total` have `"acceptance":{"results":0|1,"met":n,"partly":n,"missing":n}`; in `total` they are summed (with `--plan`, that plan's). Text: under a plan with a result, `acceptance: <m> met, <p> partly, <x> missing` or `acceptance: review did not run`; under `total`, `acceptance: <r> plans with a result, <m> met, <p> partly, <x> missing`, shown when r > 0.
+
 ### Usage figures
 
 A usage object sums rows of the `usage` table (a missing table means no rows):

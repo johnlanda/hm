@@ -1004,3 +1004,84 @@ fn acceptance_reviewer_rows_show_under_their_role() {
     assert_eq!(plan(&v, "p1")["spent"]["planning_approved"]["rows"], 3);
     assert!(text(&fx, &[]).contains("role acceptance_reviewer:"));
 }
+
+fn write_acceptance(fx: &Fx, plan: &str, record: Value) {
+    let dir = fx.repo.join(".git/hm/plans").join(plan);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("acceptance.json"), record.to_string()).unwrap();
+}
+
+fn record(plan: &str, gate: Value, review: Value) -> Value {
+    json!({"version": 1, "plan": plan, "commit": null, "branch": null,
+           "started_at": 1, "finished_at": 2, "gate": gate, "review": review})
+}
+
+fn part(verdict: &str) -> Value {
+    json!({"part": "x", "verdict": verdict, "evidence": "e"})
+}
+
+#[test]
+fn acceptance_counts_parts_per_plan_and_in_total() {
+    let fx = Fx::new();
+    let c = fx.work();
+    task(&c, "p1", "a", "merged", None);
+    task(&c, "p2", "a", "merged", None);
+    write_acceptance(
+        &fx,
+        "p1",
+        record(
+            "p1",
+            json!({"state": "passed", "duration_ms": 1}),
+            json!({"state": "done", "summary": "s",
+                   "parts": [part("met"), part("met"), part("missing")]}),
+        ),
+    );
+    write_acceptance(
+        &fx,
+        "p2",
+        record(
+            "p2",
+            json!({"state": "failed", "duration_ms": 1, "tail": "t"}),
+            json!({"state": "did not run", "reason": "r"}),
+        ),
+    );
+    // A held lock does not hide a readable record.
+    let lock = std::fs::File::create(fx.repo.join(".git/hm/plans/p1/acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    let v = fx.json(&[]);
+    assert_eq!(
+        plan(&v, "p1")["acceptance"],
+        json!({"results": 1, "met": 2, "partly": 0, "missing": 1})
+    );
+    assert_eq!(
+        plan(&v, "p2")["acceptance"],
+        json!({"results": 1, "met": 0, "partly": 0, "missing": 0})
+    );
+    assert_eq!(
+        v["total"]["acceptance"],
+        json!({"results": 2, "met": 2, "partly": 0, "missing": 1})
+    );
+    let t = text(&fx, &[]);
+    assert!(
+        t.contains("  acceptance: 2 met, 0 partly, 1 missing\n"),
+        "{t}"
+    );
+    assert!(t.contains("  acceptance: review did not run\n"), "{t}");
+    assert!(
+        t.contains("  acceptance: 2 plans with a result, 2 met, 0 partly, 1 missing\n"),
+        "{t}"
+    );
+}
+
+#[test]
+fn acceptance_without_a_record_counts_nothing() {
+    let fx = Fx::new();
+    let c = fx.work();
+    task(&c, "p1", "a", "merged", None);
+    let v = fx.json(&[]);
+    assert_eq!(
+        v["total"]["acceptance"],
+        json!({"results": 0, "met": 0, "partly": 0, "missing": 0})
+    );
+    assert!(!text(&fx, &[]).contains("acceptance:"));
+}

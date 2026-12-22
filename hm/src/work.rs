@@ -452,6 +452,19 @@ impl std::fmt::Display for Held {
 
 impl std::error::Error for Held {}
 
+/// The error of `record_attempt_from` and `needs_person` when the approval
+/// or the task changed since the start was read: nothing was changed.
+#[derive(Debug)]
+pub struct Changed(pub String);
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Changed {}
+
 /// Whether a planned task with this waiting reason from `next_ready` (none
 /// when it is the one to start) would start but for a hold: it waits on no
 /// needed task and no open attempt, only on the order of starting.
@@ -600,11 +613,12 @@ pub fn needs_person(
         |r| r.get(0),
     )?;
     if newest != Some(approval_id) {
-        bail!("approval {approval_id} is not the newest approval of {plan_id}");
+        let text = format!("approval {approval_id} is not the newest approval of {plan_id}");
+        return Err(Changed(text).into());
     }
     match task_state(&tx, plan_id, key)?.as_deref() {
         Some("planned") => {}
-        Some(s) => bail!("task {key} is {s}, not planned"),
+        Some(s) => return Err(Changed(format!("task {key} is {s}, not planned")).into()),
         None => bail!("{plan_id} has no task {key}"),
     }
     tx.execute(
@@ -772,15 +786,15 @@ pub fn record_attempt_from(
         |r| r.get(0),
     )?;
     if newest != Some(a.approval_id) {
-        bail!(
+        let text = format!(
             "approval {} is not the newest approval of {}",
-            a.approval_id,
-            a.plan_id
+            a.approval_id, a.plan_id
         );
+        return Err(Changed(text).into());
     }
     match task_state(&tx, a.plan_id, a.key)?.as_deref() {
         Some("planned") => {}
-        Some(s) => bail!("task {} is {s}, not planned", a.key),
+        Some(s) => return Err(Changed(format!("task {} is {s}, not planned", a.key)).into()),
         None => bail!("{} has no task {}", a.plan_id, a.key),
     }
     let used: i64 = tx.query_row(

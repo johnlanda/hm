@@ -2456,3 +2456,162 @@ fn hm_pr_records_a_row_unless_dry_run_or_started_by_the_supervisor() {
         vec![("pr".into(), Some(id), Some("a".to_string()))]
     );
 }
+
+impl Setup {
+    /// Put a `git` first on PATH that, when the supervisor runs its fetch and
+    /// the file `race` exists, runs that file once first. Returns the file.
+    fn racing_git(&mut self) -> PathBuf {
+        let real = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .map(|d| Path::new(d).join("git"))
+            .find(|p| p.is_file())
+            .expect("git on PATH");
+        let bin = self.p("race-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let d = self.root.0.display();
+        script(
+            &bin.join("git"),
+            &format!(
+                "D={d}\nif [ \"$3\" = fetch ] && [ -f \"$D/race\" ]; then\n  \
+                 mv \"$D/race\" \"$D/race.ran\"\n  sh \"$D/race.ran\"\nfi\nexec {} \"$@\"\n",
+                real.display()
+            ),
+        );
+        self.path = format!("{}:{}", bin.display(), self.path);
+        self.p("race")
+    }
+
+    /// What the race does: `hm args... --repo <repo>`.
+    fn race_hm(&self, race: &Path, args: &str) {
+        std::fs::write(
+            race,
+            format!(
+                "{} {args} --repo {} >> {} 2>&1 && touch {}\n",
+                env!("CARGO_BIN_EXE_hm"),
+                self.repo.display(),
+                self.p("race.log").display(),
+                self.p("race.ok").display()
+            ),
+        )
+        .unwrap();
+    }
+
+    fn raced(&self) -> bool {
+        self.p("race.ran").exists() && self.p("race.ok").exists()
+    }
+
+    fn newest_approval(&self, id: &str) -> i64 {
+        self.db()
+            .query_row(
+                "SELECT MAX(id) FROM approvals WHERE plan_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+fn not_started_lines(f: &Finished, id: &str) -> usize {
+    f.err
+        .lines()
+        .filter(|l| l.starts_with(&format!("hm work: a of {id} was not started: ")))
+        .count()
+}
+
+fn no_error_line(f: &Finished) {
+    assert!(!f.err.lines().any(|l| l.starts_with("Error")), "{}", f.err);
+}
+
+#[test]
+fn a_cancel_during_the_start_leaves_the_task_cancelled_and_the_run_ends_normally() {
+    let mut s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let race = s.racing_git();
+    s.race_hm(&race, &format!("cancel {id} a"));
+    let f = s.work(&id);
+    assert!(s.raced(), "{}", f.err);
+    no_error_line(&f);
+    assert_eq!(f.code, Some(0), "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  cancelled"], "{}", f.err);
+    assert_eq!(not_started_lines(&f, &id), 1, "{}", f.err);
+    assert_eq!(s.attempts(), 0);
+    assert_eq!(s.task(&id, "a").0, "cancelled");
+}
+
+#[test]
+fn a_new_approval_during_the_start_skips_it_and_a_later_pass_starts_it() {
+    let mut s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let race = s.racing_git();
+    s.race_hm(&race, &format!("plan approve {id}"));
+    let f = s.work_all();
+    assert!(s.raced(), "{}", f.err);
+    no_error_line(&f);
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[(&id, "approved", &["a  approved"])]),
+        "{}",
+        f.err
+    );
+    assert_eq!(not_started_lines(&f, &id), 1, "{}", f.err);
+    assert_eq!(s.attempts(), 1);
+    let approval: i64 = s
+        .db()
+        .query_row(
+            "SELECT approval_id FROM attempts WHERE key = 'a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(approval, s.newest_approval(&id));
+}
+
+#[test]
+fn a_cancel_during_a_refused_start_is_not_overwritten_and_says_nothing_of_a_person() {
+    let mut s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let folder = s.runs().join(format!("{id}-a-1"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let race = s.racing_git();
+    s.race_hm(&race, &format!("cancel {id} a"));
+    let f = s.work_all();
+    assert!(s.raced(), "{}", f.err);
+    no_error_line(&f);
+    assert_eq!(f.code, Some(0), "{}", f.err);
+    assert_eq!(lines_of(&f), Vec::<&str>::new(), "{}", f.err);
+    assert!(!f.err.contains("needs a person"), "{}", f.err);
+    assert_eq!(not_started_lines(&f, &id), 1, "{}", f.err);
+    let (state, reason) = s.task(&id, "a");
+    assert_eq!(state, "cancelled");
+    assert!(!reason.unwrap_or_default().contains("already exists"));
+    assert_eq!(s.attempts(), 0);
+}
+
+#[test]
+fn a_new_approval_during_a_refused_start_is_refused_again_by_a_later_pass() {
+    let mut s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let folder = s.runs().join(format!("{id}-a-1"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let race = s.racing_git();
+    s.race_hm(&race, &format!("plan approve {id}"));
+    let f = s.work_all();
+    assert!(s.raced(), "{}", f.err);
+    no_error_line(&f);
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    let why = format!(
+        "a  needs_person  run folder {} already exists",
+        folder.canonicalize().unwrap().display()
+    );
+    assert_eq!(
+        lines_of(&f),
+        plan_lines(&[(&id, "approved", &[why.as_str()])]),
+        "{}",
+        f.err
+    );
+    assert_eq!(not_started_lines(&f, &id), 1, "{}", f.err);
+    assert_eq!(s.attempts(), 0);
+    assert!(folder.exists());
+}

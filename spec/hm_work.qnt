@@ -6,6 +6,10 @@
 // the fourth review (review-1-codex.md to review-4-codex.md); draft 5 adds
 // stacking (S1 to S8), over six reviews (review-5-codex.md to
 // review-10-codex.md; the tenth approved it as the basis for the build).
+// December 21, 2026: compared with the code as built since; see "What the
+// code does differently" below. hm_super.qnt (one supervisor following
+// another) and hm_start.qnt (a start while the person acts) were written
+// then, after the code.
 //
 // A thread (one builder and reviewer pair, modelled in hm_v2.qnt) is a black
 // box here: once started it ends approved, stalled, or stopped at a recorded
@@ -97,6 +101,26 @@
 //       request that was published to the earlier one, until that task's
 //       merge is verified in the new base.
 //
+// What the code does differently (hm/src/supervisor.rs `observe`,
+// hm/src/work.rs), found on December 21, 2026:
+//   F5  With stacking on, hm as built records a task as merged only when its
+//       approved commit is in the destination, or its pull request was
+//       merged there by rebase with the same content. A pull request merged
+//       into the destination by squash is not a merge for the task itself:
+//       the task needs a person. And a cancel of it does not hold: the task
+//       is closed as a pending cancel is, found "merged without its commit"
+//       again, and returned to the person, on every pass. Nothing that
+//       needs it starts and the plan does not finish. S7 above says the
+//       pull request merged into the destination is a merge;
+//       SQUASH_IS_MERGED == true is that rule, false is hm as built, and
+//       `hm_work_today_squash` shows the dead end (`wayOut` is violated).
+//   The states of the code are fewer than the states here: `approved` with
+//   a reason is Held (the reasons are a stop that lost the race, R4, and a
+//   blocking finding the reviewer filed outside the task); `pushing` covers
+//   Pushing and Pushed; a pull request closed by hand leaves the task
+//   `pr_open`, seen closed, or with the person; Parked is `needs_person`.
+//   A stall for an unsound approach is a Stall here: it can be continued.
+//
 // For the implementation, not modelled: every confirmed action names the
 // attempt it was shown for and is refused if the attempt has changed; a
 // stacked attempt pins its parent task, the parent's approved commit and the
@@ -116,7 +140,18 @@
 //
 // Not modelled: the planner's proposals (a plan arrives Proposed; a revised
 // task is assumed available when the person continues), order of preference,
-// overlapping paths, the 7-day delay before cleanup, a retargeted pull
+// more than one plan (one supervisor serves every approved plan, in the
+// order of their approvals, with one limit on threads for the repository),
+// overlapping paths (a planned task waits while a task of any plan that is
+// running, approved, pushing or has an open pull request has a path that
+// is, or is under, or is above, one of its own; the holder counts with the
+// paths its plan names and the files its approved commits changed, the
+// waiter with the paths its plan names; the task it would be stacked on,
+// and those below that one, do not count. A task that waits for the person
+// with commits kept holds nothing, so work on the same files can be merged
+// before it is continued; the conflict is then found on its pull request,
+// not before), a conflict on an open pull request (it is shown to the
+// person and changes nothing else), the 7-day delay before cleanup, a retargeted pull
 // request other than a stacked one, the changed head of a lower pull request
 // after the one above was merged into its branch (hm credits a merge only
 // after finding each task's approved commit in the destination; an equal
@@ -143,6 +178,7 @@ module hm_work {
   const CHECK_WHOLE_CHANGE: bool     // false: only the last attempt's commits are checked
   const STACK: bool                  // the repository's setting: start on an open pull request
   const STACK_SAFE: bool             // false: stacking without S3, S4 and S5
+  const SQUASH_IS_MERGED: bool       // false: hm as built with stacking (F5)
 
   // -------------------------------------------------------------------- types
 
@@ -251,7 +287,12 @@ module hm_work {
     else Set()
 
   // S7: merged into the destination, as hm reads it.
-  def mergedHere(t: str): bool = T(t).pr == MergedPr and (not(T(t).misplaced) or T(t).landed)
+  def mergedHere(t: str): bool = and {
+    T(t).pr == MergedPr, not(T(t).misplaced) or T(t).landed, not(squashedOut(t)),
+  }
+  // F5: merged into the destination by squash, which hm as built does not credit.
+  def squashedOut(t: str): bool =
+    STACK and not(SQUASH_IS_MERGED) and T(t).rewritten and T(t).pr == MergedPr
   // S7: the approved commit is in the destination though no pull request of its own put it there.
   def carried(t: str): bool = STACK and T(t).landed and T(t).pr != MergedPr
   def canReconcile(t: str): bool = or {
@@ -292,6 +333,7 @@ module hm_work {
           T(t).pr == MergedPr, not(mergedHere(t)) },
     T(t).state == PrOpen and T(t).pr == Closed,
     T(t).state == PrClosed and T(t).pr == Open,
+    OBSERVE_CANCELLED and T(t).state == Cancelled and squashedOut(t),   // F5
   }
   def checkedDirty(t: str): bool =
     if (CHECK_WHOLE_CHANGE) T(t).touched else T(t).lastTouched
@@ -346,7 +388,7 @@ module hm_work {
 
   action cancel(t: str): bool = all {
     canCancel(t),
-    upd(t, if (published(t)) { ...T(t), state: Cancelling }
+    upd(t, if (published(t) or squashedOut(t)) { ...T(t), state: Cancelling }
            else { ...T(t), state: Cancelled, why: NoReason, stopReq: false,
                   clean: if (T(t).local or T(t).branch) Due else CleanDone },
         if (T(t).state == Merged) Set("a merged task was recorded as cancelled") else Set()),
@@ -490,6 +532,8 @@ module hm_work {
     up, T(t).state == Cancelling,
     if (mergedHere(t))
       upd(t, { ...T(t), state: Merged, clean: Due }, Set())
+    else if (squashedOut(t))                   // F5: the cancel does not hold
+      upd(t, { ...T(t), state: Parked, why: Misplaced }, Set())
     else
       upd(t, { ...T(t), state: Cancelled, why: NoReason, clean: Due,
                pr: if (T(t).pr == Open) Closed else T(t).pr }, Set()),
@@ -664,7 +708,7 @@ module hm_work {
     canCancel(t),
     or { T(t).state == Planned and needsCancelled(t),
          T(t).state == Parked and T(t).why == Check,
-         T(t).state == Parked and T(t).why == Misplaced,              // S7
+         T(t).state == Parked and T(t).why == Misplaced and not(squashedOut(t)),   // S7; F5
          needRewritten(t),                                            // S8
          T(t).state == Parked and T(t).why != PushFail and T(t).starts >= MAX_STARTS },
   }
@@ -718,7 +762,8 @@ module hm_work_auto {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // The same, with every approved change held for the person.
@@ -726,7 +771,8 @@ module hm_work_held {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = false,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // Two independent tasks running at once.
@@ -734,7 +780,8 @@ module hm_work_parallel {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set()),
                  MAX_STARTS = 2, MAX_PARALLEL = 2, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // Two independent tasks, one at a time.
@@ -742,7 +789,8 @@ module hm_work_serial {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set()),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // hm today, backlog entry 1: cancel overwrites a merged task.
@@ -750,7 +798,8 @@ module hm_work_bug_cancel_merged {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = false, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // hm today, backlog entry 2: `hm pr` publishes the run of a cancelled task.
@@ -758,7 +807,8 @@ module hm_work_bug_pr_cancelled {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = false,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = false,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // A cancelled task is never looked at again: a merge on GitHub is lost.
@@ -766,7 +816,8 @@ module hm_work_bug_observe {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = false, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = false, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // A continued task inherits a gate-file change the check no longer sees.
@@ -774,7 +825,8 @@ module hm_work_bug_continue {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = false, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = false, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // ------------------------------------------------------------------ scenarios
@@ -784,7 +836,8 @@ module hm_work_stack {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // Stacking, with every approved change held for the person.
@@ -792,7 +845,8 @@ module hm_work_stack_held {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = false,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 // Stacking without S3, S4 and S5: work built on a cancelled task is published.
@@ -800,9 +854,19 @@ module hm_work_bug_stack {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = false).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = false,
+                 SQUASH_IS_MERGED = true).*
 }
 
+// hm as built (F5): a pull request squashed into the destination leaves its
+// task with the person, and no command of the person resolves it.
+module hm_work_today_squash {
+  import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
+                 MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
+                 CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = false).*
+}
 
 // Stacking three deep: c on b on a.
 module hm_work_stack3 {
@@ -810,7 +874,8 @@ module hm_work_stack3 {
                  NEEDS = Map("a" -> Set(), "b" -> Set("a"), "c" -> Set("b")),
                  MAX_STARTS = 1, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 
@@ -820,7 +885,8 @@ module hm_work_stack_sib {
                  NEEDS = Map("a" -> Set(), "b" -> Set("a"), "c" -> Set("a")),
                  MAX_STARTS = 1, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 }
 
 
@@ -828,7 +894,8 @@ module hm_work_test {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 
   run toPrOpen =
     init.then(approvePlan).then(start("a")).then(threadApproves("a", false))
@@ -1023,7 +1090,8 @@ module hm_work_held_test {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = false,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = false, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 
   run held =
     init.then(approvePlan).then(start("a")).then(threadApproves("a", false))
@@ -1050,7 +1118,8 @@ module hm_work_stack_test {
   import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
                  MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 
   run aOpen =
     init.then(approvePlan).then(start("a")).then(threadApproves("a", false))
@@ -1214,7 +1283,8 @@ module hm_work_stack3_test {
                  NEEDS = Map("a" -> Set(), "b" -> Set("a"), "c" -> Set("b")),
                  MAX_STARTS = 1, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 
   run open1(t: str): bool =
     start(t).then(threadApproves(t, false)).then(publishCheck(t)).then(push(t)).then(openPr(t))
@@ -1246,7 +1316,8 @@ module hm_work_stack_sib_test {
                  NEEDS = Map("a" -> Set(), "b" -> Set("a"), "c" -> Set("a")),
                  MAX_STARTS = 1, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
                  CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
-                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true).*
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = true).*
 
   run open1(t: str): bool =
     start(t).then(threadApproves(t, false)).then(publishCheck(t)).then(push(t)).then(openPr(t))
@@ -1270,4 +1341,33 @@ module hm_work_stack_sib_test {
       .expect(canReconcile("c"))
       .then(reconcile("c"))
       .expect(TASKS.forall(t => T(t).state == Merged) and safety)
+}
+
+module hm_work_today_squash_test {
+  import hm_work(TASKS = Set("a", "b"), NEEDS = Map("a" -> Set(), "b" -> Set("a")),
+                 MAX_STARTS = 2, MAX_PARALLEL = 1, AUTO_PUBLISH = true,
+                 CANCEL_REFUSES_MERGED = true, PUBLISH_CHECKS_TASK = true,
+                 OBSERVE_CANCELLED = true, CHECK_WHOLE_CHANGE = true, STACK = true, STACK_SAFE = true,
+                 SQUASH_IS_MERGED = false).*
+
+  run aSquashed =
+    init.then(approvePlan).then(start("a")).then(threadApproves("a", false))
+      .then(publishCheck("a")).then(push("a")).then(openPr("a"))
+      .then(ghSquash("a")).then(observe("a"))
+
+  // F5: the task is with the person, nothing that needs it starts, and none
+  // of the ways forward applies.
+  run squashedTaskIsADeadEndTest =
+    aSquashed
+      .expect(T("a").state == Parked and T("a").why == Misplaced and not(canStart("b")))
+      .expect(not(wayOut) and not(canReconcile("a")) and not(canContinue("a")))
+
+  // F5: a cancel is accepted and then undone, each time.
+  run cancelOfASquashedTaskDoesNotHoldTest =
+    aSquashed.then(cancel("a"))
+      .expect(T("a").state == Cancelling)
+      .then(closePr("a"))
+      .expect(T("a").state == Parked and T("a").why == Misplaced)
+      .then(cancel("a")).then(closePr("a"))
+      .expect(T("a").state == Parked and not(wayOut))
 }

@@ -21,6 +21,25 @@ Quint models of `hm`, checked with the simulator and with TLC.
   must be reported as violated; each `never*` value is a witness that must
   be violated too, showing a stated limit is reachable.
 
+- `hm_super.qnt`: the supervisors of one repository: the lock, the record,
+  a second `hm work` that waits for one that is leaving, the wake counter,
+  and what `hm queue` and the panel do after a command. Rules H1 to H6 in its
+  header are the code as it is; it was written after the code, to check it.
+  `hm_super_ok` is the design and holds. `hm_super_today_cancel` and
+  `hm_super_today_one_plan` are hm as it is and are reported as violated:
+  findings F1 and F2 in the header.
+
+- `hm_start.qnt`: the start of one task while the person acts on its plan:
+  the supervisor's reads and its one transaction, against an amendment
+  being approved, a new approval, a cancel, a continue and a hold. Rules T1
+  to T7 are the code as it is. `hm_start_ok` is the design and holds;
+  `hm_start_today` is hm as it is and is reported as violated: finding F3.
+
+`hm_work.qnt` was compared with the code on December 21, 2026. Its header
+says what the code does differently; `hm_work_today_squash` is hm as built
+for a pull request merged by squash, and is reported as violated (`wayOut`):
+finding F5.
+
 ```
 npm ci
 npm test          # the scenarios

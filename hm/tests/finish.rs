@@ -147,7 +147,9 @@ fn a_null_acceptance_reads_the_newest_attempt_configuration() {
 #[test]
 fn a_recorded_row_never_changes() {
     let mut g = fx();
+    // Each plan has a cancelled task `c`, a task `a` and an attempt.
     g.task("earlier", "a", "merged");
+    g.task("earlier", "c", "cancelled");
     g.record(None);
     for plan in ["none", "off", "owed"] {
         let state = if plan == "none" {
@@ -156,7 +158,11 @@ fn a_recorded_row_never_changes() {
             "merged"
         };
         g.task(plan, "a", state);
+        g.task(plan, "c", "cancelled");
         g.approval(plan, Some(i64::from(plan != "off")));
+    }
+    for p in ["earlier", "none", "off", "owed"] {
+        g.attempt(p, "a", &cfg(p != "off"));
     }
     g.record(None);
     let plans = ["earlier", "none", "off", "owed"];
@@ -169,11 +175,18 @@ fn a_recorded_row_never_changes() {
         g.task(p, "b", "running"); // the plan reopens
     }
     g.record(None);
+    assert_eq!(first, plans.iter().map(|p| g.row(p)).collect::<Vec<_>>());
     for p in plans {
         g.task(p, "b", "cancelled");
+        g.task(p, "c", "merged");
         g.task(p, "a", "merged");
         g.approval(p, Some(i64::from(p == "off")));
-        g.attempt(p, "a", &cfg(p == "off"));
+        g.conn
+            .execute(
+                "UPDATE attempts SET config_text = ?2 WHERE plan_id = ?1",
+                rusqlite::params![p, cfg(p == "off")],
+            )
+            .unwrap();
     }
     g.record(None);
     let second: Vec<_> = plans.iter().map(|p| g.row(p)).collect();
@@ -207,7 +220,9 @@ fn start_needs_a_claimed_owed_row_and_its_token() {
     let mut f = fx();
     assert!(!finish::start(&f.conn, "p", "tok").unwrap());
     assert!(!finish::may_start(&f.conn, "p", "tok").unwrap());
+    f.task("earlier", "a", "merged");
     f.record(None);
+    f.task("none", "a", "cancelled");
     for plan in ["owed", "hash_null", "unclaimed", "off"] {
         f.task(plan, "a", "merged");
         f.approval(plan, Some(i64::from(plan != "off")));
@@ -216,7 +231,8 @@ fn start_needs_a_claimed_owed_row_and_its_token() {
     let hash = git::hash_bytes_sha1(b"tok").unwrap();
     f.conn
         .execute(
-            "UPDATE finishes SET claimed_at = 5, token_hash = ?1 WHERE plan_id IN ('owed', 'off')",
+            "UPDATE finishes SET claimed_at = 5, token_hash = ?1 \
+             WHERE plan_id IN ('owed', 'off', 'earlier', 'none')",
             [&hash],
         )
         .unwrap();
@@ -232,7 +248,14 @@ fn start_needs_a_claimed_owed_row_and_its_token() {
             [&hash],
         )
         .unwrap();
-    for p in ["hash_null", "unclaimed", "off", "missing"] {
+    for p in [
+        "hash_null",
+        "unclaimed",
+        "off",
+        "earlier",
+        "none",
+        "missing",
+    ] {
         assert!(!finish::may_start(&f.conn, p, "tok").unwrap(), "{p}");
         assert!(!finish::start(&f.conn, p, "tok").unwrap(), "{p}");
     }

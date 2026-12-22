@@ -2138,35 +2138,126 @@ fn a_merge_into_the_destination_without_the_commit_needs_a_person() {
     );
 }
 
+/// Squashes the branch of task `key` onto the local `main`, without pushing,
+/// and returns the squash commit.
+fn squash_locally(s: &Setup, key: &str) -> String {
+    git(&s.repo, &["merge", "-q", "--squash", &s.branch(key)]);
+    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    git(&s.repo, &["rev-parse", "HEAD"])
+}
+
+/// Squashes the branch of task `key` into `main` on `origin`; returns the commit.
+fn squash_into_main(s: &Setup, key: &str) -> String {
+    let m = squash_locally(s, key);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    m
+}
+
 #[test]
-fn a_cancelled_task_whose_request_was_squashed_into_the_destination_needs_a_person() {
+fn a_cancelled_task_whose_request_was_squashed_into_the_destination_is_merged() {
     let s = stacked(true);
     let head = s.approved_commit("a");
     s.view("OPEN", "main", &head, None);
     assert!(s.work().ok);
     s.cancelled_in_db("a");
-    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
-    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
-    git(&s.repo, &["push", "-q", "origin", "main"]);
-    s.view("MERGED", "main", &head, Some(&head));
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "main", &head, Some(&m));
     assert!(s.work().ok);
-    assert_eq!(s.state("a"), "needs_person");
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
 }
 
 #[test]
-fn a_squash_recorded_as_merged_before_is_rechecked() {
+fn a_cancelling_task_whose_request_was_squashed_is_merged() {
     let s = stacked(true);
     let head = s.approved_commit("a");
     s.view("OPEN", "main", &head, None);
     assert!(s.work().ok);
-    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
-    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
-    git(&s.repo, &["push", "-q", "origin", "main"]);
-    let squash = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.set_task("a", "cancelling", "");
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "main", &head, Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
+}
+
+#[test]
+fn a_squash_recorded_as_merged_before_stays_merged() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let squash = squash_into_main(&s, "a");
     s.set_task("a", "merged", &squash);
     s.view("MERGED", "main", &head, Some(&squash));
     assert!(s.work().ok);
-    assert_eq!(s.state("a"), "needs_person");
+    assert!(s.work().ok);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!(
+        (state.as_str(), reason, merge),
+        ("merged", None, Some(squash))
+    );
+}
+
+#[test]
+fn a_task_needing_a_person_for_a_squash_becomes_merged() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let m = squash_locally(&s, "a");
+    // The merge commit is not in `main` on origin yet.
+    s.view("MERGED", "main", &head, Some(&m));
+    assert!(s.work().ok);
+    needs_squash_reason(&s, &head);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
+}
+
+#[test]
+fn a_squashed_pull_request_says_where_it_was_squashed_into() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "main", &head, Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let line = format!("is merged: its pull request was squashed into main as {m}");
+    assert!(w.err.contains(&line), "{}", w.err);
+}
+
+#[test]
+fn a_request_merged_into_another_branch_is_not_a_squash_merge() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    s.view("OPEN", "main", &head, None);
+    assert!(s.work().ok);
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "other", &head, Some(&m));
+    assert!(s.work().ok);
+    assert_ne!(s.state("a"), "merged");
+}
+
+#[test]
+fn a_task_needing_a_squashed_task_starts_from_the_destination() {
+    let s = stacked(true);
+    let head = s.approved_commit("a");
+    assert!(s.work().ok);
+    assert!(attempts_of(&s, "b").is_empty());
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "main", &head, Some(&m));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "merged", "{}", w.err);
+    let attempts = attempts_of(&s, "b");
+    assert_eq!(attempts.len(), 1, "{}", w.err);
+    assert_eq!(attempts[0].0, git(&s.repo, &["rev-parse", "main"]));
 }
 
 #[test]
@@ -2174,11 +2265,11 @@ fn a_child_sorting_before_its_squashed_parent_gets_the_retarget_diagnostic() {
     let config = CONFIG.replace("max_parallel: 2\n", "max_parallel: 2\n  stack: true\n");
     let s = Setup::with_config(&[("b", ""), ("a", "b")], &config);
     assert!(s.work().ok);
-    s.editing_gh();
     std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/1\n").unwrap();
     script(
         &s.p("gh"),
         "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$*\" >> \"$d/calls\"\n\
          case \"$1 $2\" in\n\
          \"pr create\") cat \"$d/create_url\";;\n\
          \"pr view\") case \"$3\" in */1) cat \"$d/view1\";; *) cat \"$d/view\";; esac;;\n\
@@ -2191,16 +2282,26 @@ fn a_child_sorting_before_its_squashed_parent_gets_the_retarget_diagnostic() {
     assert!(s.work().ok);
     std::fs::write(s.p("create_url"), "https://github.com/org/repo/pull/2\n").unwrap();
     s.by_hand("pr", "a");
-    git(&s.repo, &["merge", "-q", "--squash", &s.branch("b")]);
-    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
-    git(&s.repo, &["push", "-q", "origin", "main"]);
-    view_file(&s, "view1", "MERGED", &head_b, Some(&head_b));
+    let m = squash_into_main(&s, "b");
+    view_file(&s, "view1", "MERGED", &head_b, Some(&m));
     s.view("OPEN", &s.branch("b"), &s.approved_commit("a"), None);
     assert!(s.work().ok);
-    assert_eq!(s.state("b"), "needs_person");
+    let (state_b, reason_b, _, merge_b) = s.task("b");
+    assert_eq!(
+        (state_b.as_str(), reason_b, merge_b),
+        ("merged", None, Some(m))
+    );
     let (state, reason, ..) = s.task("a");
     assert_eq!(state, "needs_person");
-    assert!(reason.unwrap().starts_with("started on b at "));
+    let start = attempts_of(&s, "a")[0].0.clone();
+    assert_eq!(
+        reason.unwrap(),
+        format!(
+            "started on b at {start}, which is not in main (squash or rebase?); \
+             cancel it and plan it again"
+        )
+    );
+    assert!(s.edit_calls().is_empty(), "{:?}", s.edit_calls());
 }
 
 #[test]
@@ -2972,6 +3073,17 @@ impl Setup {
             .filter(|l| l.starts_with(&want))
             .count()
     }
+
+    /// The `gh pr view` calls `observe` makes for pull request `n`: the ones
+    /// `hm clean` makes do not ask for the base branch.
+    fn observe_views_of(&self, n: usize) -> usize {
+        let want = format!("pr view https://github.com/org/repo/pull/{n} ");
+        std::fs::read_to_string(self.p("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with(&want) && l.contains("baseRefName"))
+            .count()
+    }
 }
 
 #[test]
@@ -3010,12 +3122,10 @@ fn three_stacked_merged_pull_requests_are_all_recorded_merged_in_one_pass() {
 }
 
 #[test]
-fn a_squashed_pull_request_is_still_needs_person_after_one_extra_fetch() {
+fn a_squashed_pull_request_is_merged_after_one_extra_fetch() {
     let s = open_requests(&[("a", ""), ("b", "")], &[("a", ""), ("b", "")]);
     let head = s.approved_commit("b");
-    let branch = format!("hm/{}", s.thread("b"));
-    git(&s.repo, &["merge", "-q", "--squash", &branch]);
-    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
+    let m = squash_locally(&s, "b");
     s.on_view(
         2,
         &format!(
@@ -3023,20 +3133,14 @@ fn a_squashed_pull_request_is_still_needs_person_after_one_extra_fetch() {
             s.repo.display()
         ),
     );
-    s.reported_merged(2, "b", "main");
+    s.view("MERGED", "main", &head, Some(&m));
+    std::fs::rename(s.p("view"), s.p("view2")).unwrap();
     let (w, fetches) = s.work_counting_fetches();
     assert!(w.ok, "{}", w.err);
-    let (state, reason, ..) = s.task("b");
-    assert_eq!(state, "needs_person");
-    assert_eq!(
-        reason.unwrap(),
-        format!(
-            "pull request https://github.com/org/repo/pull/2 is merged but {head} is not in \
-             main (squash or rebase?)"
-        )
-    );
+    let (state, reason, _, merge) = s.task("b");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
     // Each pass fetches once, and once more for the merged request.
-    assert_eq!(fetches, 2 * s.views_of(2));
+    assert_eq!(fetches, 2 * s.observe_views_of(2));
 }
 
 #[test]
@@ -3551,23 +3655,32 @@ fn a_rebased_head_with_the_approved_tree_in_the_destination_is_merged() {
 }
 
 #[test]
-fn a_rebased_head_with_another_tree_needs_a_person() {
-    let (s, a) = rebase_setup();
+fn a_rebased_head_with_another_tree_and_its_merge_commit_in_the_destination_is_merged() {
+    let (s, _a) = rebase_setup();
     let r = rebased_head(&s, "main");
     let m = merge_head(&s, &r);
     s.view("MERGED", "main", &r, Some(&m));
     assert!(s.work().ok);
-    needs_squash_reason(&s, &a);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
 }
 
 #[test]
-fn a_rebased_head_that_is_not_in_the_destination_needs_a_person() {
+fn a_rebased_head_whose_request_was_squashed_into_the_destination_is_merged() {
+    let (s, _a) = rebase_setup();
+    let r = rebased_head(&s, &_a);
+    let m = squash_into_main(&s, "a");
+    s.view("MERGED", "main", &r, Some(&m));
+    assert!(s.work().ok);
+    let (state, reason, _, merge) = s.task("a");
+    assert_eq!((state.as_str(), reason, merge), ("merged", None, Some(m)));
+}
+
+#[test]
+fn a_rebased_head_whose_merge_commit_is_not_in_the_destination_needs_a_person() {
     let (s, a) = rebase_setup();
     let r = rebased_head(&s, &a);
-    git(&s.repo, &["merge", "-q", "--squash", &s.branch("a")]);
-    git(&s.repo, &["commit", "-q", "-m", "squashed"]);
-    git(&s.repo, &["push", "-q", "origin", "main"]);
-    let m = git(&s.repo, &["rev-parse", "HEAD"]);
+    let m = squash_locally(&s, "a");
     s.view("MERGED", "main", &r, Some(&m));
     assert!(s.work().ok);
     needs_squash_reason(&s, &a);

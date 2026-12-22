@@ -276,3 +276,322 @@ fn start_needs_a_claimed_owed_row_and_its_token() {
     );
     assert!(got.started_at.is_some());
 }
+
+// The launcher (rule A2).
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn sh(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A repository with plan `p1` (tasks `a` merged, `b` cancelled), a fake
+/// `codex` and a fake gate; its finish is `owed` and not yet claimed.
+struct Lx {
+    root: TempDir,
+    repo: PathBuf,
+}
+
+impl Lx {
+    fn new(label: &str) -> Lx {
+        let root = TempDir::new(label);
+        let repo = root.0.join("repo");
+        let bare = root.0.join("remote.git");
+        for d in ["bin", "state", "runs"] {
+            std::fs::create_dir_all(root.0.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".hm")).unwrap();
+        sh(&root.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README"), "readme\n").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "first"]);
+        sh(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "origin", "main"]);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        let lx = Lx { root, repo };
+        std::fs::write(
+            lx.repo.join(".hm/config.yaml"),
+            format!(
+                "version: 1\ngate: sh {}\nwork:\n  max_tasks: 12\n\
+                 publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+                lx.state().join("gate.sh").display()
+            ),
+        )
+        .unwrap();
+        script(&lx.state().join("gate.sh"), "true\n");
+        script(
+            &lx.root.0.join("bin/codex"),
+            &format!(
+                "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+                 printf '%s' '{}' > \"$out\"\n",
+                r#"{"summary":"ok","parts":[{"part":"adds b","verdict":"met","evidence":"e"}]}"#
+            ),
+        );
+        let goal = lx.root.0.join("goal.md");
+        std::fs::write(&goal, "Add b.\n").unwrap();
+        let task = |k: &str| {
+            format!(
+                "  - key: {k}\n    title: T\n    why: w\n    change: [c]\n    limits: [l]\n    \
+                 done_when: [d]\n    paths: [{k}]\n"
+            )
+        };
+        let file = lx.root.0.join("plan.yaml");
+        std::fs::write(
+            &file,
+            format!(
+                "version: 1\ngoal: goal.md\ntasks:\n{}{}",
+                task("a"),
+                task("b")
+            ),
+        )
+        .unwrap();
+        assert_eq!(hm::plan::import(&file, &lx.repo).unwrap(), "p1");
+        approval::approve(&lx.repo, "p1").unwrap();
+        let plan = hm::plan::load_stored("p1", &lx.repo).unwrap();
+        let ap = approval::latest(&lx.repo, "p1").unwrap().unwrap();
+        let cfg = hm::config::load(&lx.repo).unwrap().unwrap();
+        let mut conn = approval::open(&lx.repo).unwrap();
+        hm::work::ensure_tasks(&mut conn, "p1", &plan).unwrap();
+        let at = hm::work::record_attempt(
+            &mut conn,
+            &hm::work::NewAttempt {
+                plan_id: "p1",
+                key: "a",
+                approval_id: ap.id,
+                run_root: &lx.root.0.join("runs"),
+                start_commit: &tip,
+                task_text: &hm::plan::render(&plan.tasks[0]),
+                task_hash: &hm::plan::task_hash(&plan.tasks[0]).unwrap(),
+                config_text: &cfg.render().unwrap(),
+                publish_json: &serde_json::to_string(&ap.destination).unwrap(),
+                max_starts: 2,
+                parent_key: None,
+            },
+        )
+        .unwrap();
+        hm::work::finish_attempt(
+            &mut conn,
+            &at.thread_id,
+            hm::work::Outcome::Approved,
+            Some(&tip),
+            None,
+        )
+        .unwrap();
+        // The table exists before the plan finishes, so it is `owed`, not `earlier`.
+        lx.set("a", "merged");
+        lx.set("b", "pr_open");
+        finish::record(&mut conn, None).unwrap();
+        lx
+    }
+
+    fn set(&self, key: &str, state: &str) {
+        approval::open(&self.repo)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET state = ?1 WHERE plan_id = 'p1' AND key = ?2",
+                [state, key],
+            )
+            .unwrap();
+    }
+
+    /// The plan finishes: `b` is cancelled and the finish is recorded.
+    fn finish(&self) {
+        self.set("b", "cancelled");
+        finish::record(&mut approval::open(&self.repo).unwrap(), None).unwrap();
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.0.join("state")
+    }
+
+    fn plan_dir(&self) -> PathBuf {
+        self.repo.join(".git/hm/plans/p1")
+    }
+
+    fn json(&self) -> PathBuf {
+        self.plan_dir().join("acceptance.json")
+    }
+
+    fn path(&self) -> OsString {
+        let old = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{old}", self.root.0.join("bin").display()).into()
+    }
+
+    fn launcher(&self, exe: &Path) -> finish::Launcher {
+        finish::Launcher::new(
+            exe.to_path_buf(),
+            Some(self.path()),
+            self.root.0.join("runs"),
+        )
+    }
+
+    fn pass(&self, l: &mut finish::Launcher) {
+        let mut conn = approval::open(&self.repo).unwrap();
+        l.pass(&mut conn, &self.repo, None).unwrap();
+    }
+
+    fn row(&self) -> Finish {
+        finish::read(&approval::open(&self.repo).unwrap(), "p1")
+            .unwrap()
+            .unwrap()
+    }
+
+    fn result(&self) -> String {
+        std::fs::read_to_string(self.json()).unwrap()
+    }
+}
+
+const HM: &str = env!("CARGO_BIN_EXE_hm");
+
+#[test]
+fn an_owed_plan_is_claimed_and_its_child_stores_a_result() {
+    let lx = Lx::new("launch");
+    lx.finish();
+    assert_eq!(lx.row().kind, "owed");
+    let mut l = lx.launcher(Path::new(HM));
+    lx.pass(&mut l);
+    assert!(lx.row().claimed_at.is_some());
+    wait_for("the result", || lx.json().exists());
+    assert!(lx.result().contains("done"), "{}", lx.result());
+    wait_for("the log", || {
+        std::fs::read_to_string(lx.plan_dir().join("acceptance.log"))
+            .is_ok_and(|t| t.contains("review:"))
+    });
+}
+
+#[test]
+fn a_claimed_plan_is_never_launched_again_and_other_kinds_are_not_claimed() {
+    let lx = Lx::new("once");
+    lx.finish();
+    let starts = lx.root.0.join("starts");
+    let exe = lx.root.0.join("exe.sh");
+    script(&exe, &format!("echo x >> '{}'\nexit 0\n", starts.display()));
+    let conn = approval::open(&lx.repo).unwrap();
+    for (plan, kind) in [("e", "earlier"), ("n", "no_merged"), ("o", "off")] {
+        conn.execute(
+            "INSERT INTO finishes (plan_id, kind, at) VALUES (?1, ?2, 1)",
+            [plan, kind],
+        )
+        .unwrap();
+    }
+    let mut l = lx.launcher(&exe);
+    lx.pass(&mut l);
+    wait_for("the first start", || starts.exists());
+    lx.pass(&mut l);
+    lx.pass(&mut lx.launcher(&exe));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    for p in ["e", "n", "o"] {
+        assert_eq!(
+            finish::read(&conn, p).unwrap().unwrap().claimed_at,
+            None,
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn a_launch_that_fails_is_recorded_as_did_not_run() {
+    let lx = Lx::new("nolaunch");
+    lx.finish();
+    let mut l = lx.launcher(&lx.root.0.join("missing"));
+    lx.pass(&mut l);
+    assert!(lx.result().contains("did not run"), "{}", lx.result());
+    assert!(lx.result().contains("cannot start"), "{}", lx.result());
+
+    let lx = Lx::new("nolaunch-kept");
+    lx.finish();
+    std::fs::write(lx.json(), "stored").unwrap();
+    lx.pass(&mut lx.launcher(&lx.root.0.join("missing")));
+    assert_eq!(lx.result(), "stored");
+    assert!(lx.row().claimed_at.is_some());
+}
+
+#[test]
+fn a_child_that_leaves_nothing_is_recorded_as_did_not_run() {
+    let lx = Lx::new("exit3");
+    lx.finish();
+    let exe = lx.root.0.join("exe.sh");
+    script(&exe, "exit 3\n");
+    let mut l = lx.launcher(&exe);
+    wait_for("the record", || {
+        lx.pass(&mut l);
+        lx.json().exists()
+    });
+    assert!(lx.result().contains("exit 3"), "{}", lx.result());
+}
+
+#[test]
+fn a_claim_with_no_launch_is_not_launched() {
+    let lx = Lx::new("claimed");
+    lx.finish();
+    approval::open(&lx.repo)
+        .unwrap()
+        .execute(
+            "UPDATE finishes SET claimed_at = 5 WHERE plan_id = 'p1'",
+            [],
+        )
+        .unwrap();
+    let starts = lx.root.0.join("starts");
+    let exe = lx.root.0.join("exe.sh");
+    script(&exe, &format!("echo x >> '{}'\n", starts.display()));
+    let mut l = lx.launcher(&exe);
+    lx.pass(&mut l);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!starts.exists() && !lx.json().exists());
+}
+
+#[test]
+fn hm_work_exits_while_the_review_is_still_running() {
+    let lx = Lx::new("work");
+    let go = lx.state().join("go");
+    script(
+        &lx.state().join("gate.sh"),
+        &format!("while [ ! -f '{}' ]; do sleep 0.1; done\n", go.display()),
+    );
+    lx.set("b", "cancelled");
+    let o = Command::new(HM)
+        .args(["work", "--repo"])
+        .arg(&lx.repo)
+        .arg("--run-root")
+        .arg(lx.root.0.join("runs"))
+        .env("PATH", lx.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(lx.row().claimed_at.is_some());
+    assert!(!lx.json().exists());
+    std::fs::write(&go, "").unwrap();
+    wait_for("the result", || lx.json().exists());
+    assert!(lx.result().contains("done"), "{}", lx.result());
+}

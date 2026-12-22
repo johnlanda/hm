@@ -256,6 +256,9 @@ struct Supervisor {
     started: bool,
     /// The one proposal run this process has going.
     proposer: crate::amend_runs::Proposer,
+    /// Starts the automatic acceptance of a plan that finished; its children
+    /// are not waited for and outlive this process.
+    launcher: crate::finish::Launcher,
 }
 
 /// Run plan `plan_id` of the repository containing `repo` until nothing can
@@ -316,12 +319,14 @@ pub fn run(
     if run_root.to_str().is_none() {
         bail!("--run-root must be valid UTF-8; `hm run` takes it as an argument");
     }
+    let exe = std::env::current_exe().context("cannot find the hm executable")?;
     let mut sup = Supervisor {
         conn,
         repo,
         one: plan_id.map(str::to_string),
+        launcher: crate::finish::Launcher::new(exe.clone(), None, run_root.clone()),
         run_root,
-        exe: std::env::current_exe().context("cannot find the hm executable")?,
+        exe,
         poll,
         last_poll: Instant::now(),
         slots: BTreeMap::new(),
@@ -377,6 +382,13 @@ pub fn run(
         sup.store_reasons()?;
         // After everything in the pass that changes a task state.
         crate::finish::record(&mut sup.conn, sup.one.as_deref())?;
+        if let Err(e) = sup
+            .launcher
+            .pass(&mut sup.conn, &sup.repo, sup.one.as_deref())
+            && e.downcast_ref::<rusqlite::Error>().is_some()
+        {
+            return Err(e);
+        }
         sup.said.retain(|p, _| sup.halts.contains_key(p));
         if sup.slots.is_empty()
             && !sup.proposer.running()

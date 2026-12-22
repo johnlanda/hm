@@ -5,12 +5,20 @@
 //! the first scan that every plan already finished is `earlier`, and so is
 //! never reviewed automatically.
 
-use anyhow::Result;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::config::Config;
 use crate::engine::system_clock;
-use crate::git;
+use crate::{acceptance, git, plan};
 
 const SCHEMA: &str = "
 CREATE TABLE finishes (
@@ -165,4 +173,136 @@ pub fn read(conn: &Connection, plan_id: &str) -> Result<Option<Finish>> {
             },
         )
         .optional()?)
+}
+
+/// Rule A2: starts the automatic acceptance of each plan whose finish is owed
+/// and unclaimed, at most once: the claim is committed before anything runs,
+/// and nothing claims a plan again.
+pub struct Launcher {
+    exe: PathBuf,
+    path: Option<OsString>,
+    run_root: PathBuf,
+    children: BTreeMap<String, Child>,
+}
+
+fn token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn how_it_ended(s: ExitStatus) -> String {
+    match (s.code(), s.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (None, Some(n)) => format!("signal {n}"),
+        _ => "unknown status".to_string(),
+    }
+}
+
+fn one_line(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Launcher {
+    pub fn new(exe: PathBuf, path: Option<OsString>, run_root: PathBuf) -> Launcher {
+        Launcher {
+            exe,
+            path,
+            run_root,
+            children: BTreeMap::new(),
+        }
+    }
+
+    /// Reap the children that ended, then claim and launch each owed plan
+    /// (only `only` when given). Only a database error is returned.
+    pub fn pass(&mut self, conn: &mut Connection, repo: &Path, only: Option<&str>) -> Result<()> {
+        let ended: Vec<(String, ExitStatus)> = self
+            .children
+            .iter_mut()
+            .filter_map(|(id, c)| c.try_wait().ok().flatten().map(|s| (id.clone(), s)))
+            .collect();
+        for (id, status) in ended {
+            self.children.remove(&id);
+            let why = format!(
+                "the automatic acceptance ended without a record ({})",
+                how_it_ended(status)
+            );
+            let noted = plan::stored_dir(repo, &id)
+                .and_then(|d| acceptance::note_did_not_run(&d, &id, &why));
+            if let Err(e) = noted {
+                eprintln!("hm work: {id}: cannot record that the acceptance did not run: {e:#}");
+            }
+        }
+        if !has_table(conn)? {
+            return Ok(());
+        }
+        let owed = conn
+            .prepare(
+                "SELECT plan_id FROM finishes WHERE kind = 'owed' AND claimed_at IS NULL \
+                 ORDER BY plan_id",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in owed.iter().filter(|p| only.is_none_or(|o| o == p.as_str())) {
+            let Ok(token) = token() else {
+                eprintln!("hm work: {id}: acceptance did not start: no token could be made");
+                continue;
+            };
+            let hash = git::hash_bytes_sha1(token.as_bytes())?;
+            let n = conn.execute(
+                "UPDATE finishes SET claimed_at = ?2, token_hash = ?3 \
+                 WHERE plan_id = ?1 AND kind = 'owed' AND claimed_at IS NULL",
+                params![id, system_clock(), hash],
+            )?;
+            if n != 1 {
+                continue;
+            }
+            match self.launch(repo, id, &token) {
+                Ok(child) => {
+                    self.children.insert(id.clone(), child);
+                }
+                Err(why) => {
+                    eprintln!("hm work: {id}: acceptance did not start: {why}");
+                    if let Ok(dir) = plan::stored_dir(repo, id) {
+                        let _ = acceptance::note_did_not_run(&dir, id, &why);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(&self, repo: &Path, id: &str, token: &str) -> Result<Child, String> {
+        if let Some(reason) = acceptance::refusal(repo, id) {
+            return Err(reason);
+        }
+        let dir = plan::stored_dir(repo, id).map_err(|e| one_line(&e))?;
+        let log_path = dir.join("acceptance.log");
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("cannot open {}", log_path.display()))
+            .map_err(|e| one_line(&e))?;
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["plan", "acceptance", id, "--automatic", "--repo"])
+            .arg(repo)
+            .arg("--run-root")
+            .arg(&self.run_root)
+            .env("HM_ACCEPTANCE_TOKEN", token);
+        if let Some(p) = &self.path {
+            cmd.env("PATH", p);
+        }
+        git::clear_repo_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .process_group(0);
+        cmd.spawn()
+            .with_context(|| format!("cannot start {}", self.exe.display()))
+            .map_err(|e| one_line(&e))
+    }
 }

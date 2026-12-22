@@ -317,6 +317,15 @@ fn queued_reports_are_all_sent_before_exit() {
 const MAIN_JS: &str = include_str!("../herdr/mod/main.js");
 const MOD_JSON: &str = include_str!("../herdr/mod/mod.json");
 
+#[test]
+fn panel_looks_at_the_queue_after_cancel_and_pr() {
+    assert!(
+        MAIN_JS.contains(
+            "p.dialog === \"cancel\" || p.dialog === \"pr\") await this.startIfNeeded(p);"
+        )
+    );
+}
+
 struct Install {
     dir: TempDir,
 }

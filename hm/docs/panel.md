@@ -333,7 +333,7 @@ P19. **Keeping a supervisor running.** `hm queue --json` says whether one
      supervisor run with `--watch` holds the lock or is waiting for it.
      A supervisor that is leaving, one run without `--watch`, and one
      that serves a single plan never satisfy the need, even while the
-     only work is a builder they will finish. After a successful Approve, Reword, Continue or Release the panel
+     only work is a builder they will finish. After a successful Approve, Reword, Continue, Release, Cancel or Open pull request the panel
      reads the queue again and, if one is needed, starts it. If that
      start does not take (P8a), the header goes on saying a supervisor
      is needed, and why, until one runs. Whenever no repository

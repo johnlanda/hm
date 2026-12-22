@@ -740,7 +740,7 @@ export default class Hm extends View {
         if (r.code === 0) {
           notify({ title: `hm ${args[0] === "plan" ? `plan ${args[1]}` : args[0]}`, body: r.stdout.trim(), level: "success" });
           setShared(DONE_KEY, String(Date.now()));
-          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve" || p.dialog === "amend") await this.startIfNeeded(p);
+          if (p.dialog === "continue" || p.dialog === "release" || p.dialog === "approve" || p.dialog === "amend" || p.dialog === "cancel" || p.dialog === "pr") await this.startIfNeeded(p);
           return closeOverlay(p.overlay);
         }
         this.fail(r);
@@ -753,7 +753,7 @@ export default class Hm extends View {
     });
   }
 
-  // After a continue or a release: start a supervisor if hm says one is needed.
+  // After a continue, release, approve, amend, cancel or pr dialog: start a supervisor if hm says one is needed.
   async startIfNeeded(p) {
     try {
       const r = await hm(["queue", "--json", "--repo", p.folder], p.folder);

@@ -212,6 +212,12 @@ struct Lock {
 
 impl Lock {
     fn take(plan_dir: &Path) -> Result<Lock> {
+        Lock::try_take(plan_dir)?
+            .ok_or_else(|| anyhow!("an acceptance of this plan is already running"))
+    }
+
+    /// `None` when another holder has it.
+    fn try_take(plan_dir: &Path) -> Result<Option<Lock>> {
         let path = plan_dir.join("acceptance.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -220,10 +226,8 @@ impl Lock {
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Lock { _file: file }),
-            Err(TryLockError::WouldBlock) => {
-                bail!("an acceptance of this plan is already running")
-            }
+            Ok(()) => Ok(Some(Lock { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("cannot lock {}", path.display()))
             }
@@ -625,16 +629,121 @@ fn start_events(plan_dir: &Path, started_at: u64) -> Result<Option<File>> {
 /// when None).
 pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>) -> Result<Record> {
     let plan_dir = plan::stored_dir(repo, id)?;
-    let file = plan_dir.join("plan.yaml");
-    let bytes = fs::read(&file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
-    let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX)?;
-    let mut snap = snapshot(repo, id, &plan)?;
-    let goal = match plan::goal_state(&plan, &plan_dir) {
-        GoalState::Bytes(g) => String::from_utf8_lossy(&g).into_owned(),
-        _ => bail!("the goal of {id} is not stored"),
-    };
+    let (snap, goal) = check(repo, id, &plan_dir).map_err(|reason| anyhow!(reason))?;
     // Held until the record is written and the run's folder is gone.
     let _lock = Lock::take(&plan_dir)?;
+    execute(repo, id, path, run_root, &plan_dir, snap, &goal)
+}
+
+/// What a run needs of the stored plan: its snapshot and goal, or one line
+/// that says why it cannot be checked. Reads only.
+fn check(repo: &Path, id: &str, plan_dir: &Path) -> Result<(Snapshot, String), String> {
+    let line = |e: anyhow::Error| one_line(&format!("{e:#}"));
+    let file = plan_dir.join("plan.yaml");
+    let bytes = fs::read(&file).map_err(|e| line(anyhow!("{}: {e}", file.display())))?;
+    let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX).map_err(line)?;
+    let snap = snapshot(repo, id, &plan).map_err(line)?;
+    match plan::goal_state(&plan, plan_dir) {
+        GoalState::Bytes(g) => Ok((snap, String::from_utf8_lossy(&g).into_owned())),
+        _ => Err(format!("the goal of {id} is not stored")),
+    }
+}
+
+/// Why `hm plan acceptance` would refuse the plan, if it would. Reads only.
+pub fn refusal(repo: &Path, id: &str) -> Option<String> {
+    match plan::stored_dir(repo, id) {
+        Ok(dir) => check(repo, id, &dir).err(),
+        Err(e) => Some(one_line(&format!("{e:#}"))),
+    }
+}
+
+/// With the lock held: store a did-not-run record unless a result or another
+/// record is stored (readable or not).
+fn write_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<Option<Record>> {
+    if plan_dir
+        .join("acceptance.json")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
+    let at = now();
+    let record = Record {
+        version: 1,
+        plan: plan_id.to_string(),
+        commit: None,
+        branch: None,
+        started_at: at,
+        finished_at: at,
+        gate: GateResult::DidNotRun {
+            reason: reason.to_string(),
+        },
+        review: ReviewResult::DidNotRun {
+            reason: reason.to_string(),
+        },
+        filed: None,
+    };
+    write_record(plan_dir, &record)?;
+    Ok(Some(record))
+}
+
+/// Leave a did-not-run record, never replacing anything stored. False, with
+/// nothing written, when the lock is held or something is stored.
+pub fn note_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<bool> {
+    let Some(_lock) = Lock::try_take(plan_dir)? else {
+        return Ok(false);
+    };
+    Ok(write_did_not_run(plan_dir, plan_id, reason)?.is_some())
+}
+
+/// The run of the supervisor: only for a plan whose finish is claimed with
+/// the token in `HM_ACCEPTANCE_TOKEN` and not yet started. `None` when it did
+/// not run; nothing is written then, except the record of a refusal.
+pub fn run_automatic(
+    repo: &Path,
+    id: &str,
+    path: Option<&OsStr>,
+    run_root: Option<&Path>,
+) -> Result<Option<Record>> {
+    let Ok(token) = std::env::var("HM_ACCEPTANCE_TOKEN") else {
+        return Ok(None);
+    };
+    let plan_dir = plan::stored_dir(repo, id)?;
+    let db = approval::db_path(repo)?;
+    if !db.exists() {
+        return Ok(None);
+    }
+    // Read only: nothing is created before the claim is known to match.
+    let allowed = {
+        let conn = crate::queue::open_run_db(&db)?;
+        crate::finish::may_start(&conn, id, &token)?
+    };
+    if !allowed {
+        return Ok(None);
+    }
+    let Some(_lock) = Lock::try_take(&plan_dir)? else {
+        return Ok(None);
+    };
+    if !crate::finish::start(&approval::open(repo)?, id, &token)? {
+        return Ok(None);
+    }
+    match check(repo, id, &plan_dir) {
+        Err(reason) => write_did_not_run(&plan_dir, id, &reason),
+        Ok((snap, goal)) => execute(repo, id, path, run_root, &plan_dir, snap, &goal).map(Some),
+    }
+}
+
+/// The run itself, with the lock held.
+fn execute(
+    repo: &Path,
+    id: &str,
+    path: Option<&OsStr>,
+    run_root: Option<&Path>,
+    plan_dir: &Path,
+    mut snap: Snapshot,
+    goal: &str,
+) -> Result<Record> {
+    let plan_dir = plan_dir.to_path_buf();
     let started_at = now();
     let events = start_events(&plan_dir, started_at)?;
 
@@ -662,7 +771,7 @@ pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>)
             match make_folder(&folder) {
                 Ok(()) => {
                     created = Some(folder.clone());
-                    steps(repo, id, path, &folder, &inputs, &goal, &snap.tasks, events)
+                    steps(repo, id, path, &folder, &inputs, goal, &snap.tasks, events)
                 }
                 Err(e) => {
                     let reason = format!("{}: {e}", folder.display());

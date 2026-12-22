@@ -656,3 +656,153 @@ fn a_failed_gate_is_filed_when_the_answer_is_invalid() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].severity, hm::backlog::Severity::Serious);
 }
+
+// The automatic mode and the did-not-run record.
+
+const TOKEN: &str = "tok-1";
+
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Fx {
+    /// The finish row of `p1`, as the supervisor would have claimed it.
+    fn finish_row(&self, kind: &str, claimed: bool, started: bool) {
+        let mut conn = approval::open(&self.repo).unwrap();
+        hm::finish::record(&mut conn, None).unwrap();
+        let hash = hm::git::hash_bytes_sha1(TOKEN.as_bytes()).unwrap();
+        conn.execute("DELETE FROM finishes WHERE plan_id = 'p1'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO finishes (plan_id, kind, at, claimed_at, started_at, token_hash)
+             VALUES ('p1', ?1, 1, ?2, ?3, ?4)",
+            rusqlite::params![kind, claimed.then_some(2), started.then_some(3), hash],
+        )
+        .unwrap();
+    }
+
+    fn auto(&self, token: Option<&str>) -> Option<acceptance::Record> {
+        let _turn = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        // ENV is held, and only these tests use the variable.
+        unsafe {
+            match token {
+                Some(t) => std::env::set_var("HM_ACCEPTANCE_TOKEN", t),
+                None => std::env::remove_var("HM_ACCEPTANCE_TOKEN"),
+            }
+        }
+        let r = acceptance::run_automatic(&self.repo, "p1", Some(&self.path()), Some(&self.runs()));
+        unsafe { std::env::remove_var("HM_ACCEPTANCE_TOKEN") };
+        r.unwrap()
+    }
+}
+
+#[test]
+fn an_automatic_run_equals_a_run_by_hand() {
+    let fx = Fx::new("auto-ok", "cancelled", true);
+    fx.finish_row("owed", true, false);
+    let auto = fx.auto(Some(TOKEN)).unwrap();
+    let hand = fx.run().unwrap();
+    assert!(is_done(&auto) && matches!(auto.gate, GateResult::Passed { .. }));
+    assert_eq!(auto.plan, hand.plan);
+    assert_eq!(auto.commit, hand.commit);
+    assert_eq!(auto.commit.as_deref(), Some(fx.tip.as_str()));
+    assert_eq!(auto.branch, hand.branch);
+    assert_eq!(auto.review, hand.review);
+    assert!(matches!(hand.gate, GateResult::Passed { .. }));
+    // The start is recorded, so the same claim cannot start a second run.
+    assert!(fx.auto(Some(TOKEN)).is_none());
+    fx.nothing_left();
+}
+
+#[test]
+fn an_automatic_refusal_leaves_a_record_that_a_result_blocks() {
+    let fx = Fx::new("auto-refused", "cancelled", true);
+    fx.finish_row("owed", true, false);
+    fx.set_state("b", "pr_open");
+    let r = fx.auto(Some(TOKEN)).unwrap();
+    let ReviewResult::DidNotRun { reason } = &r.review else {
+        panic!("{r:?}");
+    };
+    assert!(reason.contains("not finished"), "{reason}");
+    assert_eq!(
+        r.gate,
+        GateResult::DidNotRun {
+            reason: reason.clone()
+        }
+    );
+    assert_eq!(r.commit, None);
+    assert_eq!(
+        acceptance::refusal(&fx.repo, "p1").as_deref(),
+        Some(reason.as_str())
+    );
+    assert_eq!(
+        serde_json::from_slice::<acceptance::Record>(&fx.stored()).unwrap(),
+        r
+    );
+
+    // With a result stored, a refusal leaves it as it is.
+    let fx = Fx::new("auto-kept", "cancelled", true);
+    fx.run().unwrap();
+    let before = fx.stored();
+    fx.finish_row("owed", true, false);
+    fx.set_state("b", "pr_open");
+    assert!(fx.auto(Some(TOKEN)).is_none());
+    assert_eq!(fx.stored(), before);
+}
+
+#[test]
+fn an_automatic_run_with_the_lock_held_writes_nothing() {
+    let fx = Fx::new("auto-locked", "cancelled", true);
+    fx.finish_row("owed", true, false);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(fx.plan_dir().join("acceptance.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    assert!(fx.auto(Some(TOKEN)).is_none());
+    assert!(!fx.plan_dir().join("acceptance.json").exists());
+    assert!(!fx.plan_dir().join("acceptance.events.jsonl").exists());
+}
+
+#[test]
+fn an_automatic_run_without_a_matching_claim_does_nothing() {
+    let cases: [(&str, Option<&str>, &str, bool, bool); 6] = [
+        ("no-var", None, "owed", true, false),
+        ("wrong", Some("other"), "owed", true, false),
+        ("no-claim", Some(TOKEN), "owed", false, false),
+        ("earlier", Some(TOKEN), "earlier", true, false),
+        ("off", Some(TOKEN), "off", true, false),
+        ("started", Some(TOKEN), "owed", true, true),
+    ];
+    for (label, token, kind, claimed, started) in cases {
+        let fx = Fx::new(&format!("auto-{label}"), "cancelled", true);
+        fx.finish_row(kind, claimed, started);
+        assert!(fx.auto(token).is_none(), "{label}");
+        fx.untouched_plan_dir();
+        assert!(!fx.state().join("args").exists(), "{label}");
+    }
+}
+
+#[test]
+fn a_did_not_run_record_never_replaces_anything() {
+    let fx = Fx::new("note", "cancelled", true);
+    let dir = fx.plan_dir();
+    assert!(acceptance::note_did_not_run(&dir, "p1", "why").unwrap());
+    let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
+    assert_eq!(v["gate"]["reason"], "why");
+    assert_eq!(v["review"]["state"], "did not run");
+    assert!(v["commit"].is_null() && v["branch"].is_null());
+
+    // A stored result, readable or not, and a held lock, leave the file as it is.
+    let before = fx.stored();
+    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert_eq!(fx.stored(), before);
+    std::fs::write(dir.join("acceptance.json"), "not json").unwrap();
+    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert_eq!(fx.stored(), b"not json");
+    std::fs::remove_file(dir.join("acceptance.json")).unwrap();
+    let lock = std::fs::File::open(dir.join("acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(!dir.join("acceptance.json").exists());
+}

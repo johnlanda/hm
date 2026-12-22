@@ -361,6 +361,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                 "approval",
                 "approval_id",
                 "approved_at",
+                "finish",
                 "finished",
                 "halted",
                 "id",
@@ -2693,6 +2694,102 @@ fn a_held_lock_is_a_running_acceptance_and_an_unfinished_plan_has_none() {
     std::fs::write(odir.join("acceptance.json"), rec.to_string()).unwrap();
     assert_eq!(plan_of(&fx, &other)["acceptance"], Value::Null);
     assert!(!fx.ok(&["queue"]).contains("acceptance:"));
+}
+
+fn set_finish(fx: &Fx, id: &str, kind: &str, claimed_at: Option<i64>) {
+    let mut conn = fx.db();
+    // Makes the table when it is not there yet.
+    hm::finish::record(&mut conn, Some("none")).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO finishes (plan_id, kind, at, claimed_at) VALUES (?1, ?2, 1, ?3)",
+        rusqlite::params![id, kind, claimed_at],
+    )
+    .unwrap();
+}
+
+fn suffix(id: &str) -> String {
+    format!("  acceptance claimed, not run; run `hm plan acceptance {id}`\n")
+}
+
+fn finish_of(fx: &Fx, id: &str) -> Value {
+    plan_of(fx, id)["finish"].clone()
+}
+
+#[test]
+fn a_claim_with_no_run_is_shown_in_text_and_json() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    // An unclaimed finish has no run to wait for.
+    set_finish(&fx, &id, "earlier", None);
+    assert_eq!(
+        finish_of(&fx, &id),
+        json!({"kind": "earlier", "claimed_at": null, "unrun": false})
+    );
+    assert!(!fx.ok(&["queue"]).contains("claimed, not run"));
+    set_finish(&fx, &id, "owed", Some(7));
+    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true});
+    assert_eq!(finish_of(&fx, &id), owed);
+    assert_eq!(plan_of(&fx, &id)["acceptance"], Value::Null);
+    assert_eq!(queue_json(&fx)["version"], 2);
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains(&format!("{id}  finished{}", suffix(&id))),
+        "{text}"
+    );
+    // A leftover lock that nobody holds, and no record.
+    std::fs::write(dir.join("acceptance.lock"), "").unwrap();
+    assert_eq!(finish_of(&fx, &id), owed);
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "did not run", "reason": "the acceptance ended without a record",
+               "dir": abs(&dir), "gate": null})
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(text.contains(&suffix(&id)) && !text.contains("acceptance did not run"));
+    // Any record, readable or not, ends it.
+    std::fs::write(dir.join("acceptance.json"), "not json").unwrap();
+    assert_eq!(finish_of(&fx, &id)["unrun"], false);
+    assert!(!fx.ok(&["queue"]).contains("claimed, not run"));
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let rec = acceptance_record(&id, done_review(), gate);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(finish_of(&fx, &id)["unrun"], false);
+    assert!(fx.ok(&["queue"]).contains("acceptance: 1 met"));
+    // A folder that is gone has no run to name.
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(finish_of(&fx, &id)["unrun"], false);
+    assert!(!fx.ok(&["queue"]).contains("claimed, not run"));
+}
+
+#[test]
+fn a_claimed_plan_that_reopened_shows_its_run_or_its_lack_of_one() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    set_finish(&fx, &id, "owed", Some(7));
+    let url = "https://github.com/org/repo/pull/1";
+    fx.set(&id, "a", "pr_open", None, Some(url));
+    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true});
+    assert_eq!(plan_of(&fx, &id)["finished"], false);
+    assert_eq!(finish_of(&fx, &id), owed);
+    assert!(fx.ok(&["queue"]).contains(&suffix(&id)));
+    let lock = std::fs::File::create(dir.join("acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"],
+        json!({"state": "running", "dir": abs(&dir)})
+    );
+    assert_eq!(finish_of(&fx, &id)["unrun"], false);
+    let text = fx.ok(&["queue"]);
+    assert!(text.contains("acceptance running\n") && !text.contains("claimed, not run"));
+    drop(lock);
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let rec = acceptance_record(&id, done_review(), gate);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(plan_of(&fx, &id)["acceptance"]["state"], "done");
+    let after = json!({"kind": "owed", "claimed_at": 7, "unrun": false});
+    assert_eq!(finish_of(&fx, &id), after);
+    let text = fx.ok(&["queue"]);
+    assert!(text.contains("acceptance: 1 met, 1 partly, 1 missing; gate passed\n"));
 }
 
 fn file_gate(fx: &Fx, plan: &str, title: &str) -> i64 {

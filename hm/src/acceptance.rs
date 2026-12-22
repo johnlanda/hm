@@ -277,18 +277,40 @@ pub fn read_record(plan_dir: &Path) -> Result<Option<Record>> {
 
 /// The state of the acceptance in a stored plan folder. Reads only.
 pub fn status(plan_dir: &Path) -> Status {
+    look(plan_dir).0
+}
+
+/// `status`, and whether the acceptance has no run: the plan folder exists,
+/// `acceptance.json` does not, and the lock is confirmed free or absent. The
+/// lock is probed once and the record read once; an unreadable lock or record
+/// is not a missing run. Reads only.
+pub fn look(plan_dir: &Path) -> (Status, bool) {
     match running(plan_dir) {
-        Ok(true) => return Status::Running,
-        Err(_) => return Status::DidNotRun("the acceptance lock cannot be read".into()),
+        Ok(true) => return (Status::Running, false),
+        Err(_) => {
+            let reason = "the acceptance lock cannot be read".into();
+            return (Status::DidNotRun(reason), false);
+        }
         Ok(false) => {}
     }
     match read_record(plan_dir) {
-        Err(_) => Status::DidNotRun("the acceptance record cannot be read".into()),
-        Ok(Some(r)) => Status::Done(r),
-        Ok(None) if plan_dir.join("acceptance.lock").exists() => {
-            Status::DidNotRun("the acceptance ended without a record".into())
+        Err(_) => (
+            Status::DidNotRun("the acceptance record cannot be read".into()),
+            false,
+        ),
+        Ok(Some(r)) => (Status::Done(r), false),
+        Ok(None) => {
+            // Not following links: a dangling one is something stored too.
+            let stored = fs::symlink_metadata(plan_dir.join("acceptance.json"));
+            let unrun = plan_dir.is_dir()
+                && matches!(&stored, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if plan_dir.join("acceptance.lock").exists() {
+                let reason = "the acceptance ended without a record".into();
+                (Status::DidNotRun(reason), unrun)
+            } else {
+                (Status::None, unrun)
+            }
         }
-        Ok(None) => Status::None,
     }
 }
 

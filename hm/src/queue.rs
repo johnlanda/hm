@@ -140,9 +140,14 @@ pub struct QueuedPlan {
     /// For a finished plan: its acceptance, when it is running or has a
     /// record.
     pub acceptance: Option<QueuedAcceptance>,
+    /// The plan's recorded finish, when it has one.
+    pub finish: Option<crate::finish::Finish>,
+    /// The finish is claimed and the acceptance has no run: the plan folder
+    /// exists, there is no record, and the lock is free or absent.
+    pub unrun: bool,
 }
 
-/// The acceptance of a finished plan and the stored folder that holds it.
+/// The acceptance of a finished plan, or of one whose finish is claimed, and the stored folder that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedAcceptance {
     /// The stored plan's folder, absolute.
@@ -1589,21 +1594,24 @@ fn plans(
         let review_dir = (!finished && loaded.is_ok())
             .then(|| review_dir(repo, &id))
             .flatten();
-        let acceptance = finished
-            .then(|| {
-                use crate::acceptance::{Status, status};
-                let dir = common.join("hm").join("plans").join(&id);
-                match status(&dir) {
-                    Status::None => None,
-                    status => Some(QueuedAcceptance {
-                        dir: abs_string(&dir)?,
-                        status,
-                    }),
-                }
-            })
-            .flatten();
+        let finish = crate::finish::read(checked, &id).ok().flatten();
+        let claimed = finish.as_ref().is_some_and(|f| f.claimed_at.is_some());
+        let (acceptance, unrun) = if finished || claimed {
+            use crate::acceptance::{Status, look};
+            let dir = common.join("hm").join("plans").join(&id);
+            let (status, unrun) = look(&dir);
+            let acceptance = match status {
+                Status::None => None,
+                status => abs_string(&dir).map(|dir| QueuedAcceptance { dir, status }),
+            };
+            (acceptance, claimed && unrun)
+        } else {
+            (None, false)
+        };
         out.push(QueuedPlan {
             acceptance,
+            finish,
+            unrun,
             review,
             review_dir,
             actions: if approve { vec!["approve"] } else { Vec::new() },
@@ -1699,6 +1707,11 @@ pub fn to_json(q: &Queue) -> Value {
             }),
             "tasks": p.tasks.iter().map(task_json).collect::<Vec<_>>(),
             "acceptance": acceptance_json(p.acceptance.as_ref()),
+            "finish": p.finish.as_ref().map(|f| json!({
+                "kind": f.kind,
+                "claimed_at": f.claimed_at,
+                "unrun": p.unrun,
+            })),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1735,6 +1748,15 @@ fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
             }
         },
     }
+}
+
+/// The text added to a plan's line: the claim with no run, else the acceptance.
+fn acceptance_part(p: &QueuedPlan) -> String {
+    if p.unrun {
+        let id = &p.id;
+        return format!("  acceptance claimed, not run; run `hm plan acceptance {id}`");
+    }
+    acceptance_text(p.acceptance.as_ref())
 }
 
 /// The text added to a finished plan's line.
@@ -1876,7 +1898,7 @@ pub fn to_text(q: &Queue) -> String {
                 p.id,
                 if p.finished { "finished  " } else { "" },
                 crate::notes::one_line(e),
-                acceptance_text(p.acceptance.as_ref())
+                acceptance_part(p)
             )),
             None => {
                 let review = match &p.review {
@@ -1891,7 +1913,7 @@ pub fn to_text(q: &Queue) -> String {
                         _ => format!("  review: {findings} findings, none blocking"),
                     },
                 };
-                let acceptance = acceptance_text(p.acceptance.as_ref());
+                let acceptance = acceptance_part(p);
                 out.push_str(&format!("{}  {fact}{review}{acceptance}\n", p.id))
             }
         }

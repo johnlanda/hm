@@ -83,7 +83,8 @@ P6. **Exit with `--watch`.** At the end of a complete pass it exits when
     the pass in which it fails, so it cannot keep the watcher alive
     without showing in the list of P10.
 
-P7. **No lost wake-up.** `hm plan approve`, `hm continue` and `hm release`
+P7. **No lost wake-up.** `hm plan approve`, `hm continue`, `hm release`,
+    `hm cancel` and the recording of a pull request by `hm pr`
     each raise a counter in the database. The supervisor reads it at the
     start of a pass and, before it exits, compares it again in the same
     transaction in which it records that it is leaving. If it moved, it

@@ -216,6 +216,26 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      in its line, running the same command with the `review_dir`, also
      once the plan is approved.
 
+     **Acceptance.** The line of a finished plan with a non-null
+     `plan.acceptance` ends with the text form of `hm queue`:
+     `acceptance running`, `acceptance did not run` or `acceptance: 2
+     met, 1 partly, 0 missing; gate passed` (also `gate failed`, `gate
+     did not run`), read from the `state`, `met`, `partly`, `missing` and
+     `gate.state` members. With a null acceptance the line shows nothing
+     and has no button. Otherwise the line has an `Acceptance…` button
+     that opens a read-only dialog, kind `acceptance`, with the
+     acceptance object in its props. The dialog lists the `summary`, then
+     each part as its verdict and name with its evidence below, then the
+     gate: `passed` with its duration, `failed` with its duration and
+     `tail`, or `did not run` with its reason. For an acceptance that is
+     running it says so; for one that did not run it gives the reason,
+     and draws the gate only when one is given. It has only a `Close`
+     button and runs no command. When `acceptance.dir` is a string the
+     line also has a `Peek` button, beside `Acceptance…`, that opens a
+     pane running `hm peek --run-dir <dir> --follow`. A needs-you entry
+     of kind `gate_fails` is drawn like the others, with its text and no
+     buttons.
+
 P13. **Notifications.** Each line of the "Needs you" list has an identity
      that is stable across snapshots (repository, kind, and the plan,
      task, attempt or group it is about). The panel notifies when an

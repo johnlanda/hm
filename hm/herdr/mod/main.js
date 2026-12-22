@@ -170,6 +170,37 @@ function reviewText(r) {
   return n === 1 ? "review: 1 finding, none blocking" : `review: ${n} findings, none blocking`;
 }
 
+// The acceptance of a finished plan as the text form of `hm queue` words it;
+// empty when there is none.
+function acceptanceText(a) {
+  if (a == null) return "";
+  if (a.state === "running") return "acceptance running";
+  if (a.state === "did not run") return "acceptance did not run";
+  if (a.state !== "done") return "";
+  const gate = { passed: "gate passed", failed: "gate failed", "did not run": "gate did not run" }[a.gate?.state] ?? "";
+  return `acceptance: ${a.met} met, ${a.partly} partly, ${a.missing} missing${gate ? `; ${gate}` : ""}`;
+}
+
+// The lines of the acceptance dialog, from the acceptance object as given.
+function acceptanceLines(a) {
+  if (a?.state === "running") return ["The acceptance is running."];
+  if (a?.state !== "done") {
+    const lines = [`The acceptance did not run: ${a?.reason ?? ""}`];
+    if (a?.gate) lines.push("", ...gateLines(a.gate));
+    return lines;
+  }
+  const lines = [a.summary ?? "", ""];
+  for (const p of a.parts ?? []) lines.push(`${p.verdict}: ${p.part}`, `    ${p.evidence}`);
+  return lines.concat("", gateLines(a.gate));
+}
+
+function gateLines(g) {
+  if (g?.state === "passed") return [`Gate: passed in ${g.duration_ms} ms`];
+  if (g?.state === "failed") return [`Gate: failed in ${g.duration_ms} ms`, ...String(g.tail ?? "").split("\n")];
+  if (g?.state === "did not run") return [`Gate: did not run: ${g.reason}`];
+  return [];
+}
+
 // Whether approving goes past a review that blocks or is missing.
 function needsAnyway(r) {
   return r?.state === "none" || r?.state === "did not run" || (r?.state === "done" && r.blocking > 0);
@@ -379,10 +410,15 @@ export default class Hm extends View {
         .child(status));
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
+      const a = plan.acceptance;
+      const acc = acceptanceText(a);
       return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
         .child(div().child(plan.id))
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(status))
-        .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`));
+        .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`))
+        .when(!!acc, (el) => el.child(div().child(acc)))
+        .when(a != null, (el) => el.child(this.button(t, `acceptance-${plan.id}`, "Acceptance…", () => this.dialogFor("acceptance", { plan: plan.id, acceptance: a }, [680, 520]))))
+        .when(typeof a?.dir === "string", (el) => el.child(this.button(t, `acceptance-peek-${plan.id}`, "Peek", () => openPane(`peek: acceptance of ${plan.id}`, terminalPane(this.folder), peekArgv(a.dir)))));
     }
     if (typeof plan.review_dir === "string" && plan.review_dir !== "")
       head.child(this.button(t, `review-peek-${plan.id}`, "Peek", () => openPane(`peek: review of ${plan.id}`, terminalPane(this.folder), peekArgv(plan.review_dir))));
@@ -511,6 +547,10 @@ export default class Hm extends View {
     this.handle.focus();
     if (checking()) return;
     if (p.dialog === "backlog") return this.loadBacklog(cx);
+    if (p.dialog === "acceptance") {
+      this.text = acceptanceLines(p.acceptance).join("\n");
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         if ((p.dialog === "pr"|| p.dialog === "clean") && !p.run_dir) {
@@ -680,7 +720,7 @@ export default class Hm extends View {
 
   // The one place a person-only command is run: from the dialog's button.
   confirm(cx) {
-    if (props().dialog === "backlog") return;
+    if (props().dialog === "backlog" || props().dialog === "acceptance") return;
     if (this.running || this.failed || this.text === null) return;
     const p = props();
     const v = this.preview;
@@ -724,7 +764,7 @@ export default class Hm extends View {
   renderDialog(_cx) {
     const t = theme();
     const p = props() ?? {};
-    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, amend: `Reword ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog", planning: `Planner run ${p.run}` }[p.dialog] ?? "hm";
+    const title = { pr: `Open a pull request for ${p.key}`, approve: `Approve plan ${p.plan}`, cancel: `Cancel ${p.key}`, stop: `Stop ${p.key}`, continue: `Continue ${p.key}`, amend: `Reword ${p.key}`, hold: "Hold starts", release: "Release starts", clean: `Clean up ${p.key}`, backlog: "Backlog", acceptance: `Acceptance of ${p.plan}`, planning: `Planner run ${p.run}` }[p.dialog] ?? "hm";
     const action = { pr: "Open pull request", approve: "Approve", cancel: "Cancel task", stop: "Stop task", continue: "Continue task", amend: "Approve rewording", hold: "Hold", release: "Release", clean: "Clean up", planning: "Dismiss" }[p.dialog] ?? "Confirm";
     const close = () => closeOverlay(props().overlay);
     const shown = this.failed ? this.result : this.text ?? "Reading…";
@@ -743,6 +783,6 @@ export default class Hm extends View {
         .child(p.dialog === "backlog" ? this.backlogView(t) : content))
       .child(h_flex().justify_end().gap(8)
         .child(this.button(t, "dialog-no", "Close", close))
-        .when(p.dialog !== "backlog" && !this.failed && this.text !== null, (el) => el.child(this.button(t, "dialog-yes", this.running ? "Working…" : action, (_e, cx) => this.confirm(cx), true))));
+        .when(p.dialog !== "backlog" && p.dialog !== "acceptance" && !this.failed && this.text !== null, (el) => el.child(this.button(t, "dialog-yes", this.running ? "Working…" : action, (_e, cx) => this.confirm(cx), true))));
   }
 }

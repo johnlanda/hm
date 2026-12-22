@@ -337,9 +337,12 @@ pub fn run(
         started: false,
         proposer: crate::amend_runs::Proposer::default(),
     };
+    // Before the first `observe`, so a plan that it finishes is not `earlier`.
+    crate::finish::record(&mut sup.conn, sup.one.as_deref())?;
     observe(&mut sup.conn, &sup.repo)?;
     sup.read_plans()?;
     sup.drop_stacked_all()?;
+    crate::finish::record(&mut sup.conn, sup.one.as_deref())?;
     sup.adopt_open(true)?;
     loop {
         // Read before the pass looks at anything, so a change made after it is
@@ -372,6 +375,8 @@ pub fn run(
         sup.proposer
             .pass(&sup.conn, &sup.repo, &sup.exe, &proposing)?;
         sup.store_reasons()?;
+        // After everything in the pass that changes a task state.
+        crate::finish::record(&mut sup.conn, sup.one.as_deref())?;
         sup.said.retain(|p, _| sup.halts.contains_key(p));
         if sup.slots.is_empty()
             && !sup.proposer.running()

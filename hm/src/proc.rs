@@ -221,6 +221,17 @@ impl Reader {
     }
 }
 
+/// Whether process `pid` exists, as `kill -0` says. Output is discarded.
+pub fn is_running(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// The last `max` bytes of `text`, cut on a character boundary.
 pub fn tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -241,6 +252,15 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[test]
+    fn is_running_is_true_for_this_process_and_false_for_a_reaped_child() {
+        assert!(is_running(std::process::id()));
+        let mut child = sh("exit 0").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!is_running(pid));
     }
 
     #[test]

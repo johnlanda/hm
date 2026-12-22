@@ -116,10 +116,13 @@ impl WorkLock {
     }
 
     /// Take the lock for `hm work`. A single plan's supervisor that finds it
-    /// held fails at once. A repository one reads the supervisor record: it
-    /// fails when the holder serves one plan, or is a repository supervisor
-    /// with `--watch` that is not leaving; otherwise it waits its turn, alone,
-    /// holding `work.wait.lock` meanwhile.
+    /// held fails at once. A repository one reads the supervisor record, which
+    /// is the holder's only if it names the pid in the lock file and that
+    /// process is running; any other record is not trusted and it tries again.
+    /// It fails when the trusted holder is a repository supervisor with
+    /// `--watch` that is not leaving; otherwise, behind a single-plan holder
+    /// too, it waits its turn, alone, holding `work.wait.lock` meanwhile
+    /// (`another hm work is already waiting` when that is held).
     fn acquire(repo: &Path, plan_id: Option<&str>) -> Result<WorkLock> {
         let dir = git::common_dir(repo)?.join("hm");
         private::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -139,9 +142,13 @@ impl WorkLock {
             let held_by = fs::read_to_string(dir.join("work.lock"))
                 .ok()
                 .and_then(|t| t.split_whitespace().nth(1)?.parse::<u32>().ok());
+            // A record naming a process that is not running is a killed
+            // supervisor's, and is not trusted either.
             let record = match held_by {
-                Some(p) => work::read_supervisor(&conn)?.filter(|r| r.pid == p),
-                None => None,
+                Some(p) if proc::is_running(p) => {
+                    work::read_supervisor(&conn)?.filter(|r| r.pid == p)
+                }
+                _ => None,
             };
             let Some(record) = record else {
                 std::thread::sleep(WAIT_STEP);
@@ -150,13 +157,7 @@ impl WorkLock {
                 }
                 continue;
             };
-            if record.scope != "repository" {
-                bail!(
-                    "hm work for {} holds the lock and serves that plan only",
-                    record.scope
-                );
-            }
-            if record.watch && !record.leaving {
+            if record.scope == "repository" && record.watch && !record.leaving {
                 return Err(Self::held_error(&dir));
             }
             let pid = record.pid;

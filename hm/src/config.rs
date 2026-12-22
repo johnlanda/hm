@@ -84,6 +84,15 @@ pub struct WorkLimits {
     /// approved plan from before this key existed does not change.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
+    /// Whether the automatic review of a finished change runs. Left out of
+    /// the rendering when true, so the configuration hash of an approved plan
+    /// from before this key existed does not change.
+    #[serde(skip_serializing_if = "is_true")]
+    pub acceptance: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,6 +129,7 @@ impl Default for WorkLimits {
             max_starts: 2,
             max_tasks: 8,
             stack: false,
+            acceptance: true,
         }
     }
 }
@@ -430,9 +440,16 @@ impl Config {
                 source,
                 "work",
                 v,
-                &["max_parallel", "max_starts", "max_tasks", "stack"],
+                &[
+                    "max_parallel",
+                    "max_starts",
+                    "max_tasks",
+                    "stack",
+                    "acceptance",
+                ],
             )?;
             work.stack = w.boolean("stack")?.unwrap_or(false);
+            work.acceptance = w.boolean("acceptance")?.unwrap_or(true);
             work.max_parallel = w.int("max_parallel")?.unwrap_or(work.max_parallel);
             work.max_starts = w.int("max_starts")?.unwrap_or(work.max_starts);
             work.max_tasks = w.int("max_tasks")?.unwrap_or(work.max_tasks);
@@ -820,6 +837,39 @@ publish:
         c.work.stack = false;
         let rendered = c.render().unwrap();
         assert!(!rendered.contains("stack"), "{rendered}");
+    }
+
+    #[test]
+    fn work_acceptance_defaults_to_true_and_must_be_a_boolean() {
+        let text = |v: &str| format!("version: 1\ngate: g\nwork:\n  max_tasks: 8\n{v}");
+        assert!(parse(&text("")).unwrap().work.acceptance);
+        assert!(
+            parse(&text("  acceptance: true\n"))
+                .unwrap()
+                .work
+                .acceptance
+        );
+        assert!(
+            !parse(&text("  acceptance: false\n"))
+                .unwrap()
+                .work
+                .acceptance
+        );
+        for bad in ["1", "\"true\"", "[true]"] {
+            let e = err(&text(&format!("  acceptance: {bad}\n")));
+            assert!(e.contains("work.acceptance"), "{e}");
+        }
+        let mut c = parse(&text("  acceptance: false\n")).unwrap();
+        assert!(c.render().unwrap().contains("acceptance: false"));
+        assert_eq!(parse(&c.render().unwrap()).unwrap(), c);
+        c.work.acceptance = true;
+        assert!(!c.render().unwrap().contains("acceptance"));
+    }
+
+    #[test]
+    fn a_configuration_without_work_acceptance_renders_as_before() {
+        let c = parse("version: 1\ngate: g\nwork:\n  acceptance: true\n").unwrap();
+        assert_eq!(c.render().unwrap(), Config::new("g").render().unwrap());
     }
 
     #[test]

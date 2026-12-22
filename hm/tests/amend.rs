@@ -1911,3 +1911,46 @@ fn a_task_whose_branch_is_missing_needs_no_supervisor() {
     fx.stalled_attempt(Branch::Missing);
     assert!(!supervisor_needed(&fx));
 }
+
+fn acceptances(fx: &Fx) -> Vec<Option<i64>> {
+    let db = fx.db();
+    let mut q = db
+        .prepare("SELECT acceptance FROM approvals ORDER BY id")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn set_acceptance_false(fx: &Fx) {
+    std::fs::write(
+        fx.repo.join(".hm/config.yaml"),
+        "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 12\n  acceptance: false\n\
+         publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_approval_stores_the_acceptance_setting_of_its_configuration() {
+    let fx = Fx::new();
+    assert_eq!(acceptances(&fx), [Some(1)]);
+    set_acceptance_false(&fx);
+    fx.ok(&["plan", "approve", "p1"]);
+    assert_eq!(acceptances(&fx), [Some(1), Some(0)]);
+}
+
+#[test]
+fn an_amendment_approval_stores_the_acceptance_setting_too() {
+    let fx = Fx::new();
+    reworded(&fx);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(acceptances(&fx), [Some(1), Some(1)]);
+    let fx = Fx::new();
+    set_acceptance_false(&fx);
+    fx.ok(&["plan", "approve", "p1"]);
+    reworded(&fx);
+    aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
+    assert_eq!(acceptances(&fx), [Some(1), Some(0), Some(0)]);
+}

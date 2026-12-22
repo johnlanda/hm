@@ -302,9 +302,14 @@ pub fn look(plan_dir: &Path) -> (Status, bool) {
         Ok(None) => {
             // Not following links: a dangling one is something stored too.
             let stored = fs::symlink_metadata(plan_dir.join("acceptance.json"));
+            // A lock entry that cannot be opened (a dangling link) is
+            // unreadable, not absent.
+            let lock = plan_dir.join("acceptance.lock");
+            let lock_unreadable = !lock.exists() && fs::symlink_metadata(&lock).is_ok();
             let unrun = plan_dir.is_dir()
+                && !lock_unreadable
                 && matches!(&stored, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            if plan_dir.join("acceptance.lock").exists() {
+            if lock.exists() {
                 let reason = "the acceptance ended without a record".into();
                 (Status::DidNotRun(reason), unrun)
             } else {

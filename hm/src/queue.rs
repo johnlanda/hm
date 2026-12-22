@@ -1596,17 +1596,18 @@ fn plans(
             .flatten();
         let finish = crate::finish::read(checked, &id).ok().flatten();
         let claimed = finish.as_ref().is_some_and(|f| f.claimed_at.is_some());
-        let (acceptance, unrun) = if finished || claimed {
+        let (acceptance, unrun) = {
             use crate::acceptance::{Status, look};
             let dir = common.join("hm").join("plans").join(&id);
             let (status, unrun) = look(&dir);
             let acceptance = match status {
                 Status::None => None,
-                status => abs_string(&dir).map(|dir| QueuedAcceptance { dir, status }),
+                status if finished || claimed => {
+                    abs_string(&dir).map(|dir| QueuedAcceptance { dir, status })
+                }
+                _ => None,
             };
             (acceptance, claimed && unrun)
-        } else {
-            (None, false)
         };
         out.push(QueuedPlan {
             acceptance,

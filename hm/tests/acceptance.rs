@@ -813,6 +813,42 @@ fn a_did_not_run_record_never_replaces_anything() {
 }
 
 #[test]
+fn the_command_runs_automatically_with_the_token_in_its_environment() {
+    let fx = Fx::new("auto-cli", "cancelled", true);
+    fx.finish_row("owed", true, false);
+    let automatic = |token: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hm"));
+        cmd.args(["plan", "acceptance", "p1", "--automatic", "--repo"])
+            .arg(&fx.repo)
+            .arg("--run-root")
+            .arg(fx.runs())
+            .env("PATH", fx.path())
+            .env_remove("HM_ACCEPTANCE_TOKEN");
+        if let Some(t) = token {
+            cmd.env("HM_ACCEPTANCE_TOKEN", t);
+        }
+        cmd.output().unwrap()
+    };
+    let wrong = automatic(Some("other"));
+    assert_eq!(wrong.status.code(), Some(1), "{wrong:?}");
+    fx.untouched_plan_dir();
+
+    let o = automatic(Some(TOKEN));
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("review: 1 met"));
+    let auto: acceptance::Record = serde_json::from_slice(&fx.stored()).unwrap();
+    let hand = fx.run().unwrap();
+    assert_eq!(auto.plan, hand.plan);
+    assert_eq!(auto.commit, hand.commit);
+    assert_eq!(auto.commit.as_deref(), Some(fx.tip.as_str()));
+    assert_eq!(auto.branch, hand.branch);
+    assert_eq!(auto.review, hand.review);
+    assert!(matches!(auto.gate, GateResult::Passed { .. }));
+    // The claim is spent.
+    assert_eq!(automatic(Some(TOKEN)).status.code(), Some(1));
+}
+
+#[test]
 fn automatic_is_only_an_option_of_plan_acceptance() {
     let fx = Fx::new("flag-scope", "cancelled", true);
     for args in [

@@ -663,7 +663,13 @@ fn write_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<Opt
     // Not following links: a dangling one is something stored too.
     match fs::symlink_metadata(plan_dir.join("acceptance.json")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "{}: {e}",
+                plan_dir.join("acceptance.json").display()
+            ));
+        }
+        Ok(_) => return Ok(None),
     }
     let at = now();
     let record = Record {

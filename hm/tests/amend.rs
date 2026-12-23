@@ -1940,10 +1940,13 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
     {
         // Make the database as an older build left it.
         let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE approvals DROP COLUMN acceptance")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE approvals DROP COLUMN acceptance;
+             ALTER TABLE approvals DROP COLUMN criteria;",
+        )
+        .unwrap();
     }
-    type Shape = (Vec<String>, Vec<(i64, String, Option<i64>)>);
+    type Shape = (Vec<String>, Vec<(i64, String, Option<i64>, Option<String>)>);
     let shape = |c: &rusqlite::Connection| -> Shape {
         let mut q = c
             .prepare("SELECT name FROM pragma_table_info('approvals')")
@@ -1954,10 +1957,10 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
             .map(Result::unwrap)
             .collect();
         let mut q = c
-            .prepare("SELECT id, plan_hash, acceptance FROM approvals ORDER BY id")
+            .prepare("SELECT id, plan_hash, acceptance, criteria FROM approvals ORDER BY id")
             .unwrap();
         let rows = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -1966,7 +1969,9 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
     let first = shape(&approval::open(&fx.repo).unwrap());
     assert_eq!(first.0.iter().filter(|n| *n == "acceptance").count(), 1);
     assert_eq!(first.1.len(), 1);
+    assert_eq!(first.0.iter().filter(|n| *n == "criteria").count(), 1);
     assert_eq!(first.1[0].2, None);
+    assert_eq!(first.1[0].3, None);
     let second = shape(&approval::open(&fx.repo).unwrap());
     assert_eq!(second, first);
 }

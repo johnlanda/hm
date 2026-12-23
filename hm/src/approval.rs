@@ -259,11 +259,11 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     let db = db_path(repo)?;
     if db.is_file() {
         let conn = crate::queue::open_run_db(&db)?;
-        if work::has_table(&conn, "attempts")? {
-            work::check_attempts_unchanged(&conn, id, &loaded)?;
-        }
         if work::has_table(&conn, "approvals")? {
             check_criteria(&conn, id, plan::criteria_json(&loaded).as_deref())?;
+        }
+        if work::has_table(&conn, "attempts")? {
+            work::check_attempts_unchanged(&conn, id, &loaded)?;
         }
     }
     let forecast = crate::forecast::forecast(id, &loaded, cfg.work.stack);

@@ -51,9 +51,26 @@
 //       and a second `hm work` does not wait for it (H3). A command made
 //       while it runs can be left with no supervisor (PLAN_MODE == true).
 //
+// The fix for F2, checked here before it is built (December 22, 2026;
+// instance `hm_super_one_plan_waited`):
+//   H2a A record is trusted, by a second `hm work` (H3) and by `hm queue`
+//       (H6), only while the process it names is running
+//       (TRUST_LIVE == true). Without this, the record of a supervisor that
+//       was killed while watching makes a single plan's supervisor, in the
+//       moment between taking the lock and writing its name, look like a
+//       watcher that covers the repository; the checker finds that trace
+//       with WAIT_FOR_ONE_PLAN alone.
+//   H3a A second `hm work` for the repository gives up only when the holder
+//       serves the repository, watches and is not leaving. Behind a single
+//       plan's supervisor it waits and takes over (WAIT_FOR_ONE_PLAN ==
+//       true). One run with `--watch` is not modelled: the waiter serves
+//       the other plans only when it ends, a stated limit. The single plan's supervisor
+//       itself needs no H5 check for the property to hold.
+//
 // Not modelled: more than one waiting process trying at once beyond the
 // processes named in PROCS, the reuse of a process id by the operating
-// system, a single plan's supervisor with `--watch`, the time between
+// system (H2a takes a running process with the recorded id to be the one
+// recorded), a single plan's supervisor with `--watch`, the time between
 // passes, what a pass does, and liveness. Reading the lock file and reading
 // the record are one step here and two in the code; the second read can
 // only be newer.
@@ -66,6 +83,8 @@ module hm_super {
   const CANCEL_RAISES: bool      // false: hm today (F1)
   const PLAN_MODE: bool          // true: `hm work <plan id>` may be run (F2)
   const LEAVE_CHECKS_WAKE: bool  // false: a supervisor leaves without reading the counter (H5)
+  const WAIT_FOR_ONE_PLAN: bool  // true: a second `hm work` waits behind a single plan's supervisor (H3a)
+  const TRUST_LIVE: bool         // true: a record is trusted only while the process it names is running (H2a)
 
   type Pc =
     | Off
@@ -106,14 +125,15 @@ module hm_super {
 
   // H6: what `hm queue` reads.
   val covered: bool = or {
-    s.lock != 0 and s.rec.pid != 0 and not(s.rec.leaving) and s.rec.repo and s.rec.watch,
+    s.lock != 0 and s.rec.pid != 0 and not(s.rec.leaving) and s.rec.repo and s.rec.watch
+      and (TRUST_LIVE implies s.rec.pid == s.lock),
     s.waitLock != 0,
   }
   val needed: bool = not(covered) and (s.todo or s.open)
 
   // H3: the record, if it is the holder's.
   val holderRec: Record =
-    if (s.rec.pid != 0 and s.rec.pid == s.filePid) s.rec
+    if (s.rec.pid != 0 and s.rec.pid == s.filePid and (TRUST_LIVE implies s.rec.pid == s.lock)) s.rec
     else { pid: 0, repo: false, watch: false, leaving: false }
 
   // A process that will begin a pass, or begin another, with no help.
@@ -180,7 +200,7 @@ module hm_super {
       s' = withProc(p, off)
     else all {
       holderRec.pid != 0,                       // else: sleep and try again
-      if (not(holderRec.repo) or (holderRec.watch and not(holderRec.leaving)))
+      if ((not(holderRec.repo) and not(WAIT_FOR_ONE_PLAN)) or (holderRec.watch and not(holderRec.leaving)))
         s' = { ...withProc(p, off), waitLock: if (s.waitLock == P(p).pid) 0 else s.waitLock }
       else if (P(p).pc == Waiting)
         s' = s
@@ -306,32 +326,41 @@ module hm_super {
 // only repository supervisors run.
 module hm_super_ok {
   import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 2, MAX_PIDS = 4,
-                  CANCEL_RAISES = true, PLAN_MODE = false, LEAVE_CHECKS_WAKE = true).*
+                  CANCEL_RAISES = true, PLAN_MODE = false, LEAVE_CHECKS_WAKE = true, WAIT_FOR_ONE_PLAN = false, TRUST_LIVE = false).*
 }
 
 // hm today (F1): cancel does not raise the counter.
 module hm_super_today_cancel {
   import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 2, MAX_PIDS = 4,
-                  CANCEL_RAISES = false, PLAN_MODE = false, LEAVE_CHECKS_WAKE = true).*
+                  CANCEL_RAISES = false, PLAN_MODE = false, LEAVE_CHECKS_WAKE = true, WAIT_FOR_ONE_PLAN = false, TRUST_LIVE = false).*
 }
 
 // hm today (F2): a supervisor for one plan may be run.
 module hm_super_today_one_plan {
   import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 2, MAX_PIDS = 4,
-                  CANCEL_RAISES = true, PLAN_MODE = true, LEAVE_CHECKS_WAKE = true).*
+                  CANCEL_RAISES = true, PLAN_MODE = true, LEAVE_CHECKS_WAKE = true, WAIT_FOR_ONE_PLAN = false, TRUST_LIVE = false).*
+}
+
+// The fix for F2 (H2a, H3a): a record is trusted only while its process
+// runs, and a second `hm work` waits behind a single plan's supervisor and
+// takes over when it ends. Holds.
+module hm_super_one_plan_waited {
+  import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 2, MAX_PIDS = 4,
+                  CANCEL_RAISES = true, PLAN_MODE = true, LEAVE_CHECKS_WAKE = true,
+                  WAIT_FOR_ONE_PLAN = true, TRUST_LIVE = true).*
 }
 
 // Without H5: a supervisor leaves without looking at the counter.
 module hm_super_bug_no_counter {
   import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 2, MAX_PIDS = 4,
-                  CANCEL_RAISES = true, PLAN_MODE = false, LEAVE_CHECKS_WAKE = false).*
+                  CANCEL_RAISES = true, PLAN_MODE = false, LEAVE_CHECKS_WAKE = false, WAIT_FOR_ONE_PLAN = false, TRUST_LIVE = false).*
 }
 
 // ------------------------------------------------------------------ scenarios
 
 module hm_super_test {
   import hm_super(PROCS = Set("x", "y", "z"), MAX_COMMANDS = 3, MAX_PIDS = 4,
-                  CANCEL_RAISES = false, PLAN_MODE = true, LEAVE_CHECKS_WAKE = true).*
+                  CANCEL_RAISES = false, PLAN_MODE = true, LEAVE_CHECKS_WAKE = true, WAIT_FOR_ONE_PLAN = false, TRUST_LIVE = false).*
 
   run up(p: str): bool = acquire(p).then(writeName(p)).then(writeRecord(p))
   // A watching supervisor that has done its pass and found nothing to stay for.

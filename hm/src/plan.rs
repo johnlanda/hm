@@ -25,6 +25,30 @@ pub struct Plan {
     pub planned_at: Option<String>,
     #[serde(deserialize_with = "seq")]
     pub tasks: Vec<Task>,
+    #[serde(default, deserialize_with = "opt_seq")]
+    pub criteria: Option<Vec<Criterion>>,
+}
+
+/// One numbered acceptance criterion of the plan's goal.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Criterion {
+    #[serde(deserialize_with = "text")]
+    pub id: String,
+    #[serde(deserialize_with = "text")]
+    pub text: String,
+    #[serde(
+        default,
+        deserialize_with = "opt_strings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tasks: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "opt_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub already: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -100,6 +124,16 @@ impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for StrictSeq<T> {
 
 fn seq<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
     d.deserialize_any(StrictSeq(std::marker::PhantomData))
+}
+
+fn opt_seq<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    seq(d).map(Some)
+}
+
+fn opt_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    strings(d).map(Some)
 }
 
 fn strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -218,7 +252,74 @@ fn validate(plan: &Plan, max_tasks: i64) -> Result<()> {
             }
         }
     }
+    if let Some(c) = &plan.criteria {
+        validate_criteria(plan, c, &index)?;
+    }
     Ok(())
+}
+
+fn bad_line(s: &str) -> bool {
+    s.trim().is_empty() || s.contains(['\n', '\r']) || s.len() > 200
+}
+
+fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usize>) -> Result<()> {
+    if list.is_empty() {
+        bail!("criteria must not be empty");
+    }
+    if list.len() > 20 {
+        bail!("criteria: {} items, at most 20 allowed", list.len());
+    }
+    if plan.goal.is_none() {
+        bail!("criteria need a goal");
+    }
+    for (i, c) in list.iter().enumerate() {
+        let id = &c.id;
+        let digits = id.strip_prefix('C').unwrap_or("");
+        let ok = !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !digits.starts_with('0');
+        if !ok {
+            bail!("criterion {id}: id must be C followed by a number without a leading zero");
+        }
+        if list[..i].iter().any(|o| o.id == *id) {
+            bail!("criterion {id}: id is listed twice");
+        }
+        if bad_line(&c.text) {
+            bail!("criterion {id}: text must be one non-blank line of at most 200 bytes");
+        }
+        match (&c.tasks, &c.already) {
+            (Some(_), Some(_)) | (None, None) => {
+                bail!("criterion {id}: give exactly one of tasks and already")
+            }
+            (Some(tasks), None) => {
+                if tasks.is_empty() {
+                    bail!("criterion {id}: tasks must not be empty");
+                }
+                for (j, k) in tasks.iter().enumerate() {
+                    if !index.contains_key(k.as_str()) {
+                        bail!("criterion {id}: tasks: {k:?} is not a task in the plan");
+                    }
+                    if tasks[..j].contains(k) {
+                        bail!("criterion {id}: tasks: {k:?} is listed twice");
+                    }
+                }
+            }
+            (None, Some(a)) => {
+                if bad_line(a) {
+                    bail!(
+                        "criterion {id}: already must be one non-blank line of at most 200 bytes"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The criteria as JSON, the exact string later tasks store and compare;
+/// None when the plan has no criteria.
+pub fn criteria_json(plan: &Plan) -> Option<String> {
+    serde_json::to_string(plan.criteria.as_ref()?).ok()
 }
 
 /// The lowercase hex SHA-1 that `git hash-object --stdin` gives the task
@@ -255,6 +356,19 @@ pub fn summary(plan: &Plan) -> String {
             out.push_str(&format!("  needs: {}", t.needs.join(", ")));
         }
         out.push('\n');
+    }
+    if let Some(list) = &plan.criteria {
+        out.push_str("criteria:\n");
+        for c in list {
+            out.push_str(&format!("{}  {}", c.id, c.text));
+            if let Some(t) = &c.tasks {
+                out.push_str(&format!("  tasks: {}", t.join(", ")));
+            }
+            if let Some(a) = &c.already {
+                out.push_str(&format!("  already: {a}"));
+            }
+            out.push('\n');
+        }
     }
     out
 }
@@ -590,6 +704,90 @@ tasks:
             let e = err(&text);
             assert!(e.contains("p.yaml") && e.contains(want), "{want}: {e}");
         }
+    }
+
+    fn with_criteria(c: &str) -> String {
+        format!("{EXAMPLE}criteria:\n{c}")
+    }
+
+    fn item(id: &str) -> String {
+        format!("  - id: {id}\n    text: T\n    already: x\n")
+    }
+
+    const TWO: &str = "  - id: C1\n    text: First\n    tasks: [osc7501]\n  - id: C2\n    text: Second\n    already: done before\n";
+
+    #[test]
+    fn criteria_parse_and_summarize() {
+        let base = parse(EXAMPLE.as_bytes(), "p", 8).unwrap();
+        let p = parse(with_criteria(TWO).as_bytes(), "p", 8).unwrap();
+        let before = summary(&base);
+        assert_eq!(
+            before,
+            "osc7501  Report thread status to the terminal with OSC 7501\n"
+        );
+        assert_eq!(
+            summary(&p),
+            format!(
+                "{before}criteria:\nC1  First  tasks: osc7501\nC2  Second  already: done before\n"
+            )
+        );
+        assert!(criteria_json(&base).is_none());
+        assert_eq!(
+            criteria_json(&p).unwrap(),
+            r#"[{"id":"C1","text":"First","tasks":["osc7501"]},{"id":"C2","text":"Second","already":"done before"}]"#
+        );
+        assert_eq!(
+            task_hash(&base.tasks[0]).unwrap(),
+            task_hash(&p.tasks[0]).unwrap()
+        );
+    }
+
+    #[test]
+    fn criteria_rules_are_reported() {
+        let one = |f: &str| with_criteria(&format!("  - id: C1\n    text: T\n{f}"));
+        let many: String = (1..=21).map(|i| item(&format!("C{i}"))).collect();
+        let long = format!(
+            "  - id: C1\n    text: {}\n    already: x\n",
+            "x".repeat(201)
+        );
+        let no_goal = with("goal: goal.md\n", "")
+            .replace("tasks:\n", &format!("criteria:\n{}tasks:\n", item("C1")));
+        let cases = [
+            (format!("{EXAMPLE}criteria: []\n"), "criteria"),
+            (with_criteria(&many), "criteria"),
+            (no_goal, "criteria"),
+            (with_criteria(&item("c1")), "criterion c1"),
+            (with_criteria(&item("C0")), "criterion C0"),
+            (with_criteria(&item("C01")), "criterion C01"),
+            (with_criteria(&item("X1")), "criterion X1"),
+            (
+                with_criteria(&format!("{}{}", item("C1"), item("C1"))),
+                "criterion C1",
+            ),
+            (
+                one("    already: x\n").replace("text: T", "text: '  '"),
+                "criterion C1",
+            ),
+            (
+                one("    already: x\n").replace("text: T", "text: \"a\\nb\""),
+                "criterion C1",
+            ),
+            (with_criteria(&long), "criterion C1"),
+            (
+                one("    tasks: [osc7501]\n    already: x\n"),
+                "criterion C1",
+            ),
+            (one(""), "criterion C1"),
+            (one("    tasks: []\n"), "criterion C1"),
+            (one("    tasks: [nope]\n"), "criterion C1"),
+            (one("    tasks: [osc7501, osc7501]\n"), "criterion C1"),
+            (one("    already: '  '\n"), "criterion C1"),
+        ];
+        for (text, want) in cases {
+            let e = err(&text);
+            assert!(e.contains("p.yaml") && e.contains(want), "{want}: {e}");
+        }
+        parse(one("    already: x\n").as_bytes(), "p", 8).unwrap();
     }
 
     #[test]

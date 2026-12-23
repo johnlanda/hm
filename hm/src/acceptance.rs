@@ -253,7 +253,7 @@ pub enum Status {
 }
 
 /// Whether a run holds the lock.
-fn running(plan_dir: &Path) -> Result<bool> {
+pub(crate) fn running(plan_dir: &Path) -> Result<bool> {
     let path = plan_dir.join("acceptance.lock");
     let file = match File::open(&path) {
         Ok(f) => f,

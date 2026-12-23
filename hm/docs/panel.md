@@ -225,7 +225,14 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      met, 1 partly, 0 missing; gate passed` (also `gate failed`, `gate
      did not run`), read from the `state`, `met`, `partly`, `missing` and
      `gate.state` members. With a null acceptance the line shows nothing
-     and has no button. Otherwise the line has an `Acceptance…` button
+     and has no button. The text of the line is replaced when
+     `plan.finish.checking` is true (`tasks finished, checking goal`) and
+     when `plan.finish.unrun` is true (`acceptance claimed, not run; run
+     \`hm plan acceptance <id>\``); `acceptance` reads `acceptance (of an
+     earlier revision)` when `acceptance.stale` is true; and a needs-you
+     entry of kind `acceptance_gaps` for the plan adds its `text` to the
+     line in the blocked colour. Nothing else is read: the panel has no
+     rules of its own. Otherwise the line has an `Acceptance…` button
      that opens a read-only dialog, kind `acceptance`, with the
      acceptance object in its props. The dialog lists the `summary`, then
      each part as its verdict and name with its evidence below, then the

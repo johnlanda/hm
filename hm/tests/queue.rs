@@ -2737,11 +2737,11 @@ fn a_claim_with_no_run_is_shown_in_text_and_json() {
     set_finish(&fx, &id, "earlier", None);
     assert_eq!(
         finish_of(&fx, &id),
-        json!({"kind": "earlier", "claimed_at": null, "unrun": false})
+        json!({"kind": "earlier", "claimed_at": null, "unrun": false, "checking": false})
     );
     assert!(!fx.ok(&["queue"]).contains("claimed, not run"));
     set_finish(&fx, &id, "owed", Some(7));
-    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true});
+    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true, "checking": false});
     assert_eq!(finish_of(&fx, &id), owed);
     assert_eq!(plan_of(&fx, &id)["acceptance"], Value::Null);
     assert_eq!(queue_json(&fx)["version"], 2);
@@ -2782,7 +2782,7 @@ fn a_claimed_plan_that_reopened_shows_its_run_or_its_lack_of_one() {
     set_finish(&fx, &id, "owed", Some(7));
     let url = "https://github.com/org/repo/pull/1";
     fx.set(&id, "a", "pr_open", None, Some(url));
-    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true});
+    let owed = json!({"kind": "owed", "claimed_at": 7, "unrun": true, "checking": false});
     assert_eq!(plan_of(&fx, &id)["finished"], false);
     assert_eq!(finish_of(&fx, &id), owed);
     assert!(fx.ok(&["queue"]).contains(&suffix(&id)));
@@ -2800,10 +2800,29 @@ fn a_claimed_plan_that_reopened_shows_its_run_or_its_lack_of_one() {
     let rec = acceptance_record(&id, done_review(), gate);
     std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
     assert_eq!(plan_of(&fx, &id)["acceptance"]["state"], "done");
-    let after = json!({"kind": "owed", "claimed_at": 7, "unrun": false});
+    let after = json!({"kind": "owed", "claimed_at": 7, "unrun": false, "checking": false});
     assert_eq!(finish_of(&fx, &id), after);
     let text = fx.ok(&["queue"]);
     assert!(text.contains("acceptance: 1 met, 1 partly, 1 missing; gate passed\n"));
+}
+
+#[test]
+fn a_finish_being_checked_is_shown_only_without_a_record() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    set_finish(&fx, &id, "owed", Some(7));
+    let lock = std::fs::File::create(dir.join("acceptance.lock")).unwrap();
+    lock.lock().unwrap();
+    // The lock is held and no record is stored.
+    assert_eq!(finish_of(&fx, &id)["checking"], true);
+    // A record stored by a rerun by hand while the lock is held.
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let rec = acceptance_record(&id, done_review(), gate);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert_eq!(finish_of(&fx, &id)["checking"], false);
+    // A stored record with the lock free.
+    drop(lock);
+    assert_eq!(finish_of(&fx, &id)["checking"], false);
 }
 
 fn file_gate(fx: &Fx, plan: &str, title: &str) -> i64 {

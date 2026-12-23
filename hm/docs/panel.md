@@ -291,8 +291,8 @@ P15. Actions that change what will happen open a dialog that shows exactly
      line `  <id>  <text>` and under it `    tasks: a, b` or
      `    already: <reason>`, then an empty line; these lines come after
      the forecast lines and before `Tasks:`, outside the `Context (not part
-     of what you approve):` block. The panel has no test for them; check
-     the dialog by hand.
+     of what you approve):` block. `tests/herdr.rs` checks
+     the lines and their place in `main.js`.
 
      The Reword dialog shows the stalled attempt and the text of the task
      before, above the text after, as `--preview` reports them. The

@@ -145,6 +145,9 @@ pub struct QueuedPlan {
     /// The finish is claimed and the acceptance has no run: the plan folder
     /// exists, there is no record, and the lock is free or absent.
     pub unrun: bool,
+    /// The finish is owed, not unrun, and the goal is being checked: the plan
+    /// folder exists, the lock could be probed and no record is stored.
+    pub checking: bool,
 }
 
 /// The acceptance of a finished plan, or of one whose finish is claimed, and the stored folder that holds it.
@@ -1698,10 +1701,22 @@ fn plans(
             };
             (acceptance, claimed && unrun)
         };
+        let checking = !unrun && finish.as_ref().is_some_and(|f| f.kind == "owed") && {
+            let dir = common.join("hm").join("plans").join(&id);
+            // The record is checked by itself: a rerun by hand holds the lock
+            // while it stores one.
+            dir.is_dir()
+                && crate::acceptance::running(&dir).is_ok()
+                && matches!(
+                    std::fs::symlink_metadata(dir.join("acceptance.json")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+        };
         out.push(QueuedPlan {
             acceptance,
             finish,
             unrun,
+            checking,
             review,
             review_dir,
             actions: if approve { vec!["approve"] } else { Vec::new() },
@@ -1801,6 +1816,7 @@ pub fn to_json(q: &Queue) -> Value {
                 "kind": f.kind,
                 "claimed_at": f.claimed_at,
                 "unrun": p.unrun,
+                "checking": p.checking,
             })),
         })).collect::<Vec<_>>(),
     })

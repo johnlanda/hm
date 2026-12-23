@@ -174,11 +174,12 @@ function reviewText(r) {
 // empty when there is none.
 function acceptanceText(a) {
   if (a == null) return "";
-  if (a.state === "running") return "acceptance running";
-  if (a.state === "did not run") return "acceptance did not run";
+  const word = a.stale === true ? "acceptance (of an earlier revision)" : "acceptance";
+  if (a.state === "running") return `${word} running`;
+  if (a.state === "did not run") return `${word} did not run`;
   if (a.state !== "done") return "";
   const gate = { passed: "gate passed", failed: "gate failed", "did not run": "gate did not run" }[a.gate?.state] ?? "";
-  return `acceptance: ${a.met} met, ${a.partly} partly, ${a.missing} missing${gate ? `; ${gate}` : ""}`;
+  return `${word}: ${a.met} met, ${a.partly} partly, ${a.missing} missing${gate ? `; ${gate}` : ""}`;
 }
 
 // The lines of the acceptance dialog, from the acceptance object as given.
@@ -411,12 +412,16 @@ export default class Hm extends View {
     if (plan.finished) {
       const count = (s) => plan.tasks.filter((k) => k.state === s).length;
       const a = plan.acceptance;
-      const acc = acceptanceText(a);
+      const acc = plan.finish?.checking ? "tasks finished, checking goal"
+        : plan.finish?.unrun ? `acceptance claimed, not run; run \`hm plan acceptance ${plan.id}\``
+        : acceptanceText(a);
+      const gaps = (this.data.needs_you ?? []).find((n) => n.kind === "acceptance_gaps" && n.plan === plan.id);
       return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
         .child(div().child(plan.id))
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(status))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`))
         .when(!!acc, (el) => el.child(div().child(acc)))
+        .when(!!gaps, (el) => el.child(div().text_color(t.blocked).child(gaps.text)))
         .when(a != null, (el) => el.child(this.button(t, `acceptance-${plan.id}`, "Acceptance…", () => this.dialogFor("acceptance", { plan: plan.id, acceptance: a }, [680, 520]))))
         .when(typeof a?.dir === "string", (el) => el.child(this.button(t, `acceptance-peek-${plan.id}`, "Peek", () => openPane(`peek: acceptance of ${plan.id}`, terminalPane(this.folder), peekArgv(a.dir)))));
     }

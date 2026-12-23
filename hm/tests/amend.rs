@@ -105,6 +105,7 @@ impl Fx {
         let fx = Fx { root, repo };
         let file = fx.root.0.join("plan.yaml");
         std::fs::write(&file, plan).unwrap();
+        std::fs::write(fx.root.0.join("goal.md"), "The goal.\n").unwrap();
         assert_eq!(fx.ok(&["plan", "import", file.to_str().unwrap()]), "p1\n");
         fx.ok(&["plan", "approve", "p1"]);
         fx
@@ -1939,10 +1940,13 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
     {
         // Make the database as an older build left it.
         let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE approvals DROP COLUMN acceptance")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE approvals DROP COLUMN acceptance;
+             ALTER TABLE approvals DROP COLUMN criteria;",
+        )
+        .unwrap();
     }
-    type Shape = (Vec<String>, Vec<(i64, String, Option<i64>)>);
+    type Shape = (Vec<String>, Vec<(i64, String, Option<i64>, Option<String>)>);
     let shape = |c: &rusqlite::Connection| -> Shape {
         let mut q = c
             .prepare("SELECT name FROM pragma_table_info('approvals')")
@@ -1953,10 +1957,10 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
             .map(Result::unwrap)
             .collect();
         let mut q = c
-            .prepare("SELECT id, plan_hash, acceptance FROM approvals ORDER BY id")
+            .prepare("SELECT id, plan_hash, acceptance, criteria FROM approvals ORDER BY id")
             .unwrap();
         let rows = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -1965,7 +1969,9 @@ fn opening_a_database_made_before_the_column_adds_it_once() {
     let first = shape(&approval::open(&fx.repo).unwrap());
     assert_eq!(first.0.iter().filter(|n| *n == "acceptance").count(), 1);
     assert_eq!(first.1.len(), 1);
+    assert_eq!(first.0.iter().filter(|n| *n == "criteria").count(), 1);
     assert_eq!(first.1[0].2, None);
+    assert_eq!(first.1[0].3, None);
     let second = shape(&approval::open(&fx.repo).unwrap());
     assert_eq!(second, first);
 }
@@ -1991,4 +1997,82 @@ fn an_amendment_approval_stores_the_acceptance_setting_too() {
     reworded(&fx);
     aa::approve(&fx.repo, "p1", "a", &none()).unwrap();
     assert_eq!(acceptances(&fx), [Some(1), Some(0), Some(0)]);
+}
+
+// ---- criteria are fixed at approval ----
+
+const CRITERIA_PLAN: &str = "version: 1\ngoal: goal.md\ncriteria:\n  - id: C1\n    text: First\n    \
+                             tasks: [a]\ntasks:\n  - key: a\n    title: Title of a\n    why: w\n    \
+                             change: [c]\n    limits: [l]\n    done_when: [d]\n    paths: [pa]\n";
+
+const DIFFER: &str = "the criteria of p1 differ from the approved ones; a different set of \
+                      criteria needs a new plan; nothing was changed";
+
+fn approval_rows(fx: &Fx) -> i64 {
+    fx.db()
+        .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn criteria_are_recorded_and_a_second_approval_must_match() {
+    let fx = Fx::with_plan(CRITERIA_PLAN);
+    let plan = hm::plan::load_stored("p1", &fx.repo).unwrap();
+    let json = hm::plan::criteria_json(&plan).unwrap();
+    assert_eq!(
+        approval::approved_criteria(&fx.db(), "p1").unwrap(),
+        Some(json)
+    );
+    approval::approve(&fx.repo, "p1").unwrap();
+    assert_eq!(approval_rows(&fx), 2);
+
+    common::write_editable(
+        plan_dir(&fx).join("plan.yaml"),
+        CRITERIA_PLAN.replace("First", "Changed"),
+    );
+    let e = approval::approve(&fx.repo, "p1").unwrap_err();
+    assert_eq!(e.to_string(), DIFFER);
+    assert_eq!(approval_rows(&fx), 2);
+    let e = approval::preview(&fx.repo, "p1").unwrap_err();
+    assert_eq!(e.to_string(), DIFFER);
+}
+
+#[test]
+fn an_edited_proposal_with_other_criteria_is_refused() {
+    let fx = Fx::with_plan(CRITERIA_PLAN);
+    let s = stall(&fx);
+    let edited = CRITERIA_PLAN
+        .replace("Title of a", "Better title")
+        .replace("First", "Changed");
+    put_record(
+        &fx,
+        &s,
+        amend::Outcome::Reworded {
+            amended_plan: edited,
+        },
+    );
+    let before = snap(&fx);
+    let n = approval_rows(&fx);
+    let e = aa::approve_resolved(&fx.repo, &s, &none()).unwrap_err();
+    assert_eq!(e.to_string(), DIFFER);
+    assert_eq!(approval_rows(&fx), n);
+    assert_eq!(snap(&fx), before);
+}
+
+#[test]
+fn an_amendment_keeps_the_criteria() {
+    let with = amend::answer(CRITERIA_PLAN.as_bytes(), "a", REWORD, 8).unwrap();
+    let amend::Answer::Amended(bytes) = with else {
+        panic!("{with:?}")
+    };
+    let old = hm::plan::parse(CRITERIA_PLAN.as_bytes(), "p", 8).unwrap();
+    let new = hm::plan::parse(&bytes, "p", 8).unwrap();
+    assert!(hm::plan::criteria_json(&old).is_some());
+    assert_eq!(hm::plan::criteria_json(&new), hm::plan::criteria_json(&old));
+
+    let amend::Answer::Amended(bytes) = amend::answer(PLAN.as_bytes(), "a", REWORD, 8).unwrap()
+    else {
+        panic!("not amended")
+    };
+    assert!(!String::from_utf8(bytes).unwrap().contains("criteria"));
 }

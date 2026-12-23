@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::plan::{self, Task};
+use crate::plan::{self, Criterion, Task};
 
 /// What `answer` decides.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +43,8 @@ struct PlanFile<'a> {
     planned_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    criteria: Option<&'a [Criterion]>,
     tasks: &'a [Task],
 }
 
@@ -114,8 +116,8 @@ fn reject(reason: impl AsRef<str>) -> Answer {
 /// is parsed; in the task with `key` the title, why, change, limits,
 /// done_when and paths are replaced with the answer's, and key, needs and
 /// backlog are kept. The plan is then written anew with
-/// `serde_yaml_ng::to_string`: `version`, `planned_at` and `goal` (each of
-/// the last two only when the stored plan has it) and all tasks in their
+/// `serde_yaml_ng::to_string`: `version`, `planned_at`, `goal` and `criteria`
+/// (each of the last three only when the stored plan has it) and all tasks in their
 /// stored order. Comments, quoting and layout of the stored file are not
 /// kept; every value is, so `plan::task_hash` of every other task is
 /// unchanged. `plan::parse` then checks the new bytes.
@@ -194,6 +196,7 @@ pub fn answer(plan_bytes: &[u8], key: &str, text: &str, max_tasks: i64) -> Resul
         version: stored.version,
         planned_at: stored.planned_at.as_deref(),
         goal: stored.goal.as_deref(),
+        criteria: stored.criteria.as_deref(),
         tasks: &stored.tasks,
     };
     let bytes = serde_yaml_ng::to_string(&file)?.into_bytes();

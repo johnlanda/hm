@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     config_hash TEXT NOT NULL,
     destination TEXT NOT NULL,
     approved_at INTEGER NOT NULL,
-    acceptance  INTEGER
+    acceptance  INTEGER,
+    criteria    TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_by_plan ON approvals (plan_id, id);
 ";
@@ -142,25 +143,61 @@ pub fn open(repo: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Add `approvals.acceptance` to a database made before it existed. Rows
-/// already there keep NULL.
+/// Add `approvals.acceptance` and `approvals.criteria` to a database made
+/// before they existed. Rows already there keep NULL.
 fn migrate(conn: &mut Connection) -> Result<()> {
-    fn has(conn: &Connection) -> Result<bool> {
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('approvals') WHERE name = 'acceptance'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-    if !has(conn)? {
-        // Looked at again under the write lock: another process may have
-        // added the column since.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has(&tx)? {
-            tx.execute_batch("ALTER TABLE approvals ADD COLUMN acceptance INTEGER")?;
+    for (column, kind) in [("acceptance", "INTEGER"), ("criteria", "TEXT")] {
+        if !has_column(conn, column)? {
+            // Looked at again under the write lock: another process may have
+            // added the column since.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !has_column(&tx, column)? {
+                tx.execute_batch(&format!("ALTER TABLE approvals ADD COLUMN {column} {kind}"))?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, column: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('approvals') WHERE name = ?1",
+        params![column],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// The criteria (as `plan::criteria_json` writes them) recorded with the
+/// newest approval of plan `id`. None when there is no approval, the value is
+/// NULL, or the table has no `criteria` column (a read-only connection is not
+/// migrated).
+pub fn approved_criteria(conn: &Connection, id: &str) -> Result<Option<String>> {
+    if !has_column(conn, "criteria")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT criteria FROM approvals WHERE plan_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Refuse when plan `id` has an approval whose criteria differ from `now`.
+pub(crate) fn check_criteria(conn: &Connection, id: &str, now: Option<&str>) -> Result<()> {
+    let approved: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM approvals WHERE plan_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if approved > 0 && approved_criteria(conn, id)?.as_deref() != now {
+        bail!(
+            "the criteria of {id} differ from the approved ones; a different set of criteria needs a new plan; nothing was changed"
+        );
     }
     Ok(())
 }
@@ -222,6 +259,9 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     let db = db_path(repo)?;
     if db.is_file() {
         let conn = crate::queue::open_run_db(&db)?;
+        if work::has_table(&conn, "approvals")? {
+            check_criteria(&conn, id, plan::criteria_json(&loaded).as_deref())?;
+        }
         if work::has_table(&conn, "attempts")? {
             work::check_attempts_unchanged(&conn, id, &loaded)?;
         }
@@ -389,30 +429,34 @@ pub(crate) fn insert(
     acceptance: bool,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let criteria = plan::criteria_json(loaded);
+    check_criteria(&tx, &approval.plan_id, criteria.as_deref())?;
     work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;
-    insert_row(&tx, approval, acceptance)?;
+    insert_row(&tx, approval, acceptance, criteria.as_deref())?;
     work::raise_wake(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
 /// Record `approval`; `acceptance` is `work.acceptance` of the configuration
-/// whose hash it carries.
+/// whose hash it carries and `criteria` the plan's `plan::criteria_json`.
 pub(crate) fn insert_row(
     conn: &Connection,
     approval: &mut Approval,
     acceptance: bool,
+    criteria: Option<&str>,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at, acceptance)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at, acceptance, criteria)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             approval.plan_id,
             approval.plan_hash,
             approval.config_hash,
             serde_json::to_string(&approval.destination)?,
             approval.approved_at,
-            acceptance
+            acceptance,
+            criteria
         ],
     )?;
     approval.id = conn.last_insert_rowid();
@@ -524,17 +568,43 @@ mod acceptance_column_tests {
             },
             approved_at: 1,
         };
-        insert_row(&c, &mut a, false).unwrap();
-        insert_row(&c, &mut a, true).unwrap();
+        insert_row(&c, &mut a, false, None).unwrap();
+        insert_row(&c, &mut a, true, Some("[1]")).unwrap();
         let mut q = c
-            .prepare("SELECT acceptance FROM approvals ORDER BY id")
+            .prepare("SELECT acceptance, criteria FROM approvals ORDER BY id")
             .unwrap();
-        let got: Vec<Option<i64>> = q
-            .query_map([], |r| r.get(0))
+        let got: Vec<(Option<i64>, Option<String>)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(got, [Some(0), Some(1)]);
+        assert_eq!(got, [(Some(0), None), (Some(1), Some("[1]".to_string()))]);
+        assert_eq!(approved_criteria(&c, "p").unwrap().as_deref(), Some("[1]"));
+        assert_eq!(approved_criteria(&c, "other").unwrap(), None);
+    }
+
+    #[test]
+    fn an_old_database_gains_the_column_and_reads_null() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+             plan_hash TEXT NOT NULL, config_hash TEXT NOT NULL, destination TEXT NOT NULL,
+             approved_at INTEGER NOT NULL);
+             INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
+             VALUES ('p', 'h', 'c', '{}', 1);",
+        )
+        .unwrap();
+        assert_eq!(approved_criteria(&c, "p").unwrap(), None);
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let old: Option<String> = c
+            .query_row("SELECT criteria FROM approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, None);
+        assert_eq!(approved_criteria(&c, "p").unwrap(), None);
+        assert!(check_criteria(&c, "p", None).is_ok());
+        assert!(check_criteria(&c, "p", Some("[]")).is_err());
+        assert!(check_criteria(&c, "unknown", Some("[]")).is_ok());
     }
 }
 

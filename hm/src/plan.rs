@@ -272,7 +272,8 @@ fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usiz
     if plan.goal.is_none() {
         bail!("criteria need a goal");
     }
-    for (i, c) in list.iter().enumerate() {
+    // Each rule is checked across the whole list before the next rule.
+    for c in list {
         let id = &c.id;
         let digits = id.strip_prefix('C').unwrap_or("");
         let ok = !digits.is_empty()
@@ -281,36 +282,47 @@ fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usiz
         if !ok {
             bail!("criterion {id}: id must be C followed by a number without a leading zero");
         }
-        if list[..i].iter().any(|o| o.id == *id) {
-            bail!("criterion {id}: id is listed twice");
+    }
+    for (i, c) in list.iter().enumerate() {
+        if list[..i].iter().any(|o| o.id == c.id) {
+            bail!("criterion {}: id is listed twice", c.id);
         }
+    }
+    for c in list {
         if bad_line(&c.text) {
-            bail!("criterion {id}: text must be one non-blank line of at most 200 bytes");
+            bail!(
+                "criterion {}: text must be one non-blank line of at most 200 bytes",
+                c.id
+            );
         }
-        match (&c.tasks, &c.already) {
-            (Some(_), Some(_)) | (None, None) => {
-                bail!("criterion {id}: give exactly one of tasks and already")
+    }
+    for c in list {
+        if c.tasks.is_some() == c.already.is_some() {
+            bail!("criterion {}: give exactly one of tasks and already", c.id);
+        }
+    }
+    for c in list {
+        let (id, Some(tasks)) = (&c.id, &c.tasks) else {
+            continue;
+        };
+        if tasks.is_empty() {
+            bail!("criterion {id}: tasks must not be empty");
+        }
+        for (j, k) in tasks.iter().enumerate() {
+            if !index.contains_key(k.as_str()) {
+                bail!("criterion {id}: tasks: {k:?} is not a task in the plan");
             }
-            (Some(tasks), None) => {
-                if tasks.is_empty() {
-                    bail!("criterion {id}: tasks must not be empty");
-                }
-                for (j, k) in tasks.iter().enumerate() {
-                    if !index.contains_key(k.as_str()) {
-                        bail!("criterion {id}: tasks: {k:?} is not a task in the plan");
-                    }
-                    if tasks[..j].contains(k) {
-                        bail!("criterion {id}: tasks: {k:?} is listed twice");
-                    }
-                }
+            if tasks[..j].contains(k) {
+                bail!("criterion {id}: tasks: {k:?} is listed twice");
             }
-            (None, Some(a)) => {
-                if bad_line(a) {
-                    bail!(
-                        "criterion {id}: already must be one non-blank line of at most 200 bytes"
-                    );
-                }
-            }
+        }
+    }
+    for c in list {
+        if c.already.as_deref().is_some_and(bad_line) {
+            bail!(
+                "criterion {}: already must be one non-blank line of at most 200 bytes",
+                c.id
+            );
         }
     }
     Ok(())
@@ -788,6 +800,24 @@ tasks:
             assert!(e.contains("p.yaml") && e.contains(want), "{want}: {e}");
         }
         parse(one("    already: x\n").as_bytes(), "p", 8).unwrap();
+    }
+
+    #[test]
+    fn criteria_rules_apply_across_the_list_in_order() {
+        // C1 has blank text, C2 has a bad id: the id rule comes first.
+        let bad_id =
+            "  - id: C1\n    text: ' '\n    already: x\n  - id: c2\n    text: T\n    already: x\n";
+        let e = err(&with_criteria(bad_id));
+        assert!(e.contains("criterion c2"), "{e}");
+        // C1 has neither field, C2 has blank text: the text rule comes first.
+        let text = "  - id: C1\n    text: T\n  - id: C2\n    text: ' '\n    already: x\n";
+        let e = err(&with_criteria(text));
+        assert!(e.contains("criterion C2") && e.contains("text"), "{e}");
+        // C1 has a blank `already`, C2 has `tasks: []`: the tasks rule comes first.
+        let tasks =
+            "  - id: C1\n    text: T\n    already: ' '\n  - id: C2\n    text: T\n    tasks: []\n";
+        let e = err(&with_criteria(tasks));
+        assert!(e.contains("criterion C2") && e.contains("tasks"), "{e}");
     }
 
     #[test]

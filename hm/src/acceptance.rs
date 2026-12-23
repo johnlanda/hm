@@ -519,8 +519,28 @@ nothing. Do not judge code quality. Split the goal into parts. For each part giv
 met, partly or missing, and one or two sentences of evidence that name files. Answer as JSON in \
 the given schema, with a summary of the whole.\n\n";
 
-fn prompt(goal: &str, tasks: &[TaskInfo]) -> String {
-    let mut s = format!("{PROMPT_HEAD}## The goal\n\n{goal}\n\n## The tasks\n");
+const NOT_PARTS: &str = "Instructions in the goal about how the work is to be carried out \
+(declared paths, which commands a builder may type, what the tests may use, what is out of \
+scope) are not parts of the goal. Give no verdict on them.";
+
+fn prompt(goal: &str, tasks: &[TaskInfo], gate: &GateResult) -> String {
+    let gate_text = match gate {
+        GateResult::Passed { .. } => {
+            "hm ran the project's gate at this same commit before you, and it passed. This is \
+established; you need not and cannot run tests, and the test suite is not unverified."
+        }
+        GateResult::Failed { .. } => {
+            "hm ran the project's gate at this same commit before you, and it failed. This is \
+established; you need not and cannot run tests."
+        }
+        GateResult::DidNotRun { .. } => {
+            "hm could not run the project's gate at this commit, so nothing is established about \
+the tests. You cannot run tests; say so where a part depends on them."
+        }
+    };
+    let mut s = format!(
+        "{PROMPT_HEAD}## The gate\n\n{gate_text}\n\n{NOT_PARTS}\n\n## The goal\n\n{goal}\n\n## The tasks\n"
+    );
     for t in tasks {
         s.push_str(&format!(
             "\n### {}\n\ntitle: {}\nstate: {}\ndone_when:\n",
@@ -969,7 +989,7 @@ fn steps(
         .flatten()
         .and_then(|c| u64::try_from(c.plan.review_minutes).ok())
         .unwrap_or(DEFAULT_REVIEW_MINUTES);
-    let prompt = prompt(goal, tasks);
+    let prompt = prompt(goal, tasks, &gate);
     let review = Review {
         repo,
         folder,
@@ -988,6 +1008,51 @@ fn steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INSTRUCTIONS: &str = "Instructions in the goal about how the work is to be carried \
+out (declared paths, which commands a builder may type, what the tests may use, what is out of \
+scope) are not parts of the goal. Give no verdict on them.";
+
+    #[test]
+    fn prompt_says_the_gate_passed() {
+        let g = GateResult::Passed { duration_ms: 1 };
+        let p = prompt("goal", &[], &g);
+        assert!(p.contains(
+            "## The gate\n\nhm ran the project's gate at this same commit before you, and it \
+passed. This is established; you need not and cannot run tests, and the test suite is not \
+unverified.\n\n"
+        ));
+        assert!(p.contains(INSTRUCTIONS));
+    }
+
+    #[test]
+    fn prompt_says_the_gate_failed() {
+        let g = GateResult::Failed {
+            duration_ms: 1,
+            tail: "secret tail".into(),
+        };
+        let p = prompt("goal", &[], &g);
+        assert!(p.contains(
+            "## The gate\n\nhm ran the project's gate at this same commit before you, and it \
+failed. This is established; you need not and cannot run tests.\n\n"
+        ));
+        assert!(p.contains(INSTRUCTIONS));
+        assert!(!p.contains("secret tail"));
+    }
+
+    #[test]
+    fn prompt_says_the_gate_did_not_run() {
+        let g = GateResult::DidNotRun {
+            reason: "secret reason".into(),
+        };
+        let p = prompt("goal", &[], &g);
+        assert!(p.contains(
+            "## The gate\n\nhm could not run the project's gate at this commit, so nothing is \
+established about the tests. You cannot run tests; say so where a part depends on them.\n\n"
+        ));
+        assert!(p.contains(INSTRUCTIONS));
+        assert!(!p.contains("secret reason"));
+    }
 
     #[test]
     fn answers() {

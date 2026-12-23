@@ -48,6 +48,9 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
+    /// The id of the approved criterion this part judges, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub part: String,
     pub verdict: Verdict,
     pub evidence: String,
@@ -57,7 +60,13 @@ pub struct Part {
 #[serde(tag = "state")]
 pub enum ReviewResult {
     #[serde(rename = "done")]
-    Done { summary: String, parts: Vec<Part> },
+    Done {
+        summary: String,
+        parts: Vec<Part>,
+        /// What the goal asks for that no criterion covers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        observations: Vec<String>,
+    },
     #[serde(rename = "did not run")]
     DidNotRun { reason: String },
 }
@@ -112,7 +121,11 @@ pub fn describe(r: &Record) -> String {
         ReviewResult::DidNotRun { reason } => {
             s.push_str(&format!("review: did not run: {}\n", one_line(reason)));
         }
-        ReviewResult::Done { parts, .. } => {
+        ReviewResult::Done {
+            parts,
+            observations,
+            ..
+        } => {
             let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
             s.push_str(&format!(
                 "review: {} met, {} partly, {} missing\n",
@@ -126,7 +139,13 @@ pub fn describe(r: &Record) -> String {
                     Verdict::Partly => "partly",
                     Verdict::Missing => "missing",
                 };
-                s.push_str(&format!("{word}  {}\n", one_line(&p.part)));
+                match &p.id {
+                    Some(id) => s.push_str(&format!("{word}  {id} {}\n", one_line(&p.part))),
+                    None => s.push_str(&format!("{word}  {}\n", one_line(&p.part))),
+                }
+            }
+            for o in observations {
+                s.push_str(&format!("observation  {}\n", one_line(o)));
             }
         }
     }
@@ -203,12 +222,109 @@ pub fn check_answer(text: &str) -> Result<(String, Vec<Part>), String> {
             }
         };
         parts.push(Part {
+            id: None,
             part: text("part")?,
             verdict,
             evidence: text("evidence")?,
         });
     }
     Ok((summary, parts))
+}
+
+/// The schema of the answer when the plan has criteria. It does not list ids.
+pub fn criteria_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["summary","criteria","observations"],"properties":{"summary":{"type":"string"},"criteria":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","verdict","evidence"],"properties":{"id":{"type":"string"},"verdict":{"type":"string","enum":["met","partly","missing"]},"evidence":{"type":"string"}}}},"observations":{"type":"array","items":{"type":"string"}}}})
+}
+
+/// Check an answer given for `criteria`: one verdict per criterion, by id.
+/// The parts come back in plan order, with the plan's texts. The error is a
+/// one-line reason.
+#[allow(clippy::type_complexity)]
+pub fn check_criteria_answer(
+    text: &str,
+    criteria: &[plan::Criterion],
+) -> Result<(String, Vec<Part>, Vec<String>), String> {
+    let Strict(v) = serde_json::from_str(text)
+        .map_err(|e| format!("not JSON: {}", one_line(&e.to_string())))?;
+    let obj = v.as_object().ok_or("the answer is not an object")?;
+    if obj.len() != 3
+        || ["summary", "criteria", "observations"]
+            .iter()
+            .any(|k| !obj.contains_key(*k))
+    {
+        return Err("the answer must have exactly summary, criteria and observations".into());
+    }
+    let summary = match obj["summary"].as_str() {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => return Err("the summary is not a non-empty string".into()),
+    };
+    let list = obj["criteria"].as_array().ok_or("criteria is not a list")?;
+    let mut found: Vec<(&str, Verdict, String)> = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        let n = i + 1;
+        let o = item
+            .as_object()
+            .ok_or_else(|| format!("criterion item {n} is not an object"))?;
+        if o.len() != 3
+            || ["id", "verdict", "evidence"]
+                .iter()
+                .any(|k| !o.contains_key(*k))
+        {
+            return Err(format!(
+                "criterion item {n} must have exactly id, verdict and evidence"
+            ));
+        }
+        let id = o["id"]
+            .as_str()
+            .ok_or_else(|| format!("criterion item {n} has no id"))?;
+        if !criteria.iter().any(|c| c.id == id) {
+            return Err(format!(
+                "criterion item {n} has an unknown id: {}",
+                one_line(id)
+            ));
+        }
+        if found.iter().any(|(f, _, _)| *f == id) {
+            return Err(format!("the id {id} is given more than once"));
+        }
+        let verdict = match o["verdict"].as_str() {
+            Some("met") => Verdict::Met,
+            Some("partly") => Verdict::Partly,
+            Some("missing") => Verdict::Missing,
+            _ => {
+                return Err(format!(
+                    "{id} has a verdict that is not met, partly or missing"
+                ));
+            }
+        };
+        let evidence = match o["evidence"].as_str() {
+            Some(e) if !e.trim().is_empty() => e.to_string(),
+            _ => return Err(format!("{id} has no evidence")),
+        };
+        found.push((id, verdict, evidence));
+    }
+    let mut parts = Vec::new();
+    for c in criteria {
+        let Some((_, verdict, evidence)) = found.iter().find(|(f, _, _)| *f == c.id) else {
+            return Err(format!("{} has no verdict", c.id));
+        };
+        parts.push(Part {
+            id: Some(c.id.clone()),
+            part: c.text.clone(),
+            verdict: *verdict,
+            evidence: evidence.clone(),
+        });
+    }
+    let list = obj["observations"]
+        .as_array()
+        .ok_or("observations is not a list")?;
+    let mut observations = Vec::new();
+    for (i, o) in list.iter().enumerate() {
+        match o.as_str() {
+            Some(t) if !t.trim().is_empty() => observations.push(t.to_string()),
+            _ => return Err(format!("observation {} is not a non-empty string", i + 1)),
+        }
+    }
+    Ok((summary, parts, observations))
 }
 
 /// The exclusive lock a running acceptance holds. The file is never deleted.
@@ -342,6 +458,10 @@ struct Snapshot {
     /// The newest attempt's configuration text and approval row.
     newest: Result<(String, i64)>,
     approvals: Option<Connection>,
+    /// The criteria of the plan file.
+    criteria: Vec<plan::Criterion>,
+    /// Whether the plan file's criteria differ from the approved ones.
+    criteria_differ: bool,
 }
 
 fn snapshot(repo: &Path, id: &str, plan: &Plan) -> Result<Snapshot> {
@@ -402,6 +522,8 @@ fn snapshot(repo: &Path, id: &str, plan: &Plan) -> Result<Snapshot> {
         tasks,
         newest,
         approvals: Some(conn),
+        criteria: Vec::new(),
+        criteria_differ: false,
     })
 }
 
@@ -530,7 +652,16 @@ const NOT_PARTS: &str = "Instructions in the goal about how the work is to be ca
 (declared paths, which commands a builder may type, what the tests may use, what is out of \
 scope) are not parts of the goal. Give no verdict on them.";
 
-fn prompt(goal: &str, tasks: &[TaskInfo], gate: &GateResult) -> String {
+const CRITERIA_ASK: &str = "The criteria below were approved with the plan. Give for each ID \
+one verdict, met, partly or missing, with one or two sentences of evidence that name files. List \
+in `observations` anything the goal asks for that no criterion covers, with no verdict.";
+
+fn prompt(
+    goal: &str,
+    tasks: &[TaskInfo],
+    gate: &GateResult,
+    criteria: &[plan::Criterion],
+) -> String {
     let gate_text = match gate {
         GateResult::Passed { .. } => {
             "hm ran the project's gate at this same commit before you, and it passed. This is \
@@ -545,8 +676,17 @@ established; you need not and cannot run tests."
 the tests. You cannot run tests; say so where a part depends on them."
         }
     };
+    let head = if criteria.is_empty() {
+        PROMPT_HEAD.to_string()
+    } else {
+        PROMPT_HEAD.replace(
+            "Split the goal into parts. For each part give a verdict, \
+met, partly or missing, and one or two sentences of evidence that name files.",
+            CRITERIA_ASK,
+        )
+    };
     let mut s = format!(
-        "{PROMPT_HEAD}## The gate\n\n{gate_text}\n\n{NOT_PARTS}\n\n## The goal\n\n{goal}\n\n## The tasks\n"
+        "{head}## The gate\n\n{gate_text}\n\n{NOT_PARTS}\n\n## The goal\n\n{goal}\n\n## The tasks\n"
     );
     for t in tasks {
         s.push_str(&format!(
@@ -565,6 +705,12 @@ the tests. You cannot run tests; say so where a part depends on them."
             }
         }
     }
+    if !criteria.is_empty() {
+        s.push_str("\n## The criteria\n\n");
+        for c in criteria {
+            s.push_str(&format!("- {}: {}\n", c.id, one_line(&c.text)));
+        }
+    }
     s
 }
 
@@ -579,6 +725,7 @@ struct Review<'a> {
     limit: Duration,
     events: Option<File>,
     plan_id: &'a str,
+    criteria: &'a [plan::Criterion],
 }
 
 impl Review<'_> {
@@ -598,15 +745,25 @@ impl Review<'_> {
             )),
         };
         match result {
-            Ok((summary, parts)) => ReviewResult::Done { summary, parts },
+            Ok((summary, parts, observations)) => ReviewResult::Done {
+                summary,
+                parts,
+                observations,
+            },
             Err(reason) => ReviewResult::DidNotRun { reason },
         }
     }
 
-    fn codex(mut self, worktree: &Path) -> Result<(String, Vec<Part>), String> {
+    #[allow(clippy::type_complexity)]
+    fn codex(mut self, worktree: &Path) -> Result<(String, Vec<Part>, Vec<String>), String> {
         let schema = self.folder.join("schema.json");
         let answer = self.folder.join("answer.json");
-        fs::write(&schema, answer_schema().to_string())
+        let schema_value = if self.criteria.is_empty() {
+            answer_schema()
+        } else {
+            criteria_schema()
+        };
+        fs::write(&schema, schema_value.to_string())
             .map_err(|e| format!("codex could not be started: {}: {e}", schema.display()))?;
         let mut cmd = Command::new("codex");
         if let Some(path) = self.path {
@@ -660,7 +817,12 @@ impl Review<'_> {
             ));
         }
         let text = fs::read_to_string(&answer).map_err(|e| format!("no answer file: {e}"))?;
-        check_answer(&text).map_err(|r| format!("the answer is invalid: {}", one_line(&r)))
+        let checked = if self.criteria.is_empty() {
+            check_answer(&text).map(|(s, p)| (s, p, Vec::new()))
+        } else {
+            check_criteria_answer(&text, self.criteria)
+        };
+        checked.map_err(|r| format!("the answer is invalid: {}", one_line(&r)))
     }
 }
 
@@ -699,12 +861,21 @@ fn check(
     let line = |e: anyhow::Error| one_line(&format!("{e:#}"));
     let file = plan_dir.join("plan.yaml");
     let bytes = fs::read(&file).map_err(|e| line(anyhow!("{}: {e}", file.display())))?;
-    let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX).map_err(line)?;
-    let snap = snapshot(repo, id, &plan).map_err(line)?;
+    let mut plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX).map_err(line)?;
+    let mut snap = snapshot(repo, id, &plan).map_err(line)?;
     let state = plan::goal_state(&plan, plan_dir);
     let key = crate::plan_review::key(&bytes, &state).ok();
     match state {
-        GoalState::Bytes(g) => Ok((snap, String::from_utf8_lossy(&g).into_owned(), key)),
+        GoalState::Bytes(g) => {
+            let now = plan::criteria_json(&plan);
+            let approved = match &snap.approvals {
+                Some(c) => approval::approved_criteria(c, id).map_err(line)?,
+                None => None,
+            };
+            snap.criteria_differ = (now.is_some() || approved.is_some()) && now != approved;
+            snap.criteria = plan.criteria.take().unwrap_or_default();
+            Ok((snap, String::from_utf8_lossy(&g).into_owned(), key))
+        }
         _ => Err(format!("the goal of {id} is not stored")),
     }
 }
@@ -865,7 +1036,7 @@ fn execute(
             match make_folder(&folder) {
                 Ok(()) => {
                     created = Some(folder.clone());
-                    steps(repo, id, path, &folder, &inputs, goal, &snap.tasks, events)
+                    steps(repo, id, path, &folder, &inputs, goal, &snap, events)
                 }
                 Err(e) => {
                     let reason = format!("{}: {e}", folder.display());
@@ -1005,7 +1176,7 @@ fn steps(
     folder: &Path,
     inputs: &Inputs,
     goal: &str,
-    tasks: &[TaskInfo],
+    snap: &Snapshot,
     events: Option<File>,
 ) -> (GateResult, ReviewResult) {
     let did_not = |e: String| {
@@ -1026,12 +1197,16 @@ fn steps(
     );
     remove_worktree(repo, &gate_dir);
 
+    if snap.criteria_differ {
+        let reason = "the criteria in plan.yaml differ from the approved ones".to_string();
+        return (gate, ReviewResult::DidNotRun { reason });
+    }
     let minutes = crate::config::load(repo)
         .ok()
         .flatten()
         .and_then(|c| u64::try_from(c.plan.review_minutes).ok())
         .unwrap_or(DEFAULT_REVIEW_MINUTES);
-    let prompt = prompt(goal, tasks, &gate);
+    let prompt = prompt(goal, &snap.tasks, &gate, &snap.criteria);
     let review = Review {
         repo,
         folder,
@@ -1042,6 +1217,7 @@ fn steps(
         limit: Duration::from_secs(minutes * 60),
         events,
         plan_id: id,
+        criteria: &snap.criteria,
     }
     .run();
     (gate, review)
@@ -1058,7 +1234,7 @@ scope) are not parts of the goal. Give no verdict on them.";
     #[test]
     fn prompt_says_the_gate_passed() {
         let g = GateResult::Passed { duration_ms: 1 };
-        let p = prompt("goal", &[], &g);
+        let p = prompt("goal", &[], &g, &[]);
         assert!(p.contains(
             "## The gate\n\nhm ran the project's gate at this same commit before you, and it \
 passed. This is established; you need not and cannot run tests, and the test suite is not \
@@ -1073,7 +1249,7 @@ unverified.\n\n"
             duration_ms: 1,
             tail: "secret tail".into(),
         };
-        let p = prompt("goal", &[], &g);
+        let p = prompt("goal", &[], &g, &[]);
         assert!(p.contains(
             "## The gate\n\nhm ran the project's gate at this same commit before you, and it \
 failed. This is established; you need not and cannot run tests.\n\n"
@@ -1087,7 +1263,7 @@ failed. This is established; you need not and cannot run tests.\n\n"
         let g = GateResult::DidNotRun {
             reason: "secret reason".into(),
         };
-        let p = prompt("goal", &[], &g);
+        let p = prompt("goal", &[], &g, &[]);
         assert!(p.contains(
             "## The gate\n\nhm could not run the project's gate at this commit, so nothing is \
 established about the tests. You cannot run tests; say so where a part depends on them.\n\n"
@@ -1117,6 +1293,130 @@ established about the tests. You cannot run tests; say so where a part depends o
         }
     }
 
+    fn crit(id: &str, text: &str) -> plan::Criterion {
+        plan::Criterion {
+            id: id.into(),
+            text: text.into(),
+            tasks: None,
+            already: Some("x".into()),
+        }
+    }
+
+    fn item(id: &str, evidence: &str) -> String {
+        format!(r#"{{"id":"{id}","verdict":"met","evidence":"{evidence}"}}"#)
+    }
+
+    #[test]
+    fn criteria_answers() {
+        let cs = [crit("C1", "adds b"), crit("C2", "adds c")];
+        let ans = |items: &str, obs: &str| {
+            format!(r#"{{"summary":"s","criteria":[{items}],"observations":[{obs}]}}"#)
+        };
+        let both = format!("{},{}", item("C2", "c.txt"), item("C1", "b.txt"));
+        let (s, parts, obs) = check_criteria_answer(&ans(&both, r#""docs too""#), &cs).unwrap();
+        assert_eq!(s, "s");
+        assert_eq!(obs, vec!["docs too".to_string()]);
+        let ids: Vec<_> = parts.iter().map(|p| p.id.as_deref().unwrap()).collect();
+        assert_eq!(ids, ["C1", "C2"]);
+        assert_eq!(parts[0].part, "adds b");
+        assert_eq!(parts[0].evidence, "b.txt");
+        let bad = [
+            ans(&item("C1", "e"), ""),
+            ans(
+                &format!(
+                    "{},{},{}",
+                    item("C1", "e"),
+                    item("C1", "e"),
+                    item("C2", "e")
+                ),
+                "",
+            ),
+            ans(
+                &format!(
+                    "{},{},{}",
+                    item("C1", "e"),
+                    item("C2", "e"),
+                    item("C9", "e")
+                ),
+                "",
+            ),
+            ans(&format!("{},{}", item("C1", " "), item("C2", "e")), ""),
+            ans(&both, r#""  ""#),
+            format!(r#"{{"summary":"s","criteria":[{both}],"observations":[],"x":1}}"#),
+        ];
+        for b in bad {
+            let e = check_criteria_answer(&b, &cs).unwrap_err();
+            assert!(!e.contains('\n') && !e.is_empty(), "{e}");
+        }
+        let e = check_criteria_answer(&ans(&item("C1", "e"), ""), &cs).unwrap_err();
+        assert!(e.contains("C2"), "{e}");
+    }
+
+    #[test]
+    fn an_older_record_still_reads() {
+        let old = r#"{"version":1,"plan":"p","commit":null,"branch":null,"started_at":1,"finished_at":2,"gate":{"state":"passed","duration_ms":1},"review":{"state":"done","summary":"s","parts":[{"part":"x","verdict":"met","evidence":"e"}]}}"#;
+        let r: Record = serde_json::from_str(old).unwrap();
+        let ReviewResult::Done {
+            parts,
+            observations,
+            ..
+        } = &r.review
+        else {
+            panic!()
+        };
+        assert!(parts[0].id.is_none() && observations.is_empty());
+        let back = serde_json::to_string(&r).unwrap();
+        assert!(!back.contains("observations") && !back.contains("\"id\""));
+    }
+
+    #[test]
+    fn describes_ids_and_observations() {
+        let r = Record {
+            version: 1,
+            plan: "p1".into(),
+            commit: None,
+            branch: None,
+            started_at: 1,
+            finished_at: 2,
+            gate: GateResult::Passed { duration_ms: 1 },
+            review: ReviewResult::Done {
+                summary: "s".into(),
+                parts: vec![Part {
+                    id: Some("C1".into()),
+                    part: "adds b".into(),
+                    verdict: Verdict::Partly,
+                    evidence: "e".into(),
+                }],
+                observations: vec!["a  note".into()],
+            },
+            filed: None,
+            plan_key: None,
+        };
+        assert_eq!(
+            describe(&r),
+            "gate: passed\nreview: 0 met, 1 partly, 0 missing\npartly  C1 adds b\nobservation  a note\n"
+        );
+    }
+
+    #[test]
+    fn the_criteria_prompt() {
+        let g = GateResult::Passed { duration_ms: 1 };
+        let p = prompt(
+            "goal",
+            &[],
+            &g,
+            &[crit("C1", "adds b"), crit("C2", "adds c")],
+        );
+        assert!(
+            p.contains("## The criteria\n\n- C1: adds b\n- C2: adds c\n"),
+            "{p}"
+        );
+        assert!(!p.contains("Split the goal into parts"));
+        assert!(p.contains("observations"));
+        let plain = prompt("goal", &[], &g, &[]);
+        assert!(plain.contains("Split the goal into parts") && !plain.contains("## The criteria"));
+    }
+
     #[test]
     fn describes_a_record() {
         let r = Record {
@@ -1133,16 +1433,19 @@ established about the tests. You cannot run tests; say so where a part depends o
                 summary: "s".into(),
                 parts: vec![
                     Part {
+                        id: None,
                         part: "x  y".into(),
                         verdict: Verdict::Met,
                         evidence: "e".into(),
                     },
                     Part {
+                        id: None,
                         part: "z".into(),
                         verdict: Verdict::Missing,
                         evidence: "e".into(),
                     },
                 ],
+                observations: Vec::new(),
             },
             filed: None,
             plan_key: None,

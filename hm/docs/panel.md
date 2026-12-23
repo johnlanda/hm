@@ -237,7 +237,9 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      acceptance object in its props. The dialog lists the `summary`, then
      each part as its verdict and name with its evidence below, then the
      gate: `passed` with its duration, `failed` with its duration and
-     `tail`, or `did not run` with its reason. For an acceptance that is
+     `tail`, or `did not run` with its reason. For a plan with criteria
+     the counts are of criteria (each part is a criterion); the
+     observations of the review are not counted. For an acceptance that is
      running it says so; for one that did not run it gives the reason,
      and draws the gate only when one is given. It has only a `Close`
      button and runs no command. When `acceptance.dir` is a string the

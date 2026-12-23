@@ -43,6 +43,15 @@ impl Fx {
     /// tasks `a` and `b` and a goal, approved, with the attempt of `a`
     /// approved and `a` merged and `b` in `b_state`.
     fn new(label: &str, b_state: &str, goal: bool) -> Fx {
+        Fx::build(label, b_state, goal, false)
+    }
+
+    /// As `new`, with the goal and two criteria, C1 and C2.
+    fn with_criteria(label: &str) -> Fx {
+        Fx::build(label, "merged", true, true)
+    }
+
+    fn build(label: &str, b_state: &str, goal: bool, criteria: bool) -> Fx {
         let root = TempDir::new(label);
         let repo = root.0.join("repo");
         let bare = root.0.join("remote.git");
@@ -97,6 +106,12 @@ impl Fx {
              - key: b\n    title: T b\n    why: w\n    change: [c]\n    \
              limits: [l]\n    done_when: [db]\n    paths: [q]\n",
         );
+        if criteria {
+            yaml.push_str(
+                "criteria:\n  - id: C1\n    text: adds b\n    tasks: [a]\n  \
+                 - id: C2\n    text: adds c\n    already: c.txt is there\n",
+            );
+        }
         let file = fx.root.0.join("plan.yaml");
         std::fs::write(&file, yaml).unwrap();
         assert_eq!(hm::plan::import(&file, &fx.repo).unwrap(), "p1");
@@ -243,7 +258,7 @@ fn passes_and_reviews_at_the_destination_commit() {
     fx.gate("git rev-parse HEAD > \"$(dirname \"$0\")/gate_head\"\npwd > \"$(dirname \"$0\")/gate_cwd\"\n");
     let r = fx.run().unwrap();
     assert!(matches!(r.gate, GateResult::Passed { .. }), "{r:?}");
-    let ReviewResult::Done { summary, parts } = &r.review else {
+    let ReviewResult::Done { summary, parts, .. } = &r.review else {
         panic!("{r:?}");
     };
     assert_eq!(summary, "all there");
@@ -298,6 +313,54 @@ fn passes_and_reviews_at_the_destination_commit() {
         )
         .unwrap();
     assert_eq!(n, 1);
+}
+
+#[test]
+fn a_plan_with_criteria_is_judged_by_id() {
+    let fx = Fx::with_criteria("crit");
+    std::fs::write(
+        fx.state().join("answer"),
+        r#"{"summary":"s","criteria":[{"id":"C2","verdict":"partly","evidence":"c.txt"},{"id":"C1","verdict":"met","evidence":"b.txt"}],"observations":["docs"]}"#,
+    )
+    .unwrap();
+    let r = fx.run().unwrap();
+    let ReviewResult::Done {
+        parts,
+        observations,
+        ..
+    } = &r.review
+    else {
+        panic!("{r:?}");
+    };
+    let ids: Vec<_> = parts.iter().map(|p| p.id.as_deref()).collect();
+    assert_eq!(ids, [Some("C1"), Some("C2")]);
+    assert_eq!(parts[1].verdict, Verdict::Partly);
+    assert_eq!(observations, &["docs".to_string()]);
+    let args = fx.read("args");
+    assert!(args.contains("- C1: adds b") && !args.contains("Split the goal into parts"));
+    let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
+    assert_eq!(v["review"]["parts"][0]["id"], "C1");
+    assert!(acceptance::describe(&r).contains("observation  docs\n"));
+}
+
+#[test]
+fn criteria_that_differ_from_the_approved_ones_stop_the_review() {
+    let fx = Fx::with_criteria("differ");
+    fx.codex("echo run >> \"$d/calls\"\ncat \"$d/answer\" > \"$out\"\n");
+    let conn = approval::open(&fx.repo).unwrap();
+    conn.execute("UPDATE approvals SET criteria = '[]'", [])
+        .unwrap();
+    drop(conn);
+    let r = fx.run().unwrap();
+    assert!(matches!(r.gate, GateResult::Passed { .. }), "{r:?}");
+    let ReviewResult::DidNotRun { reason } = &r.review else {
+        panic!("{r:?}");
+    };
+    assert_eq!(
+        reason,
+        "the criteria in plan.yaml differ from the approved ones"
+    );
+    assert!(!fx.state().join("calls").exists());
 }
 
 #[test]

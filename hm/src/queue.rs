@@ -1837,7 +1837,7 @@ fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
             ReviewResult::DidNotRun { reason } => {
                 json!({"state": "did not run", "reason": reason, "dir": dir, "gate": r.gate, "stale": stale})
             }
-            ReviewResult::Done { summary, parts } => {
+            ReviewResult::Done { summary, parts, .. } => {
                 let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
                 json!({
                     "state": "done",

@@ -123,6 +123,8 @@ impl Setup {
     }
 }
 
+const CRIT: &str = r#"[{"id":"C1","text":"Done","already":"true now"}]"#;
+
 fn task(key: &str, backlog: &str) -> String {
     format!(
         r#"{{"key":"{key}","title":"T {key}","why":"w","change":["c"],"limits":["l"],"done_when":["d"],"paths":["a/b.rs"],"backlog":[{backlog}]}}"#
@@ -138,8 +140,8 @@ fn reply(session: &str, structured: &str) -> String {
 
 #[test]
 fn a_locked_usage_database_does_not_stop_the_tries() {
-    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let bad = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("locked", &[&reply("s7", &bad), &reply("s7", &ok)]);
     let db = s.root.0.join("work.db");
     let lock = rusqlite::Connection::open(&db).unwrap();
@@ -151,8 +153,8 @@ fn a_locked_usage_database_does_not_stop_the_tries() {
 
 #[test]
 fn each_try_is_recorded_as_its_own_row() {
-    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let bad = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("rows", &[&reply("s7", &bad), &reply("s7", &ok)]);
     let db = s.root.0.join("work.db");
     s.run_recording(&db).unwrap();
@@ -169,7 +171,7 @@ fn each_try_is_recorded_as_its_own_row() {
 
 #[test]
 fn a_valid_answer_the_first_time() {
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("first", &[&reply("s1", &ok)]);
     let out = s.run(Duration::from_secs(30)).unwrap();
     let Outcome::Plan(bytes) = out else {
@@ -229,7 +231,7 @@ fn streamed(session: &str, structured: &str) -> String {
 
 #[test]
 fn events_are_streamed_to_the_file_and_the_result_line_decides() {
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("events", &[&streamed("s1", &ok)]);
     let file = s.root.0.join("events.jsonl");
     let out = s.run_events(&file).unwrap();
@@ -245,8 +247,8 @@ fn events_are_streamed_to_the_file_and_the_result_line_decides() {
 
 #[test]
 fn events_of_every_call_are_appended_in_order() {
-    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let bad = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("events-two", &[&streamed("s7", &bad), &streamed("s7", &ok)]);
     let file = s.root.0.join("events.jsonl");
     let out = s.run_events(&file).unwrap();
@@ -259,7 +261,7 @@ fn events_of_every_call_are_appended_in_order() {
 
 #[test]
 fn an_events_file_that_cannot_be_opened_does_not_fail_the_run() {
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("events-bad", &[&streamed("s1", &ok)]);
     let file = s.root.0.join("no-such-folder/events.jsonl");
     let out = s.run_events(&file).unwrap();
@@ -280,8 +282,8 @@ fn questions_end_the_run() {
 
 #[test]
 fn a_rejection_then_a_valid_answer() {
-    let bad = format!(r#"{{"tasks":[{}]}}"#, task("a", "9"));
-    let ok = format!(r#"{{"tasks":[{}]}}"#, task("a", "1"));
+    let bad = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "9"));
+    let ok = format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, task("a", "1"));
     let s = Setup::answering("retry", &[&reply("s7", &bad), &reply("s7", &ok)]);
     let out = s.run(Duration::from_secs(30)).unwrap();
     assert!(matches!(out, Outcome::Plan(_)), "{out:?}");
@@ -301,7 +303,7 @@ fn a_rejection_then_a_valid_answer() {
 
 #[test]
 fn three_rejections_end_the_run() {
-    let bad = reply("s1", r#"{"tasks":[]}"#);
+    let bad = reply("s1", &format!(r#"{{"tasks":[],"criteria":{CRIT}}}"#));
     let s = Setup::answering("three", &[&bad, &bad, &bad, &bad]);
     let Outcome::Rejected(reasons) = s.run(Duration::from_secs(30)).unwrap() else {
         panic!("expected a rejection");
@@ -605,7 +607,12 @@ mod command {
     }
 
     fn tasks(ts: &[String]) -> String {
-        reply("s1", &format!(r#"{{"tasks":[{}]}}"#, ts.join(",")))
+        let text = format!(
+            r#"{{"tasks":[{}],"criteria":{}}}"#,
+            ts.join(","),
+            crate::CRIT
+        );
+        reply("s1", &text)
     }
 
     #[test]
@@ -620,7 +627,7 @@ mod command {
         assert!(o.status.success(), "{o:?}");
         assert_eq!(
             out(&o),
-            "p2\na  T a\nbacklog entries no task names: 2\nreview: done, 0 findings, 0 blocking\n",
+            "p2\na  T a\ncriteria:\nC1  Done  already: true now\nbacklog entries no task names: 2\nreview: done, 0 findings, 0 blocking\n",
             "{}",
             err(&o)
         );
@@ -630,6 +637,10 @@ mod command {
         );
         let yaml = std::fs::read_to_string(env.plans().join("p2/plan.yaml")).unwrap();
         assert!(yaml.contains(&format!("planned_at: {}", env.tip)), "{yaml}");
+        assert!(
+            yaml.contains("criteria:\n- id: C1\n  text: Done\n  already: true now\n"),
+            "{yaml}"
+        );
         assert_eq!(env.stored(), ["p1", "p2"]);
         assert!(env.left_in_planning().is_empty());
     }
@@ -666,7 +677,7 @@ mod command {
         assert!(o.status.success(), "{o:?}");
         assert_eq!(
             out(&o),
-            "p1\na  T a\nreview: done, 0 findings, 0 blocking\n"
+            "p1\na  T a\ncriteria:\nC1  Done  already: true now\nreview: done, 0 findings, 0 blocking\n"
         );
         assert_eq!(
             std::fs::read(env.plans().join("p1/goal.md")).unwrap(),

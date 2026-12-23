@@ -100,17 +100,26 @@ G7. **What it is given**, as fixed text put together by `hm`: the goal;
     limits (`work.max_tasks`, 72 bytes for a title, 6144 bytes for a
     rendered task).
 
-G8. **What it answers.** One JSON object with exactly one of:
+G8. **What it answers.** One JSON object that is either a plan, `"tasks"`
+    together with `"criteria"`, or `"questions"` alone:
 
     - `"tasks"`: a list of one or more tasks, each with the fields of a
       plan task (`key`, `title`, `why`, `change`, `limits`, `done_when`,
-      `paths`, and optionally `needs` and `backlog`); or
+      `paths`, and optionally `needs` and `backlog`);
+    - `"criteria"`: one to 20 numbered criteria (`id` `C1`, `C2`, ...,
+      `text`, and either `tasks`, the keys of the tasks that serve it, or
+      `already`, why no task is needed). Every planned goal has them, so
+      that the person approves them with the plan. An answer with `tasks`
+      and no `criteria`, `criteria` and no `tasks`, or `questions` with
+      either is refused with one line. Which criteria a goal has is the
+      planner's judgement: `hm` checks the form (the rules of the plan
+      format), and the plan review covers the rest; or
     - `"questions"`: a list of one to five strings, each with some text
       that is not white space and no line break, when the goal does not
       say enough to write tasks a reviewer could check.
 
-G9. **Validation.** `hm` writes the plan file itself from `tasks`: it sets
-    `version`, `planned_at` and `goal: goal.md`, and applies every check
+G9. **Validation.** `hm` writes the plan file itself from `tasks` and
+    `criteria`: it sets `version`, `planned_at` and `goal: goal.md`, and applies every check
     `hm plan check` makes. Two more checks apply to a planner's answer:
 
     - a task names only backlog entries the goal names;
@@ -135,7 +144,7 @@ G11. **Outcomes.**
 
      | Outcome | Stored | Printed | Exit |
      |---|---|---|---|
-     | A valid plan | the plan and `goal.md` | the id, the summary, the backlog entries of the goal that no task names, then the review's outcome | 0 |
+     | A valid plan | the plan and `goal.md` | the id, the summary (which ends with the `criteria:` lines), the backlog entries of the goal that no task names, then the review's outcome | 0 |
      | Questions | nothing | the questions, one per line | 2 |
      | Three rejections | nothing | the reasons of the last one | 1 |
      | The planner failed or ran out of time, or G4 failed | nothing | why | 1 |

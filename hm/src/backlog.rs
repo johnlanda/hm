@@ -314,6 +314,62 @@ impl Backlog {
         Ok(id)
     }
 
+    /// File an entry of a series that may recur. The series of `key` in the
+    /// run is the entries whose key is `key` or begins with `key#`. With none,
+    /// the entry is filed under `key`. When the newest is open or dismissed,
+    /// its id is returned and nothing changes. When the newest is done, a new
+    /// entry is filed under `key#<n>`, n being the series length plus one.
+    pub fn file_recurring(&mut self, new: &NewEntry) -> Result<i64> {
+        let (Some(run), Some(key)) = (&new.source_run, &new.source_key) else {
+            bail!("a recurring entry needs a source run and a source key");
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let escaped = key
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let series: Vec<(i64, String)> = tx
+            .prepare(
+                "SELECT id, status FROM entries WHERE source_run = ?1 \
+                 AND (source_key = ?2 OR source_key LIKE ?3 ESCAPE '\\') ORDER BY id",
+            )?
+            .query_map(params![run, key, format!("{escaped}#%")], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let new_key = match series.last() {
+            None => key.clone(),
+            Some((id, status)) if status != "done" => return Ok(*id),
+            Some(_) => format!("{key}#{}", series.len() + 1),
+        };
+        let title = new.title.trim();
+        if title.is_empty() {
+            bail!("the title must not be empty");
+        }
+        if title.contains(['\n', '\r']) {
+            bail!("the title must be one line");
+        }
+        tx.execute(
+            "INSERT INTO entries (title, detail, severity, filed_by, source_run, source_key, \
+             git_commit, created, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
+            params![
+                title,
+                new.detail,
+                new.severity.as_str(),
+                new.filed_by.as_str(),
+                run,
+                new_key,
+                new.commit,
+                new.created
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Serious entries first, then oldest first.
     pub fn list(&self, filter: Filter) -> Result<Vec<Entry>> {
         let wanted = match filter {
@@ -364,5 +420,62 @@ impl Backlog {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recurring_tests {
+    use super::*;
+
+    fn new(key: Option<&str>) -> NewEntry {
+        NewEntry {
+            title: "t".into(),
+            detail: "d".into(),
+            severity: Severity::Minor,
+            filed_by: Filer::Reviewer,
+            source_run: Some("run".into()),
+            source_key: key.map(String::from),
+            commit: None,
+            created: 1,
+        }
+    }
+
+    fn key_of(b: &Backlog, id: i64) -> Option<String> {
+        b.get(id).unwrap().unwrap().source_key
+    }
+
+    #[test]
+    fn a_series_follows_its_newest_entry() {
+        let dir = std::env::temp_dir().join(format!("hm-recurring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let mut b = Backlog::open(&dir).unwrap();
+        assert!(b.file_recurring(&new(None)).is_err());
+
+        // no entry in the series: filed under the key
+        let first = b.file_recurring(&new(Some("gate"))).unwrap();
+        assert_eq!(key_of(&b, first).as_deref(), Some("gate"));
+        // newest is open: the same id, nothing new
+        assert_eq!(b.file_recurring(&new(Some("gate"))).unwrap(), first);
+        // newest is done: a new entry under key#2
+        b.close(first, Closing::Done, None, 2).unwrap();
+        let second = b.file_recurring(&new(Some("gate"))).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(key_of(&b, second).as_deref(), Some("gate#2"));
+        // newest is dismissed: the same id, nothing new
+        b.close(second, Closing::Dismissed, None, 3).unwrap();
+        assert_eq!(b.file_recurring(&new(Some("gate"))).unwrap(), second);
+        assert_eq!(b.list(Filter::All).unwrap().len(), 2);
+        // another key is another series
+        let other = b.file_recurring(&new(Some("gates"))).unwrap();
+        assert_eq!(key_of(&b, other).as_deref(), Some("gates"));
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

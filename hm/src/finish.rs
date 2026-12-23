@@ -231,7 +231,7 @@ impl Launcher {
                 how_it_ended(status)
             );
             let noted = plan::stored_dir(repo, &id)
-                .and_then(|d| acceptance::note_did_not_run(&d, &id, &why));
+                .and_then(|d| acceptance::note_did_not_run(repo, &d, &id, &why));
             if let Err(e) = noted {
                 eprintln!("hm work: {id}: cannot record that the acceptance did not run: {e:#}");
             }
@@ -267,7 +267,7 @@ impl Launcher {
                 Err(why) => {
                     eprintln!("hm work: {id}: acceptance did not start: {why}");
                     if let Ok(dir) = plan::stored_dir(repo, id) {
-                        let _ = acceptance::note_did_not_run(&dir, id, &why);
+                        let _ = acceptance::note_did_not_run(repo, &dir, id, &why);
                     }
                 }
             }

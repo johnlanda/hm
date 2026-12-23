@@ -83,6 +83,8 @@ pub struct Record {
 pub struct Filed {
     pub gate: Option<i64>,
     pub parts: Vec<i64>,
+    #[serde(default)]
+    pub review: Option<i64>,
 }
 
 fn one_line(s: &str) -> String {
@@ -237,6 +239,7 @@ impl Lock {
 
 /// The state of the acceptance of a stored plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Status {
     None,
     Running,
@@ -740,11 +743,15 @@ fn write_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<Opt
 
 /// Leave a did-not-run record, never replacing anything stored. False, with
 /// nothing written, when the lock is held or something is stored.
-pub fn note_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<bool> {
+pub fn note_did_not_run(repo: &Path, plan_dir: &Path, plan_id: &str, reason: &str) -> Result<bool> {
     let Some(_lock) = Lock::try_take(plan_dir)? else {
         return Ok(false);
     };
-    Ok(write_did_not_run(plan_dir, plan_id, reason)?.is_some())
+    let Some(record) = write_did_not_run(plan_dir, plan_id, reason)? else {
+        return Ok(false);
+    };
+    file_results(repo, plan_dir, record);
+    Ok(true)
 }
 
 /// The run of the supervisor: only for a plan whose finish is claimed with
@@ -791,7 +798,8 @@ pub fn run_with_token(
         return Ok(None);
     }
     match check(repo, id, &plan_dir) {
-        Err(reason) => write_did_not_run(&plan_dir, id, &reason),
+        Err(reason) => Ok(write_did_not_run(&plan_dir, id, &reason)?
+            .map(|record| file_results(repo, &plan_dir, record))),
         Ok((snap, goal)) => execute(repo, id, path, run_root, &plan_dir, snap, &goal).map(Some),
     }
 }
@@ -912,6 +920,7 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
     let mut filed = Filed {
         gate: None,
         parts: Vec::new(),
+        review: None,
     };
     if let GateResult::Failed { tail, .. } = &record.gate {
         let branch = record.branch.as_deref().unwrap_or("the destination");
@@ -921,7 +930,7 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
             format!("the gate fails on {branch} after {plan}"),
             tail.clone(),
         );
-        filed.gate = Some(backlog.file(&e)?);
+        filed.gate = Some(backlog.file_recurring(&e)?);
     }
     if let ReviewResult::Done { parts, .. } = &record.review {
         for p in parts.iter().filter(|p| p.verdict != Verdict::Met) {
@@ -936,8 +945,17 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
                 filing::title_of(&format!("{plan}: {word}: {}", p.part)),
                 format!("{}\n\n{}", p.part, p.evidence),
             );
-            filed.parts.push(backlog.file(&e)?);
+            filed.parts.push(backlog.file_recurring(&e)?);
         }
+    }
+    if let ReviewResult::DidNotRun { reason } = &record.review {
+        let e = entry(
+            Severity::Minor,
+            "review".to_string(),
+            format!("{plan}: the acceptance review did not run"),
+            reason.clone(),
+        );
+        filed.review = Some(backlog.file_recurring(&e)?);
     }
     Ok(filed)
 }

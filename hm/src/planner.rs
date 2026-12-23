@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn empty_lists() {
-        rejected(r#"{"tasks":[]}"#);
+        rejected(&format!(r#"{{"tasks":[],"criteria":{CRIT}}}"#));
         rejected(r#"{"questions":[]}"#);
     }
 
@@ -847,7 +847,10 @@ mod tests {
 
     #[test]
     fn task_must_be_an_object() {
-        rejected(r#"{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]]}"#);
+        let text =
+            format!(r#"{{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]],"criteria":{CRIT}}}"#);
+        let r = rejected(&text);
+        assert!(r[0].contains("must be a JSON object"), "{r:?}");
     }
 
     #[test]

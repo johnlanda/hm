@@ -95,9 +95,13 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filed {
     pub gate: Option<i64>,
+    /// Criterion entries (`criterion:<ID>`) and part entries (`part:<hash>`).
     pub parts: Vec<i64>,
     #[serde(default)]
     pub review: Option<i64>,
+    /// The entries of the observations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<i64>,
 }
 
 fn one_line(s: &str) -> String {
@@ -1096,7 +1100,7 @@ fn file_results(repo: &Path, plan_dir: &Path, record: Record) -> Record {
     }
 }
 
-fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
+pub fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
     use crate::backlog::{Backlog, Filer, NewEntry, Severity};
     use crate::filing;
     let mut backlog = Backlog::open_waiting(repo, filing::COPY_WAIT)?;
@@ -1116,6 +1120,7 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
         gate: None,
         parts: Vec::new(),
         review: None,
+        observations: Vec::new(),
     };
     if let GateResult::Failed { tail, .. } = &record.gate {
         let branch = record.branch.as_deref().unwrap_or("the destination");
@@ -1127,20 +1132,41 @@ fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
         );
         filed.gate = Some(backlog.file_recurring(&e)?);
     }
-    if let ReviewResult::Done { parts, .. } = &record.review {
+    if let ReviewResult::Done {
+        parts,
+        observations,
+        ..
+    } = &record.review
+    {
         for p in parts.iter().filter(|p| p.verdict != Verdict::Met) {
             let word = if p.verdict == Verdict::Partly {
                 "partly"
             } else {
                 "missing"
             };
+            let (key, label) = match &p.id {
+                Some(id) => (format!("criterion:{id}"), format!("{id} {}", p.part)),
+                None => (
+                    format!("part:{}", git::hash_bytes_sha1(p.part.as_bytes())?),
+                    p.part.clone(),
+                ),
+            };
             let e = entry(
                 Severity::Minor,
-                format!("part:{}", git::hash_bytes_sha1(p.part.as_bytes())?),
-                filing::title_of(&format!("{plan}: {word}: {}", p.part)),
+                key,
+                filing::title_of(&format!("{plan}: {word}: {label}")),
                 format!("{}\n\n{}", p.part, p.evidence),
             );
             filed.parts.push(backlog.file_recurring(&e)?);
+        }
+        for o in observations {
+            let e = entry(
+                Severity::Minor,
+                format!("part:{}", git::hash_bytes_sha1(o.as_bytes())?),
+                filing::title_of(&format!("{plan}: observation: {o}")),
+                o.clone(),
+            );
+            filed.observations.push(backlog.file_recurring(&e)?);
         }
     }
     if let ReviewResult::DidNotRun { reason } = &record.review {

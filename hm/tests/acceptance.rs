@@ -690,6 +690,87 @@ fn parts_and_a_failed_gate_are_filed_once() {
     assert_eq!(backlog(&fx).len(), 3);
 }
 
+fn record_of(fx: &Fx, parts: Vec<acceptance::Part>, observations: Vec<&str>) -> acceptance::Record {
+    acceptance::Record {
+        version: 1,
+        plan: "p1".into(),
+        commit: Some(fx.tip.clone()),
+        branch: None,
+        started_at: 1,
+        finished_at: 2,
+        gate: GateResult::Passed { duration_ms: 1 },
+        review: ReviewResult::Done {
+            summary: "s".into(),
+            parts,
+            observations: observations.into_iter().map(String::from).collect(),
+        },
+        filed: None,
+        plan_key: None,
+    }
+}
+
+fn part(id: Option<&str>, text: &str, verdict: Verdict) -> acceptance::Part {
+    acceptance::Part {
+        id: id.map(String::from),
+        part: text.into(),
+        verdict,
+        evidence: "ev".into(),
+    }
+}
+
+#[test]
+fn a_criterion_is_filed_under_its_id_and_a_rerun_finds_it() {
+    let fx = Fx::new("crit-filing", "merged", true);
+    let r = record_of(
+        &fx,
+        vec![
+            part(Some("C1"), "adds b", Verdict::Met),
+            part(Some("C2"), "adds c", Verdict::Missing),
+        ],
+        vec![],
+    );
+    let first = acceptance::file_entries(&fx.repo, &r).unwrap();
+    assert_eq!(first.parts.len(), 1);
+    assert!(first.observations.is_empty());
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 1);
+    let e = &entries[0];
+    assert_eq!(e.source_key.as_deref(), Some("criterion:C2"));
+    assert_eq!(e.source_run.as_deref(), Some("acceptance:p1"));
+    assert_eq!(e.title, "p1: missing: C2 adds c");
+    assert_eq!(e.detail, "adds c\n\nev");
+    let again = acceptance::file_entries(&fx.repo, &r).unwrap();
+    assert_eq!(again.parts, first.parts);
+    assert_eq!(backlog(&fx).len(), 1);
+}
+
+#[test]
+fn observations_and_parts_without_ids_are_filed_by_hash() {
+    let fx = Fx::new("obs-filing", "merged", true);
+    let r = record_of(
+        &fx,
+        vec![part(None, "adds d", Verdict::Partly)],
+        vec!["docs too"],
+    );
+    let filed = acceptance::file_entries(&fx.repo, &r).unwrap();
+    assert_eq!((filed.parts.len(), filed.observations.len()), (1, 1));
+    let entries = backlog(&fx);
+    let find = |id| entries.iter().find(|e| e.id == id).unwrap();
+    let hash = |t: &str| {
+        let key = hm::git::hash_bytes_sha1(t.as_bytes()).unwrap();
+        format!("part:{key}")
+    };
+    assert_eq!(find(filed.parts[0]).source_key, Some(hash("adds d")));
+    let o = find(filed.observations[0]);
+    assert_eq!(o.source_key, Some(hash("docs too")));
+    assert_eq!(o.severity, hm::backlog::Severity::Minor);
+    assert_eq!(o.title, "p1: observation: docs too");
+    assert_eq!(o.detail, "docs too");
+    let again = acceptance::file_entries(&fx.repo, &r).unwrap();
+    assert_eq!(again.observations, filed.observations);
+    assert_eq!(backlog(&fx).len(), 2);
+}
+
 #[test]
 fn nothing_to_file_stores_empty_ids() {
     let fx = Fx::new("nofile", "merged", true);

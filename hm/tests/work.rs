@@ -171,6 +171,7 @@ impl Setup {
              \"pr create\") n=$(( $(cat \"$d/created\" 2>/dev/null || echo 0) + 1 )); \
              echo $n > \"$d/created\"; echo https://github.com/org/repo/pull/$n;;\n\
              \"pr view\") [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
+             \"pr close\") echo \"$*\" >> \"$d/closed\"; exit 0;;\n\
              *) exit 9;;\nesac\n",
         );
         let path = format!(
@@ -237,10 +238,16 @@ impl Setup {
 
     /// `hm work` with no plan id and `extra` options, its output in files.
     fn spawn_repo(&self, tag: &str, extra: &[&str]) -> Work {
+        self.spawn_repo_path(tag, extra, &self.path)
+    }
+
+    /// `spawn_repo` with `path` as the child's PATH.
+    fn spawn_repo_path(&self, tag: &str, extra: &[&str], path: &str) -> Work {
         let out = self.p(&format!("{tag}.out"));
         let err = self.p(&format!("{tag}.err"));
         let child = self
             .hm(&["work", "--repo"])
+            .env("PATH", path)
             .arg(&self.repo)
             .arg("--run-root")
             .arg(self.runs())
@@ -264,6 +271,10 @@ impl Setup {
     }
 
     fn spawn(&self, id: &str, tag: &str) -> Work {
+        self.spawn_with(id, tag, &[])
+    }
+
+    fn spawn_with(&self, id: &str, tag: &str, extra: &[&str]) -> Work {
         let out = self.p(&format!("{tag}.out"));
         let err = self.p(&format!("{tag}.err"));
         let child = self
@@ -271,6 +282,7 @@ impl Setup {
             .arg(&self.repo)
             .arg("--run-root")
             .arg(self.runs())
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(File::create(&out).unwrap())
             .stderr(File::create(&err).unwrap())
@@ -2220,20 +2232,151 @@ fn a_second_supervisor_is_refused_at_once_by_a_watching_one() {
 
 #[test]
 fn a_second_supervisor_is_refused_by_one_serving_a_single_plan() {
-    let s = Setup::new(&config(2, 3), 5, "NEVER");
+    // Kept by name: the second now waits behind the single-plan holder, then
+    // takes the lock and serves the repository.
+    let s = Setup::new(&config(2, 3), 3, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let first = s.spawn(&p1, "first");
     s.wait_for_starts(1);
-    let f = s.spawn_repo("second", &[]).finish();
-    assert_eq!(f.code, Some(1));
-    assert!(
-        f.err.contains(&format!(
-            "hm work for {p1} holds the lock and serves that plan only"
-        )),
-        "{}",
-        f.err
+    let second = s.spawn_repo("second", &[]);
+    s.wait_for_err(
+        &second,
+        &format!("hm work: waiting for pid {} to exit", first.child.id()),
     );
-    kill(first);
+    let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
+    let f = first.finish();
+    assert!(f.ok, "{}", f.err);
+    let f = second.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert!(!f.err.contains("another hm work"), "{}", f.err);
+    assert_eq!(s.task(&p1, "a").0, "approved");
+    assert_eq!(s.task(&p2, "b").0, "approved");
+    assert_eq!(
+        s.lines("starts"),
+        [format!("{p1}-a-1"), format!("{p2}-b-1")]
+    );
+}
+
+impl Setup {
+    /// A single-plan holder that cannot close a request: task `b` of plan p2
+    /// is `pr_open` and is cancelled while the holder of p1 is paused; a
+    /// repository `hm work` waits behind it and takes over when the holder is
+    /// killed without another pass.
+    fn single_plan_hand_over(&self, holder_args: &[&str]) {
+        let p2 = self.plan(&plan_text(None, &[("b", "pb", &[])]));
+        let f = self.work_all();
+        assert_eq!(f.code, Some(1), "{}", f.err);
+        let o = self
+            .hm(&["pr", "--run-dir"])
+            .arg(self.runs().join(format!("{p2}-b-1")))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let head = git(&self.repo, &["rev-parse", &format!("hm/{p2}-b-1")]);
+        std::fs::write(
+            self.p("view"),
+            format!(
+                "{{\"state\":\"OPEN\",\"baseRefName\":\"main\",\"headRefOid\":\"{head}\",\
+                 \"mergeCommit\":null}}"
+            ),
+        )
+        .unwrap();
+        // The holder's builder is held, so the holder stays up.
+        std::fs::write(self.p("hold"), "").unwrap();
+        let p1 = self.plan(&plan_text(None, &[("a", "pa", &[])]));
+        let holder = self.spawn_with(&p1, "holder", holder_args);
+        self.wait_for_starts(2);
+        let r = self.supervisor_record().unwrap();
+        assert_eq!(
+            (r.pid, r.scope.as_str(), r.watch),
+            (holder.child.id(), p1.as_str(), !holder_args.is_empty())
+        );
+        let o = Command::new("kill")
+            .args(["-STOP", &holder.child.id().to_string()])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let o = self
+            .hm(&["cancel", &p2, "b", "--repo"])
+            .arg(&self.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let waiter = self.spawn_repo("waiter", &[]);
+        self.wait_for_err(
+            &waiter,
+            &format!("hm work: waiting for pid {} to exit", holder.child.id()),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(self.task(&p2, "b").0, "cancelling");
+        assert!(!self.p("closed").exists());
+        // The holder ends without a pass; its builder is let go.
+        kill(holder);
+        std::fs::remove_file(self.p("hold")).unwrap();
+        let f = waiter.finish();
+        assert_eq!(f.code, Some(1), "{}", f.err);
+        assert_eq!(self.task(&p2, "b").0, "cancelled");
+        assert_eq!(
+            self.lines("closed"),
+            ["pr close https://github.com/org/repo/pull/1"]
+        );
+        assert_eq!(self.task(&p1, "a").0, "approved");
+    }
+}
+
+#[test]
+fn a_repository_supervisor_behind_a_single_plan_one_closes_the_request_it_left() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    s.single_plan_hand_over(&[]);
+}
+
+#[test]
+fn a_repository_supervisor_behind_a_watching_single_plan_one_closes_it_too() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    s.single_plan_hand_over(&["--watch"]);
+}
+
+#[test]
+fn a_record_of_a_process_that_is_not_running_is_not_a_supervisor() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    work::write_supervisor(&mut s.db(), dead, "repository", true, None).unwrap();
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(s.repo.join(".git/hm/work.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    std::io::Write::write_all(&mut &lock, format!("pid {dead} repository\n").as_bytes()).unwrap();
+    let o = s
+        .hm(&["queue", "--json", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["supervisor"], serde_json::Value::Null);
+    // A `kill` that notes it was called, first on the child's PATH.
+    let wrapper = s.p("killbin");
+    std::fs::create_dir_all(&wrapper).unwrap();
+    script(
+        &wrapper.join("kill"),
+        &format!("echo x >> {}\nkill \"$@\"\n", s.p("probed").display()),
+    );
+    let path = format!("{}:{}", wrapper.display(), s.path);
+    let mut waiter = s.spawn_repo_path("waiter", &[], &path);
+    wait_for("the record was not probed", || s.p("probed").exists());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiter.child.try_wait().unwrap().is_none(), "gave up");
+    drop(lock);
+    let f = waiter.finish();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    assert!(!f.err.contains("another hm work"), "{}", f.err);
+    assert_eq!(s.task(&p1, "a").0, "approved");
 }
 
 #[test]

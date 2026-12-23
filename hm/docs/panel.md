@@ -110,11 +110,13 @@ P8a. **A held lock.** A supervisor that is about to exit records that it
     repository: `hm queue` reports none running. A repository supervisor
     run without `--watch` holds the lock but does not count as the
     supervisor the repository needs (P19). `hm work` in repository mode that finds the lock
-    held by one that is leaving, or by one run without `--watch`, waits
-    for it. If the lock is held by a
-    single-plan `hm work`, it exits saying which plan holds it, and
-    `hm queue` goes on reporting that a supervisor is still needed
-    (P19), naming that plan, until a repository supervisor runs.
+    held by one that is leaving, by one run without `--watch`, or by a
+    single-plan `hm work`, waits for it, and takes the lock when it
+    exits. Only a record that names the process id in the lock file, of
+    a process that is running, is the holder's; `hm queue` likewise
+    reports no supervisor for a record of a process that is not running.
+    While it waits, `hm queue` shows it as waiting, and none more is
+    needed (P19).
 
 ## Part 2. What the panel shows
 

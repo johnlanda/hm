@@ -27,7 +27,7 @@ use crate::proposal;
 use crate::supervisor;
 use crate::waits::{self, WaitsFor};
 use crate::work::{self, TaskRow};
-use crate::{approval, git};
+use crate::{approval, git, proc};
 
 /// Whether a plan's newest approval still verifies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,7 +659,7 @@ fn lock_held(path: &Path) -> bool {
 }
 
 /// The supervisor holding `hm/work.lock`, from its record; none when the lock
-/// is free, or the record says it is leaving.
+/// is free, the record says it is leaving, or its process is not running.
 fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
     let db = dir.join("work.db");
     if !lock_held(&dir.join("work.lock")) || !db.is_file() {
@@ -668,7 +668,8 @@ fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
     let Some(r) = work::read_supervisor(&open_read_only(&db)?)? else {
         return Ok(None);
     };
-    if r.leaving {
+    // A record left by a killed supervisor names a process that is gone.
+    if r.leaving || !proc::is_running(r.pid) {
         return Ok(None);
     }
     let repository = r.scope == "repository";

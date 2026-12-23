@@ -63,6 +63,8 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
             stall.key
         );
     }
+    let criteria = plan::criteria_json(&amended_plan);
+    approval::check_criteria(&tx, plan_id, criteria.as_deref())?;
     let mut approved = approval::Approval {
         id: 0,
         plan_id: plan_id.to_string(),
@@ -71,7 +73,7 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
         destination,
         approved_at: system_clock(),
     };
-    approval::insert_row(&tx, &mut approved, cfg.work.acceptance)?;
+    approval::insert_row(&tx, &mut approved, cfg.work.acceptance, criteria.as_deref())?;
     amendment::insert(
         &tx,
         &amendment::Amendment {

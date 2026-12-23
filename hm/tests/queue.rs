@@ -2632,7 +2632,7 @@ fn a_finished_plan_shows_its_acceptance_in_text_and_json() {
         plan_of(&fx, &id)["acceptance"],
         json!({"state": "done", "dir": abs(&dir), "commit": "abc", "branch": "main",
                "summary": "mostly", "met": 1, "partly": 1, "missing": 1,
-               "parts": done_review()["parts"], "gate": gate})
+               "parts": done_review()["parts"], "gate": gate, "stale": false})
     );
     let text = fx.ok(&["queue"]);
     assert!(
@@ -2662,7 +2662,8 @@ fn a_review_that_did_not_run_and_a_missing_record_show_as_did_not_run() {
     std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
     assert_eq!(
         plan_of(&fx, &id)["acceptance"],
-        json!({"state": "did not run", "reason": "no codex", "dir": abs(&dir), "gate": gate})
+        json!({"state": "did not run", "reason": "no codex", "dir": abs(&dir), "gate": gate,
+               "stale": false})
     );
     let text = fx.ok(&["queue"]);
     assert!(
@@ -2675,7 +2676,7 @@ fn a_review_that_did_not_run_and_a_missing_record_show_as_did_not_run() {
     assert_eq!(
         plan_of(&fx, &id)["acceptance"],
         json!({"state": "did not run", "reason": "the acceptance ended without a record",
-               "dir": abs(&dir), "gate": null})
+               "dir": abs(&dir), "gate": null, "stale": false})
     );
     assert!(fx.ok(&["queue"]).contains("acceptance did not run\n"));
 }
@@ -2688,7 +2689,7 @@ fn a_held_lock_is_a_running_acceptance_and_an_unfinished_plan_has_none() {
     lock.lock().unwrap();
     assert_eq!(
         plan_of(&fx, &id)["acceptance"],
-        json!({"state": "running", "dir": abs(&dir)})
+        json!({"state": "running", "dir": abs(&dir), "stale": false})
     );
     let text = fx.ok(&["queue"]);
     assert!(
@@ -2755,7 +2756,7 @@ fn a_claim_with_no_run_is_shown_in_text_and_json() {
     assert_eq!(
         plan_of(&fx, &id)["acceptance"],
         json!({"state": "did not run", "reason": "the acceptance ended without a record",
-               "dir": abs(&dir), "gate": null})
+               "dir": abs(&dir), "gate": null, "stale": false})
     );
     let text = fx.ok(&["queue"]);
     assert!(text.contains(&suffix(&id)) && !text.contains("acceptance did not run"));
@@ -2789,7 +2790,7 @@ fn a_claimed_plan_that_reopened_shows_its_run_or_its_lack_of_one() {
     lock.lock().unwrap();
     assert_eq!(
         plan_of(&fx, &id)["acceptance"],
-        json!({"state": "running", "dir": abs(&dir)})
+        json!({"state": "running", "dir": abs(&dir), "stale": false})
     );
     assert_eq!(finish_of(&fx, &id)["unrun"], false);
     let text = fx.ok(&["queue"]);
@@ -3027,4 +3028,82 @@ fn a_claimed_plan_with_no_record_is_a_need_until_a_record_is_stored() {
     );
     run_acceptance(&fx, &id, &path);
     assert!(lines_of(&fx, "acceptance_unrun").is_empty());
+}
+
+/// Rewrite the stored plan so its key changes.
+fn amend_stored(dir: &std::path::Path) {
+    let file = dir.join("plan.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let amended = text.replace("done_when: [d]", "done_when: [d, e]");
+    assert_ne!(text, amended);
+    // Stored files are read-only: replace the file.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, amended).unwrap();
+}
+
+fn stale_of(fx: &Fx, id: &str) -> Value {
+    plan_of(fx, id)["acceptance"]["stale"].clone()
+}
+
+#[test]
+fn an_acceptance_of_an_amended_plan_is_shown_stale() {
+    let (fx, id, path) = acceptance_fx(&format!("printf '%s' '{MISSING}' > \"$out\"\n"));
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    assert!(run_acceptance(&fx, &id, &path).plan_key.is_some());
+    assert_eq!(stale_of(&fx, &id), json!(false));
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("  acceptance: 1 met, 0 partly, 1 missing; gate passed"),
+        "{text}"
+    );
+    amend_stored(&dir);
+    assert_eq!(stale_of(&fx, &id), json!(true));
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains(
+            "  acceptance (of an earlier revision): 1 met, 0 partly, 1 missing; gate passed"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_record_without_a_plan_key_is_not_stale() {
+    let (fx, id, path) = acceptance_fx(&format!("printf '%s' '{MISSING}' > \"$out\"\n"));
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    run_acceptance(&fx, &id, &path);
+    let file = dir.join("acceptance.json");
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    rec.as_object_mut().unwrap().remove("plan_key").unwrap();
+    std::fs::write(&file, rec.to_string()).unwrap();
+    amend_stored(&dir);
+    assert_eq!(stale_of(&fx, &id), json!(false));
+    assert!(!fx.ok(&["queue"]).contains("earlier revision"));
+}
+
+#[test]
+fn a_did_not_run_record_carries_the_key() {
+    let (fx, id, _) = acceptance_fx("exit 1\n");
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    assert!(hm::acceptance::note_did_not_run(&fx.repo, &dir, &id, "why").unwrap());
+    assert_eq!(stale_of(&fx, &id), json!(false));
+    amend_stored(&dir);
+    assert_eq!(stale_of(&fx, &id), json!(true));
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("  acceptance (of an earlier revision) did not run\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_did_not_run_record_written_without_the_goal_is_stale_once_it_is_back() {
+    let (fx, id, _) = acceptance_fx("exit 1\n");
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    let goal = std::fs::read(dir.join("goal.md")).unwrap();
+    std::fs::remove_file(dir.join("goal.md")).unwrap();
+    assert!(hm::acceptance::note_did_not_run(&fx.repo, &dir, &id, "why").unwrap());
+    assert_eq!(stale_of(&fx, &id), json!(false));
+    std::fs::write(dir.join("goal.md"), goal).unwrap();
+    assert_eq!(stale_of(&fx, &id), json!(true));
 }

@@ -76,6 +76,10 @@ pub struct Record {
     /// could not be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed: Option<Filed>,
+    /// The key of the plan and goal this result assessed; absent when they
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_key: Option<String>,
 }
 
 /// The ids of the backlog entries filed for a record.
@@ -679,24 +683,39 @@ fn start_events(plan_dir: &Path, started_at: u64) -> Result<Option<File>> {
 /// when None).
 pub fn run(repo: &Path, id: &str, path: Option<&OsStr>, run_root: Option<&Path>) -> Result<Record> {
     let plan_dir = plan::stored_dir(repo, id)?;
-    let (snap, goal) = check(repo, id, &plan_dir).map_err(|reason| anyhow!(reason))?;
+    let (snap, goal, key) = check(repo, id, &plan_dir).map_err(|reason| anyhow!(reason))?;
     // Held until the record is written and the run's folder is gone.
     let _lock = Lock::take(&plan_dir)?;
-    execute(repo, id, path, run_root, &plan_dir, snap, &goal)
+    execute(repo, id, path, run_root, &plan_dir, snap, (&goal, key))
 }
 
 /// What a run needs of the stored plan: its snapshot and goal, or one line
 /// that says why it cannot be checked. Reads only.
-fn check(repo: &Path, id: &str, plan_dir: &Path) -> Result<(Snapshot, String), String> {
+fn check(
+    repo: &Path,
+    id: &str,
+    plan_dir: &Path,
+) -> Result<(Snapshot, String, Option<String>), String> {
     let line = |e: anyhow::Error| one_line(&format!("{e:#}"));
     let file = plan_dir.join("plan.yaml");
     let bytes = fs::read(&file).map_err(|e| line(anyhow!("{}: {e}", file.display())))?;
     let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX).map_err(line)?;
     let snap = snapshot(repo, id, &plan).map_err(line)?;
-    match plan::goal_state(&plan, plan_dir) {
-        GoalState::Bytes(g) => Ok((snap, String::from_utf8_lossy(&g).into_owned())),
+    let state = plan::goal_state(&plan, plan_dir);
+    let key = crate::plan_review::key(&bytes, &state).ok();
+    match state {
+        GoalState::Bytes(g) => Ok((snap, String::from_utf8_lossy(&g).into_owned(), key)),
         _ => Err(format!("the goal of {id} is not stored")),
     }
+}
+
+/// The key of the stored plan's `plan.yaml` and goal as they are now; None
+/// when `plan.yaml` cannot be read or does not parse.
+pub fn current_key(plan_dir: &Path) -> Option<String> {
+    let file = plan_dir.join("plan.yaml");
+    let bytes = fs::read(&file).ok()?;
+    let plan = plan::parse(&bytes, &file.display().to_string(), i64::MAX).ok()?;
+    crate::plan_review::key(&bytes, &plan::goal_state(&plan, plan_dir)).ok()
 }
 
 /// Why `hm plan acceptance` would refuse the plan, if it would. Reads only.
@@ -736,6 +755,7 @@ fn write_did_not_run(plan_dir: &Path, plan_id: &str, reason: &str) -> Result<Opt
             reason: reason.to_string(),
         },
         filed: None,
+        plan_key: current_key(plan_dir),
     };
     write_record(plan_dir, &record)?;
     Ok(Some(record))
@@ -800,7 +820,9 @@ pub fn run_with_token(
     match check(repo, id, &plan_dir) {
         Err(reason) => Ok(write_did_not_run(&plan_dir, id, &reason)?
             .map(|record| file_results(repo, &plan_dir, record))),
-        Ok((snap, goal)) => execute(repo, id, path, run_root, &plan_dir, snap, &goal).map(Some),
+        Ok((snap, goal, key)) => {
+            execute(repo, id, path, run_root, &plan_dir, snap, (&goal, key)).map(Some)
+        }
     }
 }
 
@@ -812,7 +834,8 @@ fn execute(
     run_root: Option<&Path>,
     plan_dir: &Path,
     mut snap: Snapshot,
-    goal: &str,
+    // The goal text and the key of the plan and goal it came from.
+    (goal, plan_key): (&str, Option<String>),
 ) -> Result<Record> {
     let plan_dir = plan_dir.to_path_buf();
     let started_at = now();
@@ -866,6 +889,7 @@ fn execute(
         gate,
         review,
         filed: None,
+        plan_key,
     };
     write_record(&plan_dir, &record)?;
     let record = file_results(repo, &plan_dir, record);
@@ -1121,6 +1145,7 @@ established about the tests. You cannot run tests; say so where a part depends o
                 ],
             },
             filed: None,
+            plan_key: None,
         };
         assert_eq!(
             describe(&r),

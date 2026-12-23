@@ -154,6 +154,9 @@ pub struct QueuedAcceptance {
     pub dir: String,
     /// Never `Status::None`.
     pub status: crate::acceptance::Status,
+    /// A result of an earlier revision of the plan or goal: its stored key
+    /// differs from the key now.
+    pub stale: bool,
 }
 
 /// The supervisor that holds `hm/work.lock`, from its record.
@@ -1683,7 +1686,13 @@ fn plans(
             let acceptance = match status {
                 Status::None => None,
                 status if finished || claimed => {
-                    abs_string(&dir).map(|dir| QueuedAcceptance { dir, status })
+                    let stale = match &status {
+                        Status::Done(r) => r.plan_key.as_ref().is_some_and(|k| {
+                            crate::acceptance::current_key(&dir).is_some_and(|now| now != *k)
+                        }),
+                        _ => false,
+                    };
+                    abs_string(&dir).map(|dir| QueuedAcceptance { dir, status, stale })
                 }
                 _ => None,
             };
@@ -1799,18 +1808,18 @@ pub fn to_json(q: &Queue) -> Value {
 
 fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
     use crate::acceptance::{ReviewResult, Status, Verdict};
-    let Some(QueuedAcceptance { dir, status }) = a else {
+    let Some(QueuedAcceptance { dir, status, stale }) = a else {
         return Value::Null;
     };
     match status {
         Status::None => Value::Null,
-        Status::Running => json!({"state": "running", "dir": dir}),
+        Status::Running => json!({"state": "running", "dir": dir, "stale": stale}),
         Status::DidNotRun(reason) => {
-            json!({"state": "did not run", "reason": reason, "dir": dir, "gate": null})
+            json!({"state": "did not run", "reason": reason, "dir": dir, "gate": null, "stale": stale})
         }
         Status::Done(r) => match &r.review {
             ReviewResult::DidNotRun { reason } => {
-                json!({"state": "did not run", "reason": reason, "dir": dir, "gate": r.gate})
+                json!({"state": "did not run", "reason": reason, "dir": dir, "gate": r.gate, "stale": stale})
             }
             ReviewResult::Done { summary, parts } => {
                 let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
@@ -1825,6 +1834,7 @@ fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
                     "missing": count(Verdict::Missing),
                     "parts": parts,
                     "gate": r.gate,
+                    "stale": stale,
                 })
             }
         },
@@ -1843,12 +1853,17 @@ fn acceptance_part(p: &QueuedPlan) -> String {
 /// The text added to a finished plan's line.
 fn acceptance_text(a: Option<&QueuedAcceptance>) -> String {
     use crate::acceptance::{GateResult, ReviewResult, Status, Verdict};
+    let head = if a.is_some_and(|a| a.stale) {
+        "  acceptance (of an earlier revision)"
+    } else {
+        "  acceptance"
+    };
     match a.map(|a| &a.status) {
         None | Some(Status::None) => String::new(),
-        Some(Status::Running) => "  acceptance running".into(),
-        Some(Status::DidNotRun(_)) => "  acceptance did not run".into(),
+        Some(Status::Running) => format!("{head} running"),
+        Some(Status::DidNotRun(_)) => format!("{head} did not run"),
         Some(Status::Done(r)) => match &r.review {
-            ReviewResult::DidNotRun { .. } => "  acceptance did not run".into(),
+            ReviewResult::DidNotRun { .. } => format!("{head} did not run"),
             ReviewResult::Done { parts, .. } => {
                 let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
                 let gate = match r.gate {
@@ -1857,7 +1872,7 @@ fn acceptance_text(a: Option<&QueuedAcceptance>) -> String {
                     GateResult::DidNotRun { .. } => "gate did not run",
                 };
                 format!(
-                    "  acceptance: {} met, {} partly, {} missing; {gate}",
+                    "{head}: {} met, {} partly, {} missing; {gate}",
                     count(Verdict::Met),
                     count(Verdict::Partly),
                     count(Verdict::Missing)

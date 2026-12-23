@@ -708,7 +708,7 @@ met, partly or missing, and one or two sentences of evidence that name files.",
     if !criteria.is_empty() {
         s.push_str("\n## The criteria\n\n");
         for c in criteria {
-            s.push_str(&format!("- {}: {}\n", c.id, one_line(&c.text)));
+            s.push_str(&format!("- {}: {}\n", c.id, c.text));
         }
     }
     s
@@ -1413,6 +1413,8 @@ established about the tests. You cannot run tests; say so where a part depends o
         );
         assert!(!p.contains("Split the goal into parts"));
         assert!(p.contains("observations"));
+        let spaced = prompt("goal", &[], &g, &[crit("C1", "prints met  C1 adds b")]);
+        assert!(spaced.contains("- C1: prints met  C1 adds b\n"), "{spaced}");
         let plain = prompt("goal", &[], &g, &[]);
         assert!(plain.contains("Split the goal into parts") && !plain.contains("## The criteria"));
     }

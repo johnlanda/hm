@@ -170,13 +170,21 @@ given schema. Name the task of a finding by its key, or use null for the plan as
 severity blocking for a problem that stops the plan from working, and minor for the rest. If \
 there is nothing to report, answer with an empty list of findings.\n\n";
 
-fn prompt(plan_yaml: &[u8], goal: &GoalState, writing: &str) -> String {
+const PROMPT_CRITERIA: &str = "The plan has acceptance criteria, the criteria list in the plan, \
+which the person approves with it. Also report, with task null and severity blocking: a \
+requirement of the goal that no criterion covers; a criterion that asks for something the goal \
+does not; and a criterion that is an instruction about how the work is carried out (declared \
+paths, which commands a builder may type, what the tests may use, what is out of scope), which \
+is not a criterion.\n\n";
+
+fn prompt(plan_yaml: &[u8], goal: &GoalState, writing: &str, has_criteria: bool) -> String {
     let goal = match goal {
         GoalState::Bytes(g) => String::from_utf8_lossy(g).into_owned(),
         _ => "The plan declares no goal.".to_string(),
     };
+    let criteria = if has_criteria { PROMPT_CRITERIA } else { "" };
     format!(
-        "{PROMPT_HEAD}## The plan\n\n{}\n\n## The goal\n\n{goal}\n\n## How to write tasks\n\n{writing}\n",
+        "{PROMPT_HEAD}{criteria}## The plan\n\n{}\n\n## The goal\n\n{goal}\n\n## How to write tasks\n\n{writing}\n",
         String::from_utf8_lossy(plan_yaml)
     )
 }
@@ -269,6 +277,7 @@ pub fn review_within(
                 |_| crate::planner::WRITING_TASKS.to_string(),
                 |w| String::from_utf8_lossy(&w).into_owned(),
             ),
+            plan.criteria.is_some(),
         ),
         plan: &plan,
         limit,
@@ -597,9 +606,24 @@ mod tests {
 
     #[test]
     fn prompt_asks_for_five_kinds() {
-        let p = prompt(b"plan", &GoalState::NoGoal, "w");
+        let p = prompt(b"plan", &GoalState::NoGoal, "w", false);
         assert!(p.contains("five kinds of problem"));
         assert!(p.contains("a part of the goal that no task does"));
+    }
+
+    #[test]
+    fn prompt_checks_criteria_only_when_the_plan_has_them() {
+        let without = prompt(b"plan", &GoalState::NoGoal, "w", false);
+        assert!(!without.contains("acceptance criteria"));
+        assert_eq!(
+            without,
+            format!(
+                "{PROMPT_HEAD}## The plan\n\nplan\n\n## The goal\n\nThe plan declares no goal.\n\n## How to write tasks\n\nw\n"
+            )
+        );
+        let with = prompt(b"plan", &GoalState::NoGoal, "w", true);
+        assert!(with.starts_with(&format!("{PROMPT_HEAD}{PROMPT_CRITERIA}## The plan")));
+        assert!(with.contains("The plan has acceptance criteria, the criteria list in the plan, which the person approves with it. Also report, with task null and severity blocking: a requirement of the goal that no criterion covers; a criterion that asks for something the goal does not; and a criterion that is an instruction about how the work is carried out (declared paths, which commands a builder may type, what the tests may use, what is out of scope), which is not a criterion."));
     }
 
     #[test]

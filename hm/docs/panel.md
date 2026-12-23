@@ -385,7 +385,11 @@ P21. `hm queue --json` gains, with its version raised:
        form ends the plan's line with `review running`, `not reviewed`,
        `review did not run`, `review: 2 blocking of 5`, `review: 4
        findings, none blocking`, `review: 1 finding, none blocking` or
-       `review: no findings`;
+       `review: no findings`. For a plan with criteria the review also
+       reports, as blocking findings with no task, a goal requirement no
+       criterion covers, a criterion that asks for more than the goal,
+       and a criterion that is a build instruction; these are ordinary
+       findings and no new condition of approval;
      - per plan, `review_dir`: the absolute folder of the stored plan
        when the plan is not finished and its review is running or has a
        record, approved or not, else null; it is the folder for

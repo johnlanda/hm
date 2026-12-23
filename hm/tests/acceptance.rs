@@ -652,9 +652,80 @@ fn a_failed_gate_is_filed_when_the_answer_is_invalid() {
     assert!(matches!(r.review, ReviewResult::DidNotRun { .. }));
     let filed = r.filed.unwrap();
     assert!(filed.gate.is_some() && filed.parts.is_empty());
+    assert!(filed.review.is_some());
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 2);
+    let gate = entries.iter().find(|e| Some(e.id) == filed.gate).unwrap();
+    assert_eq!(gate.severity, hm::backlog::Severity::Serious);
+    let review = entries.iter().find(|e| Some(e.id) == filed.review).unwrap();
+    assert_eq!(review.severity, hm::backlog::Severity::Minor);
+}
+
+fn close(fx: &Fx, id: i64, how: hm::backlog::Closing) {
+    hm::backlog::Backlog::open_waiting(&fx.repo, Duration::from_secs(5))
+        .unwrap()
+        .close(id, how, None, 5)
+        .unwrap();
+}
+
+#[test]
+fn a_gate_that_fails_again_after_done_is_filed_again() {
+    let fx = Fx::new("refile-gate", "merged", true);
+    fx.gate("exit 1\n");
+    let first = fx.run().unwrap().filed.unwrap().gate.unwrap();
+    assert_eq!(fx.run().unwrap().filed.unwrap().gate, Some(first));
+    close(&fx, first, hm::backlog::Closing::Done);
+    let again = fx.run().unwrap().filed.unwrap().gate.unwrap();
+    assert_ne!(again, first);
+    let entries = backlog(&fx);
+    let key = |id| entries.iter().find(|e| e.id == id).unwrap().clone();
+    assert_eq!(key(first).status, hm::backlog::Status::Done);
+    assert_eq!(key(first).source_key.as_deref(), Some("gate"));
+    assert_eq!(key(again).status, hm::backlog::Status::Open);
+    assert_eq!(key(again).source_key.as_deref(), Some("gate#2"));
+}
+
+#[test]
+fn a_dismissed_gate_entry_is_never_filed_again() {
+    let fx = Fx::new("refile-dismiss", "merged", true);
+    fx.gate("exit 1\n");
+    let first = fx.run().unwrap().filed.unwrap().gate.unwrap();
+    close(&fx, first, hm::backlog::Closing::Dismissed);
+    let n = backlog(&fx).len();
+    assert_eq!(fx.run().unwrap().filed.unwrap().gate, Some(first));
+    assert_eq!(backlog(&fx).len(), n);
+}
+
+#[test]
+fn a_missing_part_that_recurs_after_done_is_filed_again() {
+    let fx = Fx::new("refile-part", "merged", true);
+    let first = fx.run().unwrap().filed.unwrap().parts;
+    assert_eq!(first.len(), 2);
+    close(&fx, first[1], hm::backlog::Closing::Done);
+    let again = fx.run().unwrap().filed.unwrap().parts;
+    assert_eq!(again[0], first[0]);
+    assert_ne!(again[1], first[1]);
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 3);
+    let new = entries.iter().find(|e| e.id == again[1]).unwrap();
+    assert_eq!(new.status, hm::backlog::Status::Open);
+    assert!(new.source_key.as_deref().unwrap().ends_with("#2"));
+}
+
+#[test]
+fn a_review_that_did_not_run_is_filed_once() {
+    let fx = Fx::new("refile-review", "merged", true);
+    fx.codex("exit 1\n");
+    let first = fx.run().unwrap().filed.unwrap();
+    let id = first.review.unwrap();
+    assert!(first.gate.is_none() && first.parts.is_empty());
+    let second = fx.run().unwrap().filed.unwrap();
+    assert_eq!(second.review, Some(id));
     let entries = backlog(&fx);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].severity, hm::backlog::Severity::Serious);
+    assert_eq!(entries[0].source_key.as_deref(), Some("review"));
+    assert_eq!(entries[0].severity, hm::backlog::Severity::Minor);
+    assert_eq!(entries[0].title, "p1: the acceptance review did not run");
 }
 
 // The automatic mode and the did-not-run record.
@@ -782,7 +853,7 @@ fn an_automatic_run_without_a_matching_claim_does_nothing() {
 fn a_did_not_run_record_never_replaces_anything() {
     let fx = Fx::new("note", "cancelled", true);
     let dir = fx.plan_dir();
-    assert!(acceptance::note_did_not_run(&dir, "p1", "why").unwrap());
+    assert!(acceptance::note_did_not_run(&fx.repo, &dir, "p1", "why").unwrap());
     let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
     assert_eq!(v["gate"]["reason"], "why");
     assert_eq!(v["review"]["state"], "did not run");
@@ -790,21 +861,21 @@ fn a_did_not_run_record_never_replaces_anything() {
 
     // A stored result, readable or not, and a held lock, leave the file as it is.
     let before = fx.stored();
-    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(!acceptance::note_did_not_run(&fx.repo, &dir, "p1", "again").unwrap());
     assert_eq!(fx.stored(), before);
     std::fs::write(dir.join("acceptance.json"), "not json").unwrap();
-    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(!acceptance::note_did_not_run(&fx.repo, &dir, "p1", "again").unwrap());
     assert_eq!(fx.stored(), b"not json");
     std::fs::remove_file(dir.join("acceptance.json")).unwrap();
     let lock = std::fs::File::open(dir.join("acceptance.lock")).unwrap();
     lock.lock().unwrap();
-    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(!acceptance::note_did_not_run(&fx.repo, &dir, "p1", "again").unwrap());
     assert!(!dir.join("acceptance.json").exists());
     drop(lock);
 
     // A dangling link is something stored: it is not replaced.
     std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("acceptance.json")).unwrap();
-    assert!(!acceptance::note_did_not_run(&dir, "p1", "again").unwrap());
+    assert!(!acceptance::note_did_not_run(&fx.repo, &dir, "p1", "again").unwrap());
     assert!(
         std::fs::symlink_metadata(dir.join("acceptance.json"))
             .unwrap()

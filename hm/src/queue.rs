@@ -1020,7 +1020,7 @@ fn gate_need(backlog: &Connection, plan: &str) -> Option<Need> {
     let (id, title): (i64, String) = backlog
         .query_row(
             "SELECT id, title FROM entries
-             WHERE status = 'open' AND source_run = ?1 AND source_key = 'gate'
+             WHERE status = 'open' AND source_run = ?1 AND (source_key = 'gate' OR source_key LIKE 'gate#%')
              ORDER BY id LIMIT 1",
             [format!("acceptance:{plan}")],
             |r| Ok((r.get(0)?, r.get(1)?)),

@@ -210,3 +210,44 @@ fn queue_ignores_folders_that_are_not_plans() {
     assert!(text.contains("p1"), "{text}");
     assert!(!text.contains(".x") && !text.contains("notes"), "{text}");
 }
+
+fn preview_json(dir: &TempDir, repo: &Path, plan: &str) -> serde_json::Value {
+    let bare = dir.0.join("remote.git");
+    git(&dir.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let init = ["init", "--gate", "true", "--publish-repo", "org/repo"];
+    let o = hm(&init, repo);
+    assert!(o.status.success(), "{o:?}");
+    std::fs::write(dir.0.join("plan.yaml"), plan).unwrap();
+    std::fs::write(dir.0.join("goal.md"), "the goal\n").unwrap();
+    assert_eq!(out(&hm(&["plan", "import", "../plan.yaml"], repo)), "p1\n");
+    let o = hm(&["plan", "preview", "p1"], repo);
+    assert!(o.status.success(), "{o:?}");
+    serde_json::from_str(&out(&o)).unwrap()
+}
+
+#[test]
+fn preview_lists_the_criteria_in_plan_order_and_only_when_there_are_some() {
+    let dir = TempDir::new("plan-preview-criteria");
+    let repo = repo(&dir);
+    let plan = format!(
+        "version: 1\ngoal: goal.md\ncriteria:\n  - id: C1\n    text: First\n    tasks: [a, b]\n  \
+         - id: C2\n    text: Second\n    already: done before\ntasks:\n{}{}",
+        task("a"),
+        task("b")
+    );
+    let v = preview_json(&dir, &repo, &plan);
+    assert_eq!(
+        v["criteria"],
+        serde_json::json!([
+            {"id": "C1", "text": "First", "tasks": ["a", "b"]},
+            {"id": "C2", "text": "Second", "already": "done before"},
+        ])
+    );
+
+    let dir = TempDir::new("plan-preview-plain");
+    let repo = self::repo(&dir);
+    let plain = format!("version: 1\ngoal: goal.md\ntasks:\n{}", task("a"));
+    let v = preview_json(&dir, &repo, &plain);
+    assert!(v.get("criteria").is_none());
+}

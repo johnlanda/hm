@@ -284,7 +284,7 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     };
     let backlog = preview_backlog(repo, &loaded, goal_text.as_deref());
     let review = preview_review(repo, id, &bytes, &goal_state);
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "version": 1,
         "plan": id,
         "plan_hash": git::hash_bytes(repo, &bytes)?,
@@ -297,7 +297,11 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
         "backlog": backlog,
         "review": review,
         "forecast": forecast.json(),
-    }))
+    });
+    if let Some(json) = plan::criteria_json(&loaded) {
+        out["criteria"] = serde_json::from_str(&json)?;
+    }
+    Ok(out)
 }
 
 /// The backlog entries a preview shows, as context only: the goal's numbers,

@@ -286,6 +286,13 @@ P15. Actions that change what will happen open a dialog that shows exactly
      lines before `Tasks:`; under each task, after its `needs:` line, a
      line `starts: <text>` when the task's `forecast.text` is a string. A
      missing member shows nothing. The panel computes and parses nothing.
+     When the preview's `criteria` is a non-empty array, the dialog then
+     shows `Criteria (what you approve):` and, for each criterion, the
+     line `  <id>  <text>` and under it `    tasks: a, b` or
+     `    already: <reason>`, then an empty line; these lines come after
+     the forecast lines and before `Tasks:`, outside the `Context (not part
+     of what you approve):` block. The panel has no test for them; check
+     the dialog by hand.
 
      The Reword dialog shows the stalled attempt and the text of the task
      before, above the text after, as `--preview` reports them. The

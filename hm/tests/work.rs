@@ -2114,6 +2114,23 @@ fn a_plan_approved_while_watching_is_started_without_a_restart() {
     kill(w);
 }
 
+#[test]
+fn hm_pr_by_hand_raises_the_wake_counter_once() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
+    let f = s.work_all();
+    assert_eq!(f.code, Some(1), "{}", f.err);
+    let before = s.wake();
+    let o = s
+        .hm(&["pr", "--run-dir"])
+        .arg(s.runs().join(format!("{p1}-a-1")))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.task(&p1, "a").0, "pr_open");
+    assert_eq!(s.wake(), before + 1);
+}
+
 impl Setup {
     /// Import a plan of `(key, path)` tasks without approving it.
     fn plan_unapproved(&self, tasks: &[(&str, &str)]) -> String {

@@ -1585,7 +1585,8 @@ pub fn observed(
 
 /// Move a task from `pushing` to `pr_open` with `url`, in one immediate
 /// transaction. Returns false, changing nothing, when the task is in any
-/// other state or does not exist.
+/// other state or does not exist. When it moves the task it raises the wake
+/// counter in the same transaction; otherwise the counter does not move.
 pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str) -> Result<bool> {
     let tx = immediate(conn)?;
     let changed = tx.execute(
@@ -1593,6 +1594,9 @@ pub fn record_pr_open(conn: &mut Connection, plan_id: &str, key: &str, url: &str
          WHERE plan_id = ?1 AND key = ?2 AND state = 'pushing'",
         params![plan_id, key, url],
     )?;
+    if changed == 1 {
+        raise_wake(&tx)?;
+    }
     tx.commit()?;
     Ok(changed == 1)
 }
@@ -1787,7 +1791,8 @@ pub fn cancel(conn: &mut Connection, plan_id: &str, key: &str) -> Result<Cancell
 
 /// `cancel` that first checks `expect`; a mismatch changes nothing. With
 /// `ensure`, the rows of that plan's tasks are made in the same transaction,
-/// so a refusal leaves none behind.
+/// so a refusal leaves none behind. A cancel that succeeds raises the wake
+/// counter in the same transaction; a refused one raises nothing.
 pub fn cancel_expecting(
     conn: &mut Connection,
     plan_id: &str,
@@ -1824,6 +1829,7 @@ pub fn cancel_expecting(
         params![plan_id, key],
         |r| r.get(0),
     )?;
+    raise_wake(&tx)?;
     tx.commit()?;
     Ok(Cancelled {
         was,
@@ -4061,5 +4067,78 @@ mod tests {
         let seen = wake_count(&c).unwrap();
         assert!(record_leaving(&mut c, seen).unwrap());
         assert!(read_supervisor(&c).unwrap().unwrap().leaving);
+    }
+
+    fn set_task(c: &Connection, state: &str) {
+        c.execute(
+            "UPDATE tasks SET state = ?1, pr_url = 'https://x/pr/1' WHERE key = 'a'",
+            params![state],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cancel_raises_the_wake_counter_once_per_success() {
+        let (mut c, _, _) = setup();
+        let w0 = wake_count(&c).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
+        assert_eq!(state(&c, "a").0, "cancelled");
+        assert_eq!(wake_count(&c).unwrap(), w0 + 1);
+        cancel(&mut c, "p3", "a").unwrap();
+        assert_eq!(wake_count(&c).unwrap(), w0 + 2);
+
+        let (mut c, _, _) = setup();
+        set_task(&c, "pr_open");
+        let w0 = wake_count(&c).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
+        assert_eq!(state(&c, "a").0, "cancelling");
+        assert_eq!(wake_count(&c).unwrap(), w0 + 1);
+    }
+
+    #[test]
+    fn a_refused_cancel_leaves_the_wake_counter() {
+        let (mut c, _, _) = setup();
+        set_task(&c, "pr_open");
+        let w0 = wake_count(&c).unwrap();
+        let wrong = Expect {
+            approval: Some(Some(-1)),
+            attempt: None,
+        };
+        assert!(cancel_expecting(&mut c, "p3", "a", &wrong, None).is_err());
+        assert_eq!(wake_count(&c).unwrap(), w0);
+        assert_eq!(state(&c, "a").0, "pr_open");
+    }
+
+    #[test]
+    fn record_pr_open_raises_the_wake_counter_only_when_it_moves_a_task() {
+        let (mut c, _, _) = setup();
+        set_task(&c, "approved");
+        let w0 = wake_count(&c).unwrap();
+        assert!(!record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
+        assert_eq!(wake_count(&c).unwrap(), w0);
+        set_task(&c, "pushing");
+        assert!(record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
+        assert_eq!(wake_count(&c).unwrap(), w0 + 1);
+    }
+
+    #[test]
+    fn a_cancel_makes_a_leaving_watcher_pass_again() {
+        let (mut c, _, _) = setup();
+        set_task(&c, "pr_open");
+        write_supervisor(&mut c, 7, "repository", true, None).unwrap();
+        let seen = wake_count(&c).unwrap();
+        cancel(&mut c, "p3", "a").unwrap();
+        assert!(!record_leaving(&mut c, seen).unwrap());
+        assert!(!read_supervisor(&c).unwrap().unwrap().leaving);
+    }
+
+    #[test]
+    fn a_recorded_pull_request_makes_a_leaving_watcher_pass_again() {
+        let (mut c, _, _) = setup();
+        set_task(&c, "pushing");
+        write_supervisor(&mut c, 7, "p3", false, None).unwrap();
+        let seen = wake_count(&c).unwrap();
+        assert!(record_pr_open(&mut c, "p3", "a", "https://x/pr/1").unwrap());
+        assert!(!record_leaving(&mut c, seen).unwrap());
     }
 }

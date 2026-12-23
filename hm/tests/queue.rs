@@ -2861,3 +2861,94 @@ fn an_open_gate_entry_is_a_need_until_it_is_closed() {
     fx.ok(&["backlog", "close", "--id", &n.to_string()]);
     assert!(gate_lines(&fx).is_empty());
 }
+
+fn file_entry(fx: &Fx, plan: &str, key: &str) -> i64 {
+    use hm::backlog::{Backlog, Filer, NewEntry, Severity};
+    Backlog::open(&fx.repo)
+        .unwrap()
+        .file(&NewEntry {
+            title: format!("{plan}: {key}"),
+            detail: "tail".into(),
+            severity: Severity::Minor,
+            filed_by: Filer::Reviewer,
+            source_run: Some(format!("acceptance:{plan}")),
+            source_key: Some(key.into()),
+            commit: None,
+            created: 1,
+        })
+        .unwrap()
+}
+
+fn lines_of(fx: &Fx, kind: &str) -> Vec<Value> {
+    queue_json(fx)["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+fn want(kind: &str, id: &str, text: String) -> Value {
+    json!({"id": format!("{kind}:{id}"), "kind": kind, "text": text,
+        "plan": id, "key": null, "thread": null, "actions": []})
+}
+
+#[test]
+fn a_missing_part_is_a_need_until_its_entry_is_closed() {
+    let fx = Fx::new();
+    let (id, _) = finished_plan(&fx);
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+    let n = file_entry(&fx, &id, "part:three");
+    let m = file_entry(&fx, &id, "part:two");
+    let text = format!(
+        "the acceptance of {id} has 2 open entries (2 parts, 0 review not run): see backlog {n}, {m}"
+    );
+    let line = want("acceptance_gaps", &id, text.clone());
+    assert_eq!(lines_of(&fx, "acceptance_gaps"), [line]);
+    assert!(fx.ok(&["queue"]).contains(&format!("  {text}\n")));
+    fx.ok(&["backlog", "close", "--id", &n.to_string()]);
+    let text = format!(
+        "the acceptance of {id} has 1 open entries (1 parts, 0 review not run): see backlog {m}"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_gaps"),
+        [want("acceptance_gaps", &id, text)]
+    );
+    fx.ok(&["backlog", "close", "--id", &m.to_string()]);
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+}
+
+#[test]
+fn a_review_that_did_not_run_is_a_need_until_its_entry_is_dismissed() {
+    let fx = Fx::new();
+    let (id, _) = finished_plan(&fx);
+    let n = file_entry(&fx, &id, "review");
+    let text = format!(
+        "the acceptance of {id} has 1 open entries (0 parts, 1 review not run): see backlog {n}"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_gaps"),
+        [want("acceptance_gaps", &id, text)]
+    );
+    fx.ok(&["backlog", "close", "--id", &n.to_string(), "--dismiss"]);
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+}
+
+#[test]
+fn a_claimed_plan_with_no_record_is_a_need_until_a_record_is_stored() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    set_finish(&fx, &id, "owed", Some(7));
+    let text = format!(
+        "the acceptance of {id} was claimed and did not run: run `hm plan acceptance {id}`"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_unrun"),
+        [want("acceptance_unrun", &id, text)]
+    );
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let rec = acceptance_record(&id, done_review(), gate);
+    std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    assert!(lines_of(&fx, "acceptance_unrun").is_empty());
+}

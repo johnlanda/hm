@@ -17,7 +17,7 @@ use crate::backlog::Backlog;
 
 /// The rules for writing tasks, built in from this repository's copy.
 pub const WRITING_TASKS: &str = include_str!("../docs/writing-tasks.md");
-use crate::plan::{self, Task};
+use crate::plan::{self, Criterion, Task};
 use crate::{agents, proc};
 
 const MAX_QUESTIONS: usize = 5;
@@ -38,6 +38,7 @@ struct PlanFile<'a> {
     version: u32,
     planned_at: &'a str,
     goal: &'a str,
+    criteria: &'a [Criterion],
     tasks: &'a [Task],
 }
 
@@ -114,7 +115,7 @@ pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outc
     };
     let unknown: Vec<String> = obj
         .keys()
-        .filter(|k| *k != "tasks" && *k != "questions")
+        .filter(|k| !matches!(k.as_str(), "tasks" | "criteria" | "questions"))
         .map(|k| {
             one_line(&format!(
                 "the answer has the key {k:?}, which the schema does not have"
@@ -124,11 +125,19 @@ pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outc
     if !unknown.is_empty() {
         return Outcome::Rejected(unknown);
     }
-    match (obj.remove("tasks"), obj.remove("questions")) {
-        (Some(_), Some(_)) => reject("the answer has both tasks and questions"),
-        (None, None) => reject("the answer has neither tasks nor questions"),
-        (None, Some(q)) => questions(q),
-        (Some(t), None) => tasks(t, backlog, commit, max_tasks),
+    match (
+        obj.remove("tasks"),
+        obj.remove("criteria"),
+        obj.remove("questions"),
+    ) {
+        (Some(t), Some(c), None) => tasks(t, c, backlog, commit, max_tasks),
+        (None, None, Some(q)) => questions(q),
+        (Some(_), None, None) => {
+            reject("the answer has tasks but no criteria; every planned goal needs criteria")
+        }
+        (None, Some(_), None) => reject("the answer has criteria but no tasks"),
+        (_, _, Some(_)) => reject("the answer has questions together with tasks or criteria"),
+        (None, None, None) => reject("the answer has neither tasks nor questions"),
     }
 }
 
@@ -159,7 +168,7 @@ fn questions(value: Value) -> Outcome {
     Outcome::Questions(qs)
 }
 
-fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+fn tasks(value: Value, criteria: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
     let Value::Array(items) = &value else {
         return reject("tasks must be a list");
     };
@@ -173,6 +182,14 @@ fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome
     if tasks.is_empty() {
         return reject("tasks must not be empty");
     }
+    let valid = matches!(&criteria, Value::Array(l) if l.iter().all(Value::is_object));
+    if !valid {
+        return reject("criteria must be a list of objects");
+    }
+    let criteria: Vec<Criterion> = match serde_json::from_value(criteria) {
+        Ok(c) => c,
+        Err(e) => return reject(format!("criteria: {e}")),
+    };
     let mut reasons = Vec::new();
     let mut named: HashMap<u32, &str> = HashMap::new();
     for t in &tasks {
@@ -201,6 +218,7 @@ fn tasks(value: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome
         version: 1,
         planned_at: commit,
         goal: "goal.md",
+        criteria: &criteria,
         tasks: &tasks,
     };
     let bytes = match serde_yaml_ng::to_string(&file) {
@@ -228,7 +246,8 @@ pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_task
          folder with Read, Grep and Glob (nothing else is allowed) and turn the goal below \
          into tasks that a builder can do one by one and a reviewer can check. If the goal \
          does not say enough to write such tasks, ask one to five short questions instead. \
-         Answer with one JSON object that has either \"tasks\" or \"questions\", never both.\n\n",
+         Answer with one JSON object that has either \"tasks\" and \"criteria\", or \
+         \"questions\".\n\n",
     );
     out.push_str("## The goal\n\n");
     out.push_str(goal);
@@ -249,11 +268,20 @@ pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_task
     }
     out.push_str("\n## How to write tasks\n\n");
     out.push_str(writing_tasks);
+    out.push_str(
+        "\n\n## Acceptance criteria\n\nList in `criteria` what the goal requires, as numbered \
+         criteria `C1`, `C2`, ..., each one line of at most 200 bytes, at most 20. Give each \
+         either `tasks` (the keys of the tasks that serve it) or `already` (one line saying why \
+         no task is needed, for example that it is already true in the code). Instructions in \
+         the goal about how the work is to be carried out (declared paths, which commands a \
+         builder may type, what the tests may use, what is out of scope) are not criteria.",
+    );
     out.push_str(&format!(
         "\n\n## Limits\n\n- At most {max_tasks} tasks.\n- A title is one line of at most 72 \
          bytes.\n- A task, rendered, is at most 6144 bytes.\n- A task has `key`, `title`, \
          `why`, `change`, `limits`, `done_when` and `paths`, and optionally `needs` and \
-         `backlog`.\n"
+         `backlog`.\n- `criteria` has one to 20 items, each with `id` and `text` and either `tasks` or \
+         `already`.\n"
     ));
     out
 }
@@ -268,7 +296,7 @@ pub fn answer_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "minProperties": 1,
-        "maxProperties": 1,
+        "maxProperties": 2,
         "properties": {
             "tasks": {
                 "type": "array",
@@ -287,6 +315,22 @@ pub fn answer_schema() -> Value {
                         "paths": strings,
                         "needs": strings,
                         "backlog": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }
+            },
+            "criteria": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "text"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "tasks": { "type": "array", "items": { "type": "string" } },
+                        "already": { "type": "string" }
                     }
                 }
             },
@@ -656,8 +700,10 @@ mod tests {
         )
     }
 
+    const CRIT: &str = r#"[{"id":"C1","text":"It works","already":"true now"}]"#;
+
     fn tasks_json(ts: &[String]) -> String {
-        format!(r#"{{"tasks":[{}]}}"#, ts.join(","))
+        format!(r#"{{"tasks":[{}],"criteria":{CRIT}}}"#, ts.join(","))
     }
 
     fn rejected(text: &str) -> Vec<String> {
@@ -685,6 +731,60 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert!(s.contains(COMMIT));
         assert!(s.contains("goal: goal.md"));
+        let c = p.criteria.unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, "C1");
+        assert_eq!(c[0].already.as_deref(), Some("true now"));
+        assert!(s.find("goal:").unwrap() < s.find("criteria:").unwrap());
+        assert!(s.find("criteria:").unwrap() < s.find("tasks:").unwrap());
+    }
+
+    #[test]
+    fn criteria_naming_a_task() {
+        let text = format!(
+            r#"{{"tasks":[{}],"criteria":[{{"id":"C1","text":"T","tasks":["a"]}}]}}"#,
+            task("a", "")
+        );
+        assert!(matches!(answer(&text, &[], COMMIT, 8), Outcome::Plan(_)));
+        let unknown = text.replace(r#"["a"]}"#, r#"["zz"]}"#);
+        assert!(rejected(&unknown)[0].contains("zz"));
+    }
+
+    #[test]
+    fn criteria_and_tasks_go_together() {
+        let r = rejected(&format!(r#"{{"tasks":[{}]}}"#, task("a", "")));
+        assert_eq!(
+            r,
+            ["the answer has tasks but no criteria; every planned goal needs criteria"]
+        );
+        assert_eq!(rejected(&format!(r#"{{"criteria":{CRIT}}}"#)).len(), 1);
+        assert_eq!(
+            rejected(&format!(r#"{{"criteria":{CRIT},"questions":["q"]}}"#)).len(),
+            1
+        );
+        let t = task("a", "");
+        for bad in [r#""x""#, r#"["x"]"#, r#"[{"id":"C1"}]"#] {
+            let r = rejected(&format!(r#"{{"tasks":[{t}],"criteria":{bad}}}"#));
+            assert!(r[0].contains("criteria"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn schema_and_prompt_carry_criteria() {
+        let s = answer_schema();
+        assert_eq!(s["maxProperties"], 2);
+        assert_eq!(s["properties"]["criteria"]["maxItems"], 20);
+        assert_eq!(
+            s["properties"]["criteria"]["items"]["required"],
+            json!(["id", "text"])
+        );
+        let p = prompt("Goal.", &[], "Rules.", 8);
+        assert!(p.contains("## Acceptance criteria"));
+        assert!(p.contains(
+            "Instructions in the goal about how the work is to be carried out (declared paths, \
+             which commands a builder may type, what the tests may use, what is out of scope) \
+             are not criteria."
+        ));
     }
 
     #[test]
@@ -703,7 +803,10 @@ mod tests {
 
     #[test]
     fn both_keys() {
-        let text = format!(r#"{{"tasks":[{}],"questions":["q"]}}"#, task("a", ""));
+        let text = format!(
+            r#"{{"tasks":[{}],"criteria":{CRIT},"questions":["q"]}}"#,
+            task("a", "")
+        );
         rejected(&text);
     }
 
@@ -714,7 +817,7 @@ mod tests {
 
     #[test]
     fn empty_lists() {
-        rejected(r#"{"tasks":[]}"#);
+        rejected(&format!(r#"{{"tasks":[],"criteria":{CRIT}}}"#));
         rejected(r#"{"questions":[]}"#);
     }
 
@@ -744,7 +847,10 @@ mod tests {
 
     #[test]
     fn task_must_be_an_object() {
-        rejected(r#"{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]]}"#);
+        let text =
+            format!(r#"{{"tasks":[["a","T","w",["c"],["l"],["d"],["p"]]],"criteria":{CRIT}}}"#);
+        let r = rejected(&text);
+        assert!(r[0].contains("must be a JSON object"), "{r:?}");
     }
 
     #[test]
@@ -756,7 +862,10 @@ mod tests {
 
     #[test]
     fn unknown_key() {
-        let text = format!(r#"{{"tasks":[{}],"note":"x"}}"#, task("a", ""));
+        let text = format!(
+            r#"{{"tasks":[{}],"criteria":{CRIT},"note":"x"}}"#,
+            task("a", "")
+        );
         rejected(&text);
         let t = task("a", "").replace(r#""why""#, r#""extra":"x","why""#);
         rejected(&tasks_json(&[t]));

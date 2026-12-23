@@ -326,6 +326,26 @@ fn panel_looks_at_the_queue_after_cancel_and_pr() {
     );
 }
 
+#[test]
+fn approve_dialog_lists_the_criteria_between_the_forecast_and_the_tasks() {
+    let at = |needle: &str| {
+        MAIN_JS
+            .find(needle)
+            .unwrap_or_else(|| panic!("main.js lacks {needle}"))
+    };
+    let context = at("\"Context (not part of what you approve):\"");
+    let forecast = at("lines.push(d.forecast.summary, d.forecast.note, \"\")");
+    let heading = at("lines.push(\"Criteria (what you approve):\")");
+    let tasks = at("lines.push(\"Tasks:\")");
+    assert!(context < forecast && forecast < heading && heading < tasks);
+    let block = &MAIN_JS[heading..tasks];
+    assert!(MAIN_JS[forecast..heading].contains("Array.isArray(d.criteria) && d.criteria.length"));
+    assert!(block.contains("`  ${c.id}  ${c.text}`"));
+    assert!(block.contains("`    tasks: ${c.tasks.join(\", \")}`"));
+    assert!(block.contains("`    already: ${c.already}`"));
+    assert!(block.contains("lines.push(\"\")"));
+}
+
 struct Install {
     dir: TempDir,
 }

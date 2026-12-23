@@ -586,6 +586,14 @@ export default class Hm extends View {
             if (reason) lines.push(reason, "");
             if (context.length) lines.push("Context (not part of what you approve):", ...context, "");
             if (typeof d.forecast?.summary === "string" && typeof d.forecast?.note === "string") lines.push(d.forecast.summary, d.forecast.note, "");
+            if (Array.isArray(d.criteria) && d.criteria.length) {
+              lines.push("Criteria (what you approve):");
+              for (const c of d.criteria) {
+                lines.push(`  ${c.id}  ${c.text}`);
+                lines.push(Array.isArray(c.tasks) ? `    tasks: ${c.tasks.join(", ")}` : `    already: ${c.already}`);
+              }
+              lines.push("");
+            }
             lines.push("Tasks:");
             for (const k of d.tasks) {
               lines.push(`  ${k.key}  ${k.title ?? ""}`);

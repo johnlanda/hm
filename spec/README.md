@@ -27,7 +27,8 @@ Quint models of `hm`, checked with the simulator and with TLC.
   header are the code as it is; it was written after the code, to check it.
   `hm_super_ok` is the design and holds. `hm_super_today_cancel` and
   `hm_super_today_one_plan` are hm as it is and are reported as violated:
-  findings F1 and F2 in the header.
+  findings F1 and F2 in the header. `hm_super_one_plan_waited` is the fix
+  for F2 (rules H2a and H3a), checked before it is built, and holds.
 
 - `hm_start.qnt`: the start of one task while the person acts on its plan:
   the supervisor's reads and its one transaction, against an amendment

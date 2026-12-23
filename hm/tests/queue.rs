@@ -2861,3 +2861,170 @@ fn an_open_gate_entry_is_a_need_until_it_is_closed() {
     fx.ok(&["backlog", "close", "--id", &n.to_string()]);
     assert!(gate_lines(&fx).is_empty());
 }
+
+/// A finished plan `p1` with a goal and a bare remote, a fake gate and a fake
+/// `codex` whose body is `codex`; returns the plan id and what a run needs.
+fn acceptance_fx(codex: &str) -> (Fx, String, std::ffi::OsString) {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let bare = fx.root.0.join("remote.git");
+    git(
+        &fx.root.0,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &fx.repo,
+        &["remote", "set-url", "origin", bare.to_str().unwrap()],
+    );
+    git(&fx.repo, &["push", "-q", "origin", "main"]);
+    let tip = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&fx.repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let bin = fx.root.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(fx.root.0.join("gate.sh"), "true\n").unwrap();
+    let cfg = std::fs::read_to_string(fx.repo.join(".hm/config.yaml")).unwrap();
+    let gate = format!("gate: sh {}", fx.root.0.join("gate.sh").display());
+    std::fs::write(
+        fx.repo.join(".hm/config.yaml"),
+        cfg.replace("gate: \"true\"", &gate),
+    )
+    .unwrap();
+    std::fs::write(fx.root.0.join("goal.md"), "Add b.\n").unwrap();
+    let text = plan_text(&[("a", &[])]).replace("tasks:", "goal: goal.md\ntasks:");
+    let id = fx.import(&text);
+    fx.ok(&["plan", "approve", &id]);
+    let stored = plan::load_stored(&id, &fx.repo).unwrap();
+    let task = &stored.tasks[0];
+    let ap = approval::latest(&fx.repo, &id).unwrap().unwrap();
+    let cfg = hm::config::load(&fx.repo).unwrap().unwrap();
+    let mut conn = fx.db();
+    work::ensure_tasks(&mut conn, &id, &stored).unwrap();
+    let at = work::record_attempt(
+        &mut conn,
+        &NewAttempt {
+            plan_id: &id,
+            key: "a",
+            approval_id: ap.id,
+            run_root: &fx.runs(),
+            start_commit: tip.trim(),
+            task_text: &plan::render(task),
+            task_hash: &plan::task_hash(task).unwrap(),
+            config_text: &cfg.render().unwrap(),
+            publish_json: &serde_json::to_string(&ap.destination).unwrap(),
+            max_starts: 2,
+            parent_key: None,
+        },
+    )
+    .unwrap();
+    work::finish_attempt(
+        &mut conn,
+        &at.thread_id,
+        Outcome::Approved,
+        Some(tip.trim()),
+        None,
+    )
+    .unwrap();
+    drop(conn);
+    fx.set(
+        &id,
+        "a",
+        "merged",
+        None,
+        Some("https://github.com/org/repo/pull/1"),
+    );
+    let path = bin.join("codex");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n{codex}"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (fx, id, path.into())
+}
+
+fn run_acceptance(fx: &Fx, id: &str, path: &std::ffi::OsStr) -> hm::acceptance::Record {
+    hm::acceptance::run(&fx.repo, id, Some(path), Some(&fx.runs())).unwrap()
+}
+
+const MISSING: &str = r#"{"summary":"s","parts":[{"part":"adds b","verdict":"met","evidence":"e"},{"part":"adds d","verdict":"missing","evidence":"no d"}]}"#;
+
+fn lines_of(fx: &Fx, kind: &str) -> Vec<Value> {
+    queue_json(fx)["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+fn want(kind: &str, id: &str, text: String) -> Value {
+    json!({"id": format!("{kind}:{id}"), "kind": kind, "text": text,
+        "plan": id, "key": null, "thread": null, "actions": []})
+}
+
+#[test]
+fn a_missing_part_is_a_need_until_its_entry_is_closed() {
+    let (fx, id, path) = acceptance_fx(&format!("printf '%s' '{MISSING}' > \"$out\"\n"));
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+    let n = run_acceptance(&fx, &id, &path).filed.unwrap().parts[0];
+    let text = format!(
+        "the acceptance of {id} has 1 open entries (1 parts, 0 review not run): see backlog {n}"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_gaps"),
+        [want("acceptance_gaps", &id, text.clone())]
+    );
+    assert!(fx.ok(&["queue"]).contains(&format!("  {text}\n")));
+    fx.ok(&["backlog", "close", "--id", &n.to_string()]);
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+}
+
+#[test]
+fn a_review_that_did_not_run_is_a_need_until_its_entry_is_dismissed() {
+    let (fx, id, path) = acceptance_fx("exit 1\n");
+    let n = run_acceptance(&fx, &id, &path)
+        .filed
+        .unwrap()
+        .review
+        .unwrap();
+    let text = format!(
+        "the acceptance of {id} has 1 open entries (0 parts, 1 review not run): see backlog {n}"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_gaps"),
+        [want("acceptance_gaps", &id, text)]
+    );
+    fx.ok(&["backlog", "close", "--id", &n.to_string(), "--dismiss"]);
+    assert!(lines_of(&fx, "acceptance_gaps").is_empty());
+}
+
+#[test]
+fn a_claimed_plan_with_no_record_is_a_need_until_a_record_is_stored() {
+    let (fx, id, path) = acceptance_fx(&format!("printf '%s' '{MISSING}' > \"$out\"\n"));
+    set_finish(&fx, &id, "owed", Some(7));
+    let text = format!(
+        "the acceptance of {id} was claimed and did not run: run `hm plan acceptance {id}`"
+    );
+    assert_eq!(
+        lines_of(&fx, "acceptance_unrun"),
+        [want("acceptance_unrun", &id, text)]
+    );
+    run_acceptance(&fx, &id, &path);
+    assert!(lines_of(&fx, "acceptance_unrun").is_empty());
+}

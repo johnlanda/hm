@@ -197,7 +197,7 @@ pub struct Need {
 }
 
 /// The order of the kinds in the list.
-const NEED_KINDS: [&str; 9] = [
+const NEED_KINDS: [&str; 11] = [
     "needs_person",
     "publish",
     "blocked",
@@ -207,6 +207,8 @@ const NEED_KINDS: [&str; 9] = [
     "halted",
     "cleanup",
     "gate_fails",
+    "acceptance_gaps",
+    "acceptance_unrun",
 ];
 
 /// What `hm queue` shows: the plans and the facts about the supervisor.
@@ -1000,7 +1002,30 @@ fn needs_you(
                     .unwrap_or(0);
                 out.push((rank, i, usize::MAX, need));
             }
+            if let Some(need) = gaps_need(&backlog, &p.id) {
+                let rank = NEED_KINDS
+                    .iter()
+                    .position(|k| *k == "acceptance_gaps")
+                    .unwrap_or(0);
+                out.push((rank, i, usize::MAX, need));
+            }
         }
+    }
+    for (i, p) in plans.iter().enumerate().filter(|(_, p)| p.unrun) {
+        let rank = NEED_KINDS
+            .iter()
+            .position(|k| *k == "acceptance_unrun")
+            .unwrap_or(0);
+        let text = format!(
+            "the acceptance of {0} was claimed and did not run: run `hm plan acceptance {0}`",
+            p.id
+        );
+        out.push((
+            rank,
+            i,
+            usize::MAX,
+            plain_need("acceptance_unrun", &p.id, text),
+        ));
     }
     out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
     Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
@@ -1044,6 +1069,60 @@ fn gate_need(backlog: &Connection, plan: &str) -> Option<Need> {
         halted: None,
         pr_url: None,
     })
+}
+
+/// A need with only the common members.
+fn plain_need(kind: &'static str, plan: &str, text: String) -> Need {
+    Need {
+        id: format!("{kind}:{plan}"),
+        kind,
+        text,
+        plan: plan.to_string(),
+        key: None,
+        thread: None,
+        actions: Vec::new(),
+        run_dir: None,
+        abandon: None,
+        proposal: None,
+        halted: None,
+        pr_url: None,
+    }
+}
+
+/// The `acceptance_gaps` entry of plan `plan`: the backlog holds open entries
+/// filed by its acceptance for parts not met or a review that did not run.
+fn gaps_need(backlog: &Connection, plan: &str) -> Option<Need> {
+    let mut st = backlog
+        .prepare(
+            "SELECT id, source_key FROM entries
+             WHERE status = 'open' AND source_run = ?1
+               AND (source_key LIKE 'part:%' OR source_key = 'review' OR source_key LIKE 'review#%')
+             ORDER BY id",
+        )
+        .ok()?;
+    let rows: Vec<(i64, String)> = st
+        .query_map([format!("acceptance:{plan}")], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok()?
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    // The same match as the query: LIKE ignores the case of ASCII letters.
+    let parts = rows
+        .iter()
+        .filter(|(_, k)| k.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("part:")))
+        .count();
+    let ids: Vec<String> = rows.iter().map(|(id, _)| id.to_string()).collect();
+    let text = format!(
+        "the acceptance of {plan} has {} open entries ({parts} parts, {} review not run): see backlog {}",
+        rows.len(),
+        rows.len() - parts,
+        ids.join(", ")
+    );
+    Some(plain_need("acceptance_gaps", plan, text))
 }
 
 /// The `merge` entry of plan `p`, with the position of its first task: the

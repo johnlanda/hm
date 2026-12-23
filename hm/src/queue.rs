@@ -1110,7 +1110,11 @@ fn gaps_need(backlog: &Connection, plan: &str) -> Option<Need> {
     if rows.is_empty() {
         return None;
     }
-    let parts = rows.iter().filter(|(_, k)| k.starts_with("part:")).count();
+    // The same match as the query: LIKE ignores the case of ASCII letters.
+    let parts = rows
+        .iter()
+        .filter(|(_, k)| k.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("part:")))
+        .count();
     let ids: Vec<String> = rows.iter().map(|(id, _)| id.to_string()).collect();
     let text = format!(
         "the acceptance of {plan} has {} open entries ({parts} parts, {} review not run): see backlog {}",

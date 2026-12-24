@@ -694,6 +694,11 @@ fn event_line(fx: &Fx, n: usize) -> serde_json::Value {
     serde_json::from_str(text.lines().nth(n).unwrap()).unwrap()
 }
 
+fn raw_line(fx: &Fx, n: usize) -> String {
+    let text = std::fs::read_to_string(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
+    text.lines().nth(n).unwrap().to_string()
+}
+
 fn gate_entries(fx: &Fx) -> Vec<hm::backlog::Entry> {
     backlog(fx)
         .into_iter()
@@ -714,6 +719,15 @@ fn a_failed_gate_is_stored_and_filed_before_the_review() {
         assert_eq!(line["type"], "hm.acceptance.gate");
         assert_eq!(line["commit"], fx.tip.as_str());
         assert_eq!(line["gate"]["state"], "failed");
+        let raw = raw_line(fx, 1);
+        assert!(
+            raw.starts_with(&format!(
+                "{{\"type\":\"hm.acceptance.gate\",\"commit\":\"{}\",\"gate\":{{\"state\":\"failed\",\"duration_ms\":",
+                fx.tip
+            )),
+            "{raw}"
+        );
+        assert!(raw.contains(",\"tail\":\""), "{raw}");
         let entries = gate_entries(fx);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].source_key.as_deref(), Some("gate"));

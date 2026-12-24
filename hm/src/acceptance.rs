@@ -857,8 +857,22 @@ fn note_gate(events: Option<&mut File>, commit: &str, gate: &GateResult) {
     let Some(file) = events else {
         return;
     };
-    let line = json!({"type": "hm.acceptance.gate", "commit": commit, "gate": gate});
-    let written = writeln!(file, "{line}").and_then(|()| file.sync_data());
+    /// Fields in the order of the stored line.
+    #[derive(Serialize)]
+    struct GateLine<'a> {
+        r#type: &'static str,
+        commit: &'a str,
+        gate: &'a GateResult,
+    }
+    let line = GateLine {
+        r#type: "hm.acceptance.gate",
+        commit,
+        gate,
+    };
+    let written = serde_json::to_string(&line)
+        .map_err(std::io::Error::other)
+        .and_then(|line| writeln!(file, "{line}"))
+        .and_then(|()| file.sync_data());
     if let Err(e) = written {
         eprintln!("acceptance: the gate outcome was not stored: {e}");
     }

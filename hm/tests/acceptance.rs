@@ -639,21 +639,136 @@ fn a_refusal_does_not_touch_the_database() {
     assert_eq!(entries(&dir), names);
 }
 
-#[test]
-fn an_events_file_that_cannot_be_written_stops_the_run() {
-    let fx = Fx::new("events", "merged", true);
-    std::fs::create_dir(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
-    let e = fx.run().unwrap_err();
-    assert!(e.to_string().contains("acceptance.events.jsonl"), "{e}");
-    assert!(!fx.plan_dir().join("acceptance.json").exists());
-    assert!(!fx.state().join("codex_head").exists());
-}
-
 fn backlog(fx: &Fx) -> Vec<hm::backlog::Entry> {
     hm::backlog::Backlog::open_waiting(&fx.repo, Duration::from_secs(5))
         .unwrap()
         .list(hm::backlog::Filter::All)
         .unwrap()
+}
+
+#[test]
+fn an_events_file_that_cannot_be_written_does_not_stop_the_run() {
+    let fx = Fx::new("events", "merged", true);
+    fx.gate("exit 1\n");
+    std::fs::create_dir(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
+    let r = fx.run().unwrap();
+    assert!(is_done(&r), "{r:?}");
+    assert!(fx.plan_dir().join("acceptance.json").exists());
+    assert!(fx.state().join("codex_head").exists());
+    let gates: Vec<_> = backlog(&fx)
+        .into_iter()
+        .filter(|e| e.source_key.as_deref() == Some("gate"))
+        .collect();
+    assert_eq!(gates.len(), 1);
+    assert_eq!(r.filed.unwrap().gate, Some(gates[0].id));
+}
+
+/// Run with a codex that waits for a `go` file; `during` runs while it waits.
+fn while_codex_waits(fx: &Fx, during: impl FnOnce(&Fx)) -> acceptance::Record {
+    fx.codex(
+        "touch \"$d/marker\"\nwhile [ ! -e \"$d/go\" ]; do sleep 0.05; done\n\
+         cat \"$d/answer\" > \"$out\"\n",
+    );
+    std::thread::scope(|s| {
+        let run = s.spawn(|| fx.run());
+        let start = Instant::now();
+        while !fx.state().join("marker").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "codex never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| during(fx)));
+        std::fs::write(fx.state().join("go"), "").unwrap();
+        let record = run.join().unwrap().unwrap();
+        if let Err(p) = guard {
+            std::panic::resume_unwind(p);
+        }
+        record
+    })
+}
+
+fn event_line(fx: &Fx, n: usize) -> serde_json::Value {
+    let text = std::fs::read_to_string(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
+    serde_json::from_str(text.lines().nth(n).unwrap()).unwrap()
+}
+
+fn raw_line(fx: &Fx, n: usize) -> String {
+    let text = std::fs::read_to_string(fx.plan_dir().join("acceptance.events.jsonl")).unwrap();
+    text.lines().nth(n).unwrap().to_string()
+}
+
+fn gate_entries(fx: &Fx) -> Vec<hm::backlog::Entry> {
+    backlog(fx)
+        .into_iter()
+        .filter(|e| {
+            e.source_key
+                .as_deref()
+                .is_some_and(|k| k == "gate" || k.starts_with("gate#"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_gate_is_stored_and_filed_before_the_review() {
+    let fx = Fx::new("early", "merged", true);
+    fx.gate("echo boom >&2\nexit 1\n");
+    let r = while_codex_waits(&fx, |fx| {
+        let line = event_line(fx, 1);
+        assert_eq!(line["type"], "hm.acceptance.gate");
+        assert_eq!(line["commit"], fx.tip.as_str());
+        assert_eq!(line["gate"]["state"], "failed");
+        let raw = raw_line(fx, 1);
+        assert!(
+            raw.starts_with(&format!(
+                "{{\"type\":\"hm.acceptance.gate\",\"commit\":\"{}\",\"gate\":{{\"state\":\"failed\",\"duration_ms\":",
+                fx.tip
+            )),
+            "{raw}"
+        );
+        assert!(raw.contains(",\"tail\":\""), "{raw}");
+        let entries = gate_entries(fx);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_key.as_deref(), Some("gate"));
+    });
+    let entries = gate_entries(&fx);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(r.filed.unwrap().gate, Some(entries[0].id));
+}
+
+#[test]
+fn an_early_gate_entry_marked_done_is_reused_at_the_end() {
+    let fx = Fx::new("early-done", "merged", true);
+    fx.gate("exit 1\n");
+    let mut early = 0;
+    let r = while_codex_waits(&fx, |fx| {
+        early = gate_entries(fx)[0].id;
+        close(fx, early, hm::backlog::Closing::Done);
+    });
+    assert_eq!(gate_entries(&fx).len(), 1);
+    assert_eq!(r.filed.unwrap().gate, Some(early));
+}
+
+#[test]
+fn a_passed_gate_is_stored_and_not_filed() {
+    let fx = Fx::new("early-pass", "merged", true);
+    while_codex_waits(&fx, |fx| {
+        let line = event_line(fx, 1);
+        assert_eq!(line["type"], "hm.acceptance.gate");
+        assert_eq!(line["commit"], fx.tip.as_str());
+        assert_eq!(line["gate"]["state"], "passed");
+    });
+    assert!(gate_entries(&fx).is_empty());
+}
+
+#[test]
+fn an_earlier_stored_record_is_kept_while_the_review_runs() {
+    let fx = Fx::new("early-keep", "merged", true);
+    fx.run().unwrap();
+    let before = fx.stored();
+    std::fs::remove_file(fx.state().join("marker")).ok();
+    while_codex_waits(&fx, |fx| assert_eq!(fx.stored(), before));
 }
 
 #[test]
@@ -729,7 +844,7 @@ fn a_criterion_is_filed_under_its_id_and_a_rerun_finds_it() {
         ],
         vec![],
     );
-    let first = acceptance::file_entries(&fx.repo, &r).unwrap();
+    let first = acceptance::file_entries(&fx.repo, &r, None).unwrap();
     assert_eq!(first.parts.len(), 1);
     assert!(first.observations.is_empty());
     let entries = backlog(&fx);
@@ -739,7 +854,7 @@ fn a_criterion_is_filed_under_its_id_and_a_rerun_finds_it() {
     assert_eq!(e.source_run.as_deref(), Some("acceptance:p1"));
     assert_eq!(e.title, "p1: missing: C2 adds c");
     assert_eq!(e.detail, "adds c\n\nev");
-    let again = acceptance::file_entries(&fx.repo, &r).unwrap();
+    let again = acceptance::file_entries(&fx.repo, &r, None).unwrap();
     assert_eq!(again.parts, first.parts);
     assert_eq!(backlog(&fx).len(), 1);
 }
@@ -752,7 +867,7 @@ fn observations_and_parts_without_ids_are_filed_by_hash() {
         vec![part(None, "adds d", Verdict::Partly)],
         vec!["docs too"],
     );
-    let filed = acceptance::file_entries(&fx.repo, &r).unwrap();
+    let filed = acceptance::file_entries(&fx.repo, &r, None).unwrap();
     assert_eq!((filed.parts.len(), filed.observations.len()), (1, 1));
     let entries = backlog(&fx);
     let find = |id| entries.iter().find(|e| e.id == id).unwrap();
@@ -766,7 +881,7 @@ fn observations_and_parts_without_ids_are_filed_by_hash() {
     assert_eq!(o.severity, hm::backlog::Severity::Minor);
     assert_eq!(o.title, "p1: observation: docs too");
     assert_eq!(o.detail, "docs too");
-    let again = acceptance::file_entries(&fx.repo, &r).unwrap();
+    let again = acceptance::file_entries(&fx.repo, &r, None).unwrap();
     assert_eq!(again.observations, filed.observations);
     assert_eq!(backlog(&fx).len(), 2);
 }

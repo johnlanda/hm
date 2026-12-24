@@ -1102,7 +1102,7 @@ fn gaps_need(backlog: &Connection, plan: &str) -> Option<Need> {
         .prepare(
             "SELECT id, source_key FROM entries
              WHERE status = 'open' AND source_run = ?1
-               AND (source_key LIKE 'part:%' OR source_key = 'review' OR source_key LIKE 'review#%')
+               AND (source_key LIKE 'part:%' OR source_key LIKE 'criterion:%' OR source_key = 'review' OR source_key LIKE 'review#%')
              ORDER BY id",
         )
         .ok()?;
@@ -1119,7 +1119,10 @@ fn gaps_need(backlog: &Connection, plan: &str) -> Option<Need> {
     // The same match as the query: LIKE ignores the case of ASCII letters.
     let parts = rows
         .iter()
-        .filter(|(_, k)| k.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("part:")))
+        .filter(|(_, k)| {
+            let starts = |p: &str| k.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+            starts("part:") || starts("criterion:")
+        })
         .count();
     let ids: Vec<String> = rows.iter().map(|(id, _)| id.to_string()).collect();
     let text = format!(

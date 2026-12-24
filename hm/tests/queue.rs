@@ -3016,6 +3016,34 @@ fn a_missing_part_is_a_need_until_its_entry_is_closed() {
 }
 
 #[test]
+fn criterion_and_observation_entries_are_counted_as_parts() {
+    let (fx, id, path) = acceptance_fx("exit 1\n");
+    let _ = path;
+    let mut b = hm::backlog::Backlog::open(&fx.repo).unwrap();
+    let mut file = |key: &str| {
+        b.file(&hm::backlog::NewEntry {
+            title: key.into(),
+            detail: "d".into(),
+            severity: hm::backlog::Severity::Minor,
+            filed_by: hm::backlog::Filer::Reviewer,
+            source_run: Some(format!("acceptance:{id}")),
+            source_key: Some(key.into()),
+            commit: None,
+            created: 1,
+        })
+        .unwrap()
+    };
+    let (c, o) = (file("criterion:C1"), file("part:abc"));
+    let lines = lines_of(&fx, "acceptance_gaps");
+    let text = lines[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("has 2 open entries (2 parts, 0 review not run)"),
+        "{text}"
+    );
+    assert!(text.ends_with(&format!("{c}, {o}")), "{text}");
+}
+
+#[test]
 fn a_review_that_did_not_run_is_a_need_until_its_entry_is_dismissed() {
     let (fx, id, path) = acceptance_fx("exit 1\n");
     let n = run_acceptance(&fx, &id, &path)

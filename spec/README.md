@@ -15,7 +15,8 @@ Quint models of `hm`, checked with the simulator and with TLC.
 - `hm_accept.qnt`: the acceptance review of one plan, after its last task
   ends: the finish record, the claim, the detached automatic run, a run by
   hand, the lock and the stored result, with a supervisor that can die at
-  any step. Rules A1 to A6 in its header are the design. It was written
+  any step. Rules A1 to A7 in its header are the design; A7 says a result never
+  has verdicts on acceptance criteria that were not approved. It was written
   before the plan that builds it, so that crash and race arguments are
   settled by the checker. Each `hm_accept_bug_*` module weakens one rule and
   must be reported as violated; each `never*` value is a witness that must

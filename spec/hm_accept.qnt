@@ -36,6 +36,16 @@
 //       and there is no record at all. It never replaces anything.
 //   A6  A run by hand is possible for any finished plan with a merged task
 //       and a stored goal, whatever its finish record says.
+//   A7  (December 23, 2026, with the plan that gives a goal numbered
+//       acceptance criteria.) A stored result never carries verdicts on
+//       criteria the person did not approve. The approved criteria never
+//       change: a new approval or an amendment with other criteria is
+//       refused, so they are a constant here and only the plan file can
+//       differ from them. A run reads the file once, when it takes the lock.
+//       If what it read differs from the approved criteria it asks no
+//       reviewer and its result has no verdicts (the gate part is still
+//       there). The verdicts it writes are on what it read then, not on the
+//       file as it is when the run ends.
 //
 // Not modelled: the two steps inside a run (gate, then reviewer; a run is
 // one result here), the backlog entries and the needs_you line they produce,
@@ -50,6 +60,8 @@ module hm_accept {
   const KEEP_UNTIL_REPLACED: bool   // false: a run deletes the earlier result when it starts (A4)
   const SCAN_ALL: bool              // false: only plans whose approval verifies today are looked at (A1)
   const ACCEPT_ON: bool             // the approved configuration's work.acceptance
+  const CHECK_CRITERIA: bool        // false: a run does not compare the file's criteria with the approved ones (A7)
+  const READ_ONCE: bool             // false: a run reads the plan file again when it asks the reviewer (A7)
 
   type Row = NoRow | Earlier | NoMerged | Off | Owed
   type Stage =
@@ -74,6 +86,10 @@ module hm_accept {
     manual: Stage,      // a run by hand
     lockFile: bool,     // the lock file exists; it is never deleted
     rec: Stored,           // the stored result
+    file: int,          // the criteria in the plan file: 0 the approved ones, 1 edited
+    autoSaw: int,       // what the automatic run read when it took the lock; -1 not running
+    manualSaw: int,     // the same for a run by hand
+    verdictsOn: int,    // the criteria the stored result's verdicts are on; -1 it has none
     autoRuns: int,      // automatic runs launched, ever
     bad: Set[str],      // what went wrong, recorded when it happens
   }
@@ -90,7 +106,15 @@ module hm_accept {
   pure def lost(old: Stored, new: Stored): Set[str] =
     if (old == Result and new != Result) Set("a result was replaced by something that is not a result")
     else Set()
-  def withRec(r: Stored): State = { ...s, rec: r, bad: s.bad.union(lost(s.rec, r)) }
+  def withRec(r: Stored): State =
+    { ...s, rec: r, bad: s.bad.union(lost(s.rec, r)),
+      verdictsOn: if (r == Result) s.verdictsOn else -1 }
+  // A7: the state after a run that read `saw` at its start writes its result.
+  def written(saw: int): State = {
+    val judged = if (READ_ONCE) saw else s.file
+    val asked = not(CHECK_CRITERIA) or saw == 0
+    { ...withRec(Result), verdictsOn: if (asked) judged else -1 }
+  }
 
   // A5: the state after someone tries to leave a "did not run" record.
   val canNote: bool = not(lockHeld) and (NOTRUN_ONLY_IF_EMPTY implies s.rec == NoRec)
@@ -116,6 +140,7 @@ module hm_accept {
       row: if (before) Earlier else NoRow,
       claimed: false, up: true, pending: false, unclaimed: false, handle: false,
       auto: Idle, manual: Idle, lockFile: false, rec: NoRec, autoRuns: 0, bad: Set(),
+      file: 0, autoSaw: -1, manualSaw: -1, verdictsOn: -1,
     }
   }
 
@@ -129,6 +154,8 @@ module hm_accept {
   action lateMerge = all { s.finished, not(s.merged), s' = { ...s, merged: true } }
   action configChanges = all { s' = { ...s, served: not(s.served) } }
   action goalLost = all { s.goal, s' = { ...s, goal: false } }
+  // Someone edits the criteria in the plan file, or puts the approved ones back.
+  action fileEdited = all { s' = { ...s, file: 1 - s.file } }
 
   action crash = all {
     s.up, s' = { ...s, up: false, pending: false, unclaimed: false, handle: false },
@@ -185,31 +212,31 @@ module hm_accept {
 
   action autoEnters = all {
     s.auto == Starting, not(lockHeld),
-    s' = if (runnable) { ...entered, auto: Working, lockFile: true }
+    s' = if (runnable) { ...entered, auto: Working, lockFile: true, autoSaw: s.file }
          // refused: an automatic run records why, under the lock (A5)
          else { ...noted, auto: Idle, lockFile: true },
   }
   // A3: the lock is held by a run by hand.
   action autoFindsLock = all { s.auto == Starting, lockHeld, s' = { ...s, auto: Idle } }
-  action autoWrites = all { s.auto == Working, s' = { ...withRec(Result), auto: Filing } }
-  action autoEnds = all { s.auto == Filing, s' = { ...s, auto: Idle } }
-  action autoDies = all { s.auto != Idle, s' = { ...s, auto: Idle } }
+  action autoWrites = all { s.auto == Working, s' = { ...written(s.autoSaw), auto: Filing } }
+  action autoEnds = all { s.auto == Filing, s' = { ...s, auto: Idle, autoSaw: -1 } }
+  action autoDies = all { s.auto != Idle, s' = { ...s, auto: Idle, autoSaw: -1 } }
 
   // -------------------------------------------------------------- a run by hand
 
   // A6. Refused, writing nothing, when it is not runnable or the lock is held.
   action manualEnters = all {
     s.manual == Idle, runnable, not(lockHeld),
-    s' = { ...entered, manual: Working, lockFile: true },
+    s' = { ...entered, manual: Working, lockFile: true, manualSaw: s.file },
   }
-  action manualWrites = all { s.manual == Working, s' = { ...withRec(Result), manual: Filing } }
-  action manualEnds = all { s.manual == Filing, s' = { ...s, manual: Idle } }
-  action manualDies = all { s.manual != Idle, s' = { ...s, manual: Idle } }
+  action manualWrites = all { s.manual == Working, s' = { ...written(s.manualSaw), manual: Filing } }
+  action manualEnds = all { s.manual == Filing, s' = { ...s, manual: Idle, manualSaw: -1 } }
+  action manualDies = all { s.manual != Idle, s' = { ...s, manual: Idle, manualSaw: -1 } }
 
   action step = {
     nondet m = Set(true, false).oneOf()
     any {
-      lastTaskEnds(m), taskReopens, lateMerge, configChanges, goalLost, crash, restart,
+      lastTaskEnds(m), taskReopens, lateMerge, configChanges, goalLost, fileEdited, crash, restart,
       recordFinish, claim, launch, launchRefused, launchFails, launchFirst, claimAfter, reap,
       autoEnters, autoFindsLock, autoWrites, autoEnds, autoDies,
       manualEnters, manualWrites, manualEnds, manualDies,
@@ -238,9 +265,12 @@ module hm_accept {
     not(s.up) implies (not(s.pending) and not(s.unclaimed) and not(s.handle)),
   }
 
+  // A7: no stored result has verdicts on criteria that were not approved.
+  val onlyApprovedJudged: bool = s.verdictsOn != 1
+
   val safety: bool = and {
     nothingBad, oneAutomaticRun, onlyOwed, earlierNeverRuns, oneRunAtATime,
-    finishRecordable, claimShown, memoryMatches,
+    finishRecordable, claimShown, memoryMatches, onlyApprovedJudged,
   }
 
   // Witnesses: each is expected to be VIOLATED, showing the state is reachable.
@@ -251,6 +281,8 @@ module hm_accept {
   val neverAutomaticResult: bool = not(s.rec == Result and s.autoRuns == 1 and s.auto == Idle)
   val neverResultForEarlier: bool = not(s.row == Earlier and s.rec == Result)
   val neverNotRun: bool = s.rec != NotRun
+  // A7's refusal: a result with no verdicts, because the file's criteria differed.
+  val neverResultWithoutVerdicts: bool = not(s.rec == Result and s.verdictsOn == -1)
   // The automatic run replaces a result of a run by hand: allowed, and reachable.
   val neverBothRan: bool = not(s.autoRuns == 1 and s.rec == Result and s.manual == Idle and s.lockFile and s.row == Owed and s.auto == Filing)
 }
@@ -259,13 +291,15 @@ module hm_accept {
 
 module hm_accept_ok {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = true, ACCEPT_ON = true).*
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
 }
 
 // The approved configuration turns the automatic review off.
 module hm_accept_off {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = true, ACCEPT_ON = false).*
+                   SCAN_ALL = true, ACCEPT_ON = false,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
   val neverAutomatic: bool = s.autoRuns == 0 and not(s.claimed)
 }
 
@@ -273,20 +307,23 @@ module hm_accept_off {
 // `oneAutomaticRun` is violated.
 module hm_accept_bug_launch_first {
   import hm_accept(CLAIM_FIRST = false, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = true, ACCEPT_ON = true).*
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
 }
 
 // A "did not run" record may replace a result. `nothingBad` is violated.
 module hm_accept_bug_notrun_replaces {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = false, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = true, ACCEPT_ON = true).*
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
 }
 
 // A run deletes the earlier result when it starts; a run that dies loses it.
 // `nothingBad` is violated.
 module hm_accept_bug_delete_at_start {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = false,
-                   SCAN_ALL = true, ACCEPT_ON = true).*
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
 }
 
 // Only plans whose approval verifies today are looked at: a plan whose
@@ -294,19 +331,38 @@ module hm_accept_bug_delete_at_start {
 // `finishRecordable` is violated.
 module hm_accept_bug_served_only {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = false, ACCEPT_ON = true).*
+                   SCAN_ALL = false, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
+}
+
+// A run does not compare the file's criteria with the approved ones: an
+// edited file is judged. `onlyApprovedJudged` is violated.
+module hm_accept_bug_no_criteria_check {
+  import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = false, READ_ONCE = true).*
+}
+
+// A run compares at its start and reads the file again for the reviewer: an
+// edit between the two is judged. `onlyApprovedJudged` is violated.
+module hm_accept_bug_read_twice {
+  import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = false).*
 }
 
 // ---------------------------------------------------------------- scenarios
 
 module hm_accept_test {
   import hm_accept(CLAIM_FIRST = true, NOTRUN_ONLY_IF_EMPTY = true, KEEP_UNTIL_REPLACED = true,
-                   SCAN_ALL = true, ACCEPT_ON = true).*
+                   SCAN_ALL = true, ACCEPT_ON = true,
+                   CHECK_CRITERIA = true, READ_ONCE = true).*
 
   action fresh = s' = {
     finished: false, merged: false, served: true, goal: true, row: NoRow,
     claimed: false, up: true, pending: false, unclaimed: false, handle: false,
     auto: Idle, manual: Idle, lockFile: false, rec: NoRec, autoRuns: 0, bad: Set(),
+      file: 0, autoSaw: -1, manualSaw: -1, verdictsOn: -1,
   }
   run toOwed = fresh.then(lastTaskEnds(true)).then(recordFinish).expect(s.row == Owed)
 
@@ -372,4 +428,14 @@ module hm_accept_test {
       .expect(s.row == NoMerged)
       .then(manualEnters).then(manualWrites).then(manualEnds)
       .expect(s.rec == Result and s.autoRuns == 0 and safety)
+
+  // The file's criteria were edited before the run: no reviewer, no verdicts (A7).
+  run editedCriteriaAreNotJudgedTest =
+    toOwed.then(fileEdited).then(manualEnters).then(manualWrites).then(manualEnds)
+      .expect(s.rec == Result and s.verdictsOn == -1 and safety)
+
+  // The file is edited while a run works: its verdicts are on what it read (A7).
+  run editDuringRunIsNotJudgedTest =
+    toOwed.then(manualEnters).then(fileEdited).then(manualWrites).then(manualEnds)
+      .expect(s.rec == Result and s.verdictsOn == 0 and safety)
 }

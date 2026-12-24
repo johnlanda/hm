@@ -418,6 +418,62 @@ fn a_later_run_that_left_no_result_is_named_beside_the_earlier_record() {
     );
 }
 
+const GATE_LINE: &str = "{\"type\":\"hm.acceptance.gate\",\"commit\":\"abc123\",\"gate\":{\"state\":\"failed\",\"duration_ms\":1,\"tail\":\"t\"}}\n";
+
+#[test]
+fn a_later_run_names_the_gate_it_stored() {
+    let root = TempDir::new("peek-plan-acceptance-gate");
+    let (dir, _) = stored(&root);
+    let review = json!({"state": "done", "summary": "s", "parts": [
+        {"part": "a", "verdict": "partly", "evidence": "e"}]});
+    write_acceptance(&dir, review, json!({"state": "passed", "duration_ms": 1}));
+    std::fs::write(dir.join("acceptance.lock"), "").unwrap();
+    let start = "{\"type\":\"hm.acceptance\",\"started_at\":7200}\n";
+    std::fs::write(
+        dir.join("acceptance.events.jsonl"),
+        format!("{start}{GATE_LINE}"),
+    )
+    .unwrap();
+    let (_, out, _) = peek(&dir, false);
+    assert_eq!(
+        out,
+        "acceptance review p7\nstarted 1970-01-01 01:00:00Z\n\n\
+         ended: 0 met, 1 partly, 0 missing; gate passed\n\
+         a later run started 1970-01-01 02:00:00Z and ended without a result\n\
+         its gate: failed at abc123\n"
+    );
+    // A gate line with no commit, or another state, is skipped.
+    let no_commit = "{\"type\":\"hm.acceptance.gate\",\"gate\":{\"state\":\"failed\"}}\n";
+    let odd = "{\"type\":\"hm.acceptance.gate\",\"commit\":\"c\",\"gate\":{\"state\":\"weird\"}}\n";
+    std::fs::write(
+        dir.join("acceptance.events.jsonl"),
+        format!("{start}{no_commit}{odd}"),
+    )
+    .unwrap();
+    let (_, out, _) = peek(&dir, false);
+    assert!(!out.contains("its gate:"), "{out}");
+    assert!(out.ends_with("ended without a result\n"), "{out}");
+}
+
+#[test]
+fn an_interrupted_first_run_names_the_gate_it_stored() {
+    let root = TempDir::new("peek-plan-acceptance-first-gate");
+    let (dir, _) = stored(&root);
+    std::fs::write(dir.join("acceptance.lock"), "").unwrap();
+    std::fs::write(
+        dir.join("acceptance.events.jsonl"),
+        format!("{{\"type\":\"hm.acceptance\",\"started_at\":7200}}\n{GATE_LINE}"),
+    )
+    .unwrap();
+    let out = peek_ending(&dir, "ended:");
+    assert!(
+        out.ends_with(
+            "ended: did not run: the acceptance ended without a record\nits gate: failed at abc123\n"
+        ),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_first_line_of_another_type_gives_started_unknown() {
     let root = TempDir::new("peek-plan-type");

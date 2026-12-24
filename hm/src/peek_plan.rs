@@ -32,11 +32,30 @@ pub(crate) fn acceptance(dir: &Path) -> Result<Parts> {
         .and_then(|l| serde_json::from_slice::<Value>(l).ok())
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("hm.acceptance"))
         .and_then(|v| v.get("started_at")?.as_i64());
+    // The gate outcome the interrupted run stored before its review.
+    let gate_line = events.as_deref().and_then(|b| {
+        b.split(|c| *c == b'\n').find_map(|l| {
+            let v = serde_json::from_slice::<Value>(l).ok()?;
+            if v.get("type")?.as_str()? != "hm.acceptance.gate" {
+                return None;
+            }
+            let state = v.get("gate")?.as_object()?.get("state")?.as_str()?;
+            let commit = v.get("commit")?.as_str()?;
+            matches!(state, "passed" | "failed" | "did not run")
+                .then(|| format!("\nits gate: {state} at {}", esc(commit)))
+        })
+    });
     let status = crate::acceptance::status(dir);
     let mut started = events_start;
     let mut state = match &status {
         Status::Running => "now: acceptance running".to_string(),
-        Status::DidNotRun(reason) => format!("ended: did not run: {}", one_line(reason)),
+        Status::DidNotRun(reason) => {
+            let mut s = format!("ended: did not run: {}", one_line(reason));
+            if reason == "the acceptance ended without a record" {
+                s.push_str(gate_line.as_deref().unwrap_or(""));
+            }
+            s
+        }
         Status::None => "ended: not run".to_string(),
         Status::Done(r) => {
             let gate = match r.gate {
@@ -70,6 +89,7 @@ pub(crate) fn acceptance(dir: &Path) -> Result<Parts> {
                         "\na later run started {} and ended without a result",
                         format_time(later)
                     ));
+                    state.push_str(gate_line.as_deref().unwrap_or(""));
                     started = i64::try_from(r.started_at).ok();
                 }
                 None => started = i64::try_from(r.started_at).ok(),

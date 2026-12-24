@@ -833,14 +833,69 @@ impl Review<'_> {
 /// Create (truncating) `acceptance.events.jsonl` with its first line.
 fn start_events(plan_dir: &Path, started_at: u64) -> Result<Option<File>> {
     let path = plan_dir.join("acceptance.events.jsonl");
-    let mut file =
-        File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
-    writeln!(
-        file,
-        r#"{{"type":"hm.acceptance","started_at":{started_at}}}"#
-    )
-    .with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(Some(file))
+    let made = File::create(&path).and_then(|mut file| {
+        writeln!(
+            file,
+            r#"{{"type":"hm.acceptance","started_at":{started_at}}}"#
+        )
+        .map(|()| file)
+    });
+    match made {
+        Ok(file) => Ok(Some(file)),
+        Err(e) => {
+            eprintln!(
+                "acceptance: {} was not written, the run goes on without it: {e}",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Store the gate outcome in the events file before the review starts.
+fn note_gate(events: Option<&mut File>, commit: &str, gate: &GateResult) {
+    let Some(file) = events else {
+        return;
+    };
+    let line = json!({"type": "hm.acceptance.gate", "commit": commit, "gate": gate});
+    let written = writeln!(file, "{line}").and_then(|()| file.sync_data());
+    if let Err(e) = written {
+        eprintln!("acceptance: the gate outcome was not stored: {e}");
+    }
+}
+
+/// The backlog entry for a failed gate.
+fn gate_entry(
+    plan: &str,
+    branch: &str,
+    tail: &str,
+    commit: Option<String>,
+) -> crate::backlog::NewEntry {
+    use crate::backlog::{Filer, NewEntry, Severity};
+    NewEntry {
+        title: format!("the gate fails on {branch} after {plan}"),
+        detail: tail.to_string(),
+        severity: Severity::Serious,
+        filed_by: Filer::Reviewer,
+        source_run: Some(format!("acceptance:{plan}")),
+        source_key: Some("gate".to_string()),
+        commit,
+        created: i64::try_from(now()).unwrap_or(i64::MAX),
+    }
+}
+
+/// File the failed-gate entry at once; None, with a line on stderr, when it
+/// cannot be filed.
+fn file_gate_now(repo: &Path, e: &crate::backlog::NewEntry) -> Option<i64> {
+    let filed = crate::backlog::Backlog::open_waiting(repo, crate::filing::COPY_WAIT)
+        .and_then(|mut b| b.file_recurring(e));
+    match filed {
+        Ok(id) => Some(id),
+        Err(e) => {
+            eprintln!("acceptance: the gate entry was not filed: {e:#}");
+            None
+        }
+    }
 }
 
 /// Check the merged result of the finished stored plan `id` against its goal,
@@ -945,7 +1000,7 @@ pub fn note_did_not_run(repo: &Path, plan_dir: &Path, plan_id: &str, reason: &st
     let Some(record) = write_did_not_run(plan_dir, plan_id, reason)? else {
         return Ok(false);
     };
-    file_results(repo, plan_dir, record);
+    file_results(repo, plan_dir, record, None);
     Ok(true)
 }
 
@@ -994,7 +1049,7 @@ pub fn run_with_token(
     }
     match check(repo, id, &plan_dir) {
         Err(reason) => Ok(write_did_not_run(&plan_dir, id, &reason)?
-            .map(|record| file_results(repo, &plan_dir, record))),
+            .map(|record| file_results(repo, &plan_dir, record, None))),
         Ok((snap, goal, key)) => {
             execute(repo, id, path, run_root, &plan_dir, snap, (&goal, key)).map(Some)
         }
@@ -1019,6 +1074,7 @@ fn execute(
     let (branch, prepared) = prepare(repo, &mut snap);
     let mut commit = None;
     let mut created: Option<PathBuf> = None;
+    let mut early_gate = None;
     let (gate, review) = match prepared {
         Err(reason) => (
             GateResult::DidNotRun {
@@ -1040,7 +1096,19 @@ fn execute(
             match make_folder(&folder) {
                 Ok(()) => {
                     created = Some(folder.clone());
-                    steps(repo, id, path, &folder, &inputs, goal, &snap, events)
+                    let (gate, review, early) = steps(
+                        repo,
+                        id,
+                        path,
+                        &folder,
+                        &inputs,
+                        goal,
+                        &snap,
+                        events,
+                        branch.as_deref(),
+                    );
+                    early_gate = early;
+                    (gate, review)
                 }
                 Err(e) => {
                     let reason = format!("{}: {e}", folder.display());
@@ -1067,7 +1135,7 @@ fn execute(
         plan_key,
     };
     write_record(&plan_dir, &record)?;
-    let record = file_results(repo, &plan_dir, record);
+    let record = file_results(repo, &plan_dir, record, early_gate);
     // Only a folder this run made, and only once the record is stored.
     if let Some(folder) = created {
         let _ = fs::remove_dir_all(folder);
@@ -1078,8 +1146,8 @@ fn execute(
 /// File a failed gate and the parts that are partly met or missing into the
 /// repository backlog, and store the ids in the record. A backlog that cannot
 /// be used leaves `filed` absent and costs one line on stderr.
-fn file_results(repo: &Path, plan_dir: &Path, record: Record) -> Record {
-    match file_entries(repo, &record) {
+fn file_results(repo: &Path, plan_dir: &Path, record: Record, early_gate: Option<i64>) -> Record {
+    match file_entries(repo, &record, early_gate) {
         Ok(filed) => {
             let stored = Record {
                 filed: Some(filed),
@@ -1100,7 +1168,8 @@ fn file_results(repo: &Path, plan_dir: &Path, record: Record) -> Record {
     }
 }
 
-pub fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
+/// `early_gate` is the id of the gate entry already filed during the run.
+pub fn file_entries(repo: &Path, record: &Record, early_gate: Option<i64>) -> Result<Filed> {
     use crate::backlog::{Backlog, Filer, NewEntry, Severity};
     use crate::filing;
     let mut backlog = Backlog::open_waiting(repo, filing::COPY_WAIT)?;
@@ -1117,19 +1186,14 @@ pub fn file_entries(repo: &Path, record: &Record) -> Result<Filed> {
         created,
     };
     let mut filed = Filed {
-        gate: None,
+        gate: early_gate,
         parts: Vec::new(),
         review: None,
         observations: Vec::new(),
     };
-    if let GateResult::Failed { tail, .. } = &record.gate {
+    if let (GateResult::Failed { tail, .. }, None) = (&record.gate, early_gate) {
         let branch = record.branch.as_deref().unwrap_or("the destination");
-        let e = entry(
-            Severity::Serious,
-            "gate".to_string(),
-            format!("the gate fails on {branch} after {plan}"),
-            tail.clone(),
-        );
+        let e = gate_entry(plan, branch, tail, record.commit.clone());
         filed.gate = Some(backlog.file_recurring(&e)?);
     }
     if let ReviewResult::Done {
@@ -1203,17 +1267,15 @@ fn steps(
     inputs: &Inputs,
     goal: &str,
     snap: &Snapshot,
-    events: Option<File>,
-) -> (GateResult, ReviewResult) {
-    let did_not = |e: String| {
-        (
-            GateResult::DidNotRun { reason: e.clone() },
-            ReviewResult::DidNotRun { reason: e },
-        )
-    };
+    mut events: Option<File>,
+    branch: Option<&str>,
+) -> (GateResult, ReviewResult, Option<i64>) {
     let gate_dir: PathBuf = folder.join("gate");
     if let Err(e) = add_worktree(repo, &gate_dir, &inputs.commit) {
-        return did_not(one_line(&format!("{e:#}")));
+        let e = one_line(&format!("{e:#}"));
+        let gate = GateResult::DidNotRun { reason: e.clone() };
+        note_gate(events.as_mut(), &inputs.commit, &gate);
+        return (gate, ReviewResult::DidNotRun { reason: e }, None);
     }
     let turn = u64::try_from(inputs.config.thread.turn_mins).unwrap_or(1);
     let gate = run_gate(
@@ -1221,11 +1283,24 @@ fn steps(
         &inputs.config.gate,
         Duration::from_secs(turn * 60),
     );
+    note_gate(events.as_mut(), &inputs.commit, &gate);
+    let early = match &gate {
+        GateResult::Failed { tail, .. } => {
+            let e = gate_entry(
+                id,
+                branch.unwrap_or("the destination"),
+                tail,
+                Some(inputs.commit.clone()),
+            );
+            file_gate_now(repo, &e)
+        }
+        _ => None,
+    };
     remove_worktree(repo, &gate_dir);
 
     if snap.criteria_differ {
         let reason = "the criteria in plan.yaml differ from the approved ones".to_string();
-        return (gate, ReviewResult::DidNotRun { reason });
+        return (gate, ReviewResult::DidNotRun { reason }, early);
     }
     let minutes = crate::config::load(repo)
         .ok()
@@ -1246,7 +1321,7 @@ fn steps(
         criteria: &snap.criteria,
     }
     .run();
-    (gate, review)
+    (gate, review, early)
 }
 
 #[cfg(test)]

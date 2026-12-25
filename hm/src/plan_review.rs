@@ -757,10 +757,12 @@ mod tests {
         // A child forked by a parallel test may briefly hold a copy of the
         // descriptor, and so the lock, until it execs.
         let settled = |d: &Path| {
-            for _ in 0..200 {
-                if status(d, "k") != Status::Running {
-                    break;
-                }
+            let start = std::time::Instant::now();
+            while status(d, "k") == Status::Running {
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "the review lock was not released within 30 s"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             status(d, "k")
@@ -770,7 +772,14 @@ mod tests {
         write_record(&d, &done("k")).unwrap();
         assert_eq!(status(&d, "k"), Status::Done(done("k")));
         // A review that took the lock and died leaves no old findings.
-        let lock = ReviewLock::take(&d, "k").unwrap();
+        let start = std::time::Instant::now();
+        let lock = loop {
+            match ReviewLock::take(&d, "k") {
+                Ok(l) => break l,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(30), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         discard_record(&d, "k").unwrap();
         drop(lock);
         assert_eq!(settled(&d), ended);

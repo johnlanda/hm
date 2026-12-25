@@ -525,21 +525,19 @@ fn the_lock_is_taken_once_and_seen() {
     let dir = TempDir::new("amend-lock");
     let d = &dir.0;
     assert!(!proposal::in_progress(d, "k").unwrap());
-    let first = ProposalLock::take(d, "k").unwrap();
+    // A process another test forks while a lock is held keeps it until it
+    // execs, so a probe or release can make a take fail, or show, a moment late.
+    let first = common::wait_until("take k", || ProposalLock::take(d, "k").ok());
     assert!(proposal::in_progress(d, "k").unwrap());
     let e = ProposalLock::take(d, "k").unwrap_err().to_string();
     assert_eq!(e, "a proposal run for k is already in progress");
     assert!(ProposalLock::take(d, "other").is_ok());
     drop(first);
-    // A process another test forks while the lock is held keeps it until it
-    // execs, so the release can show a moment late.
-    let start = std::time::Instant::now();
-    while proposal::in_progress(d, "k").unwrap() {
-        assert!(start.elapsed().as_secs() < 10, "the lock was not released");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    common::wait_until("k released", || {
+        (!proposal::in_progress(d, "k").unwrap()).then_some(())
+    });
     assert!(d.join("amend-k.lock").exists());
-    assert!(ProposalLock::take(d, "k").is_ok());
+    common::wait_until("take k again", || ProposalLock::take(d, "k").ok());
 }
 
 // ---- `hm queue` ----

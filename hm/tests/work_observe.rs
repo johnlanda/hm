@@ -3773,3 +3773,33 @@ fn a_needs_a_person_task_is_unchanged_while_the_destination_is_unreachable() {
     assert_eq!(s.task("a"), before);
     needs_squash_reason(&s, &a);
 }
+
+#[test]
+fn not_cleaned_lines_follow_the_order_of_the_plan_tasks() {
+    let s = Setup::with_plan(&[("b", ""), ("a", "")]);
+    assert!(s.work().ok);
+    for key in ["a", "b"] {
+        let o = s
+            .hm(&["cancel", &s.id, key, "--repo"])
+            .arg(&s.repo)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        for f in ["run.db", "run.db-wal", "run.db-shm"] {
+            let _ = std::fs::remove_file(s.run_dir(key).join(f));
+        }
+    }
+    let o = s
+        .hm(&["work", "--repo"])
+        .arg(&s.repo)
+        .arg("--run-root")
+        .arg(s.p("runs"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let at = |k: &str| {
+        out.find(&format!("not cleaned  {}", s.thread(k)))
+            .unwrap_or_else(|| panic!("{out}"))
+    };
+    assert!(at("b") < at("a"), "{out}");
+}

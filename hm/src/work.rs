@@ -1357,6 +1357,7 @@ pub struct CleanNote {
     pub thread: String,
     pub run_dir: PathBuf,
     pub note: String,
+    pub number: i64,
 }
 
 /// Each attempt that has a clean note, in plan, key and attempt order.
@@ -1366,7 +1367,7 @@ pub fn clean_notes(conn: &Connection) -> Result<Vec<CleanNote>> {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT plan_id, key, thread_id, run_dir, clean_note FROM attempts
+        "SELECT plan_id, key, thread_id, run_dir, clean_note, number FROM attempts
          WHERE clean_note IS NOT NULL ORDER BY plan_id, key, number",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1376,6 +1377,7 @@ pub fn clean_notes(conn: &Connection) -> Result<Vec<CleanNote>> {
             thread: r.get(2)?,
             run_dir: PathBuf::from(OsString::from_vec(r.get(3)?)),
             note: r.get(4)?,
+            number: r.get(5)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

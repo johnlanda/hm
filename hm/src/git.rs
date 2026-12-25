@@ -4,6 +4,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -294,10 +295,21 @@ pub fn fetch_ref(push_url: &str, branch: &str) -> Result<String> {
     Ok(format!("refs/hm/fetch/{digest}"))
 }
 
+/// Counter that makes the private fetch ref unique within the process.
+static FETCHING: AtomicU64 = AtomicU64::new(0);
+
 /// Fetch the destination's branch from its recorded push address into its own
-/// ref and return the exact commit it points at.
+/// ref and return the exact commit that fetch brought. The same fetch also
+/// writes a private ref, `refs/hm/fetching/<pid>-<n>`, that no other call
+/// writes; the commit is read from it, so a concurrent fetch of the shared ref
+/// cannot change the answer. The private ref is deleted before returning.
 pub fn fetch_destination(repo: &Path, push_url: &str, branch: &str) -> Result<String> {
     let fetch_ref = fetch_ref(push_url, branch)?;
+    let private = format!(
+        "refs/hm/fetching/{}-{}",
+        std::process::id(),
+        FETCHING.fetch_add(1, Ordering::Relaxed)
+    );
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo)
@@ -309,17 +321,24 @@ pub fn fetch_destination(repo: &Path, push_url: &str, branch: &str) -> Result<St
             "--",
         ])
         .arg(push_url)
-        .arg(format!("+refs/heads/{branch}:{fetch_ref}"));
+        .arg(format!("+refs/heads/{branch}:{fetch_ref}"))
+        .arg(format!("+refs/heads/{branch}:{private}"));
     clear_repo_env(&mut cmd);
-    let done = proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {push_url}"))?;
+    let done = proc::run(cmd, FETCH_LIMIT).with_context(|| format!("git fetch {push_url}"));
+    let commit = match &done {
+        Ok(d) if d.success() => resolve(repo, &private),
+        _ => Ok(None),
+    };
+    // A failed delete is ignored.
+    let _ = git(repo, &["update-ref", "-d", &private]);
+    let done = done?;
     if !done.success() {
         bail!(
             "cannot fetch branch {branch} from {push_url}: {}",
             done.stderr.trim()
         );
     }
-    resolve(repo, &fetch_ref)?
-        .ok_or_else(|| anyhow::anyhow!("fetching {branch} from {push_url} gave no commit"))
+    commit?.ok_or_else(|| anyhow::anyhow!("fetching {branch} from {push_url} gave no commit"))
 }
 
 /// Add a worktree for an existing branch. With `force`, Git accepts a
@@ -487,6 +506,109 @@ mod tests {
                 assert_eq!(resolve(&local, &r).unwrap().as_deref(), Some(&*tips[i]));
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn commit(d: &Path, msg: &str) -> String {
+        run(
+            d,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+        );
+        run(d, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    /// A remote with two commits on `main` and an empty local repository.
+    fn remote_and_local(name: &str) -> (PathBuf, PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!("hm-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let remote = root.join("remote");
+        let local = root.join("local");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        run(&remote, &["init", "-q", "-b", "main"]);
+        let first = commit(&remote, "one");
+        let second = commit(&remote, "two");
+        run(&local, &["init", "-q", "-b", "main"]);
+        (root, local, first, second)
+    }
+
+    #[test]
+    fn no_private_ref_remains() {
+        let (root, local, _, tip) = remote_and_local("private");
+        let url = root.join("remote").to_str().unwrap().to_string();
+        assert_eq!(fetch_destination(&local, &url, "main").unwrap(), tip);
+        assert!(fetch_destination(&local, &url, "nope").is_err());
+        assert_eq!(run(&local, &["for-each-ref", "refs/hm/fetching/"]), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_ref_changed_by_hand_does_not_change_the_answer() {
+        let (root, local, first, tip) = remote_and_local("shared");
+        let url = root.join("remote").to_str().unwrap().to_string();
+        assert_eq!(fetch_destination(&local, &url, "main").unwrap(), tip);
+        let shared = fetch_ref(&url, "main").unwrap();
+        run(&local, &["update-ref", &shared, &first]);
+        assert_eq!(fetch_destination(&local, &url, "main").unwrap(), tip);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_change_of_shared_ref_does_not_change_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, local, first, tip) = remote_and_local("race");
+        let url = root.join("remote").to_str().unwrap().to_string();
+        // Make `first` available locally.
+        run(&local, &["fetch", "-q", &url, "main"]);
+        let real = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("git"))
+                    .find(|c| c.is_file())
+            })
+            .unwrap();
+        let real = real.display();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("git");
+        let text = format!(
+            "#!/bin/sh\n'{real}' \"$@\"\nrc=$?\n\
+             if [ \"$rc\" = 0 ] && [ \"$3\" = fetch ] && [ \"$2\" = \"$HM_FAKE_REPO\" ]; then\n\
+             \x20 '{real}' -C \"$2\" update-ref \"$HM_FAKE_REF\" \"$HM_FAKE_COMMIT\"\nfi\nexit $rc\n"
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = fetch_ref(&url, "main").unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(&old_path));
+        // SAFETY: the fake only acts on this test's own repository.
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+            std::env::set_var("HM_FAKE_REPO", &local);
+            std::env::set_var("HM_FAKE_REF", &shared);
+            std::env::set_var("HM_FAKE_COMMIT", &first);
+        }
+        let got = fetch_destination(&local, &url, "main");
+        unsafe {
+            std::env::set_var("PATH", &old_path);
+            std::env::remove_var("HM_FAKE_REPO");
+        }
+        // The fake did move the shared ref after the fetch.
+        assert_eq!(resolve(&local, &shared).unwrap().as_deref(), Some(&*first));
+        assert_eq!(got.unwrap(), tip);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

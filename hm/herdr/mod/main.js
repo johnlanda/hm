@@ -179,7 +179,9 @@ function acceptanceText(a) {
   if (a.state === "did not run") return `${word} did not run`;
   if (a.state !== "done") return "";
   const gate = { passed: "gate passed", failed: "gate failed", "did not run": "gate did not run" }[a.gate?.state] ?? "";
-  return `${word}: ${a.met} met, ${a.partly} partly, ${a.missing} missing${gate ? `; ${gate}` : ""}`;
+  const n = Array.isArray(a.observations) ? a.observations.length : 0;
+  const omissions = n === 1 ? "; 1 possible omission" : n > 1 ? `; ${n} possible omissions` : "";
+  return `${word}: ${a.met} met, ${a.partly} partly, ${a.missing} missing${gate ? `; ${gate}` : ""}${omissions}`;
 }
 
 // The lines of the acceptance dialog, from the acceptance object as given.
@@ -192,6 +194,7 @@ function acceptanceLines(a) {
   }
   const lines = [a.summary ?? "", ""];
   for (const p of a.parts ?? []) lines.push(`${p.verdict}: ${p.part}`, `    ${p.evidence}`);
+  if (Array.isArray(a.observations) && a.observations.length > 0) lines.push("", "Possible omissions", ...a.observations.map(String));
   return lines.concat("", gateLines(a.gate));
 }
 

@@ -238,8 +238,12 @@ P12. **Plans.** Below, each unfinished plan with its tasks, state and what
      each part as its verdict and name with its evidence below, then the
      gate: `passed` with its duration, `failed` with its duration and
      `tail`, or `did not run` with its reason. For a plan with criteria
-     the counts are of criteria (each part is a criterion); the
-     observations of the review are not counted. For an acceptance that is
+     the counts are of criteria (each part is a criterion). When
+     `acceptance.observations` is a non-empty array, the line ends with
+     `; 1 possible omission` or `; <n> possible omissions`, and the dialog
+     has, after the parts and before the gate, an empty line, the heading
+     `Possible omissions` and one line per text; an absent or empty field
+     adds nothing. For an acceptance that is
      running it says so; for one that did not run it gives the reason,
      and draws the gate only when one is given. It has only a `Close`
      button and runs no command. When `acceptance.dir` is a string the

@@ -729,7 +729,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
 
 /// Everything that waits on the person: the lines of `needs::collect` for the
 /// plans as `plans` read them, and the ready groups, by kind, then plan, then
-/// the plan's task order. Reads only. A database from before the task tables
+/// the plan's task order (made by `needs::collect` for its lines). Reads only. A database from before the task tables
 /// has no rows, so the lines come from an empty one.
 fn needs_you(
     repo: &Path,
@@ -756,7 +756,7 @@ fn needs_you(
             &empty
         }
     };
-    let standings: Vec<(String, needs::Standing)> = plans
+    let standings: Vec<(String, needs::Standing, Vec<String>)> = plans
         .iter()
         .map(|p| {
             let standing = match (p.approval, &p.load_error) {
@@ -768,7 +768,15 @@ fn needs_you(
                 (Approval::NotApproved, _) => needs::Standing::Halted("not approved"),
                 (Approval::Changed, _) => needs::Standing::Halted("changed"),
             };
-            (p.id.clone(), standing)
+            // The tasks the stored plan lists have a title; none when the
+            // plan did not load.
+            let order = p
+                .tasks
+                .iter()
+                .filter(|t| t.title.is_some())
+                .map(|t| t.key.clone())
+                .collect();
+            (p.id.clone(), standing, order)
         })
         .collect();
     let lines = needs::collect(conn, &standings)?;
@@ -1033,7 +1041,9 @@ fn needs_you(
             plain_need("acceptance_unrun", &p.id, text),
         ));
     }
-    out.sort_by_key(|(rank, i, j, _)| (*rank, *i, *j));
+    // Stable: the lines of `needs::collect` keep its order, and the entries
+    // built here keep the plan-task order they were pushed in.
+    out.sort_by_key(|(rank, i, _, _)| (*rank, *i));
     Ok(out.into_iter().map(|(_, _, _, n)| n).collect())
 }
 

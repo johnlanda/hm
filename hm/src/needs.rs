@@ -50,6 +50,8 @@ pub struct Line {
     /// approved attempt, as recorded; none for any other kind.
     pub run_dir: Option<std::path::PathBuf>,
     pub reason: String,
+    /// The attempt number of a `Cleanup` line; none for any other kind.
+    pub attempt: Option<i64>,
 }
 
 /// Whether a plan is served (its approval verifies and it loads) or halted,
@@ -285,13 +287,25 @@ pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
     let mut plans = Vec::new();
     for id in queue::plan_ids(repo)? {
         let standing = standing(repo, &id)?;
-        plans.push((id, standing));
+        let order = plan::load_stored(&id, repo)
+            .map(|p| p.tasks.into_iter().map(|t| t.key).collect())
+            .unwrap_or_default();
+        plans.push((id, standing, order));
     }
     collect(conn, &plans)
 }
 
-/// `lines` for plans whose standing is given.
-pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result<Vec<Line>> {
+/// `lines` for plans whose standing and task keys in plan order are given
+/// (the keys are empty when the plan does not load).
+///
+/// The order is made here and used by every reader: plans as given; within a
+/// plan, its `halted` line, then the other lines by the position of their task
+/// in the keys (tasks not in them after, by key); at one task, its line that
+/// is not a cleanup, then its `cleanup` lines by attempt number.
+pub(crate) fn collect(
+    conn: &Connection,
+    plans: &[(String, Standing, Vec<String>)],
+) -> Result<Vec<Line>> {
     let mut stmt =
         conn.prepare("SELECT plan_id, key, state, reason FROM tasks ORDER BY plan_id, key")?;
     let tasks = stmt
@@ -311,7 +325,8 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
         .filter(|n| queue::thread_cleaned(&n.run_dir, &n.thread) != Some(true))
         .collect();
     let mut out = Vec::new();
-    for (id, standing) in plans {
+    for (id, standing, order) in plans {
+        let start = out.len();
         // Whether the plan is finished or not, an uncleaned thread waits.
         for n in notes.iter().filter(|n| &n.plan_id == id) {
             out.push(Line {
@@ -321,6 +336,7 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
                 thread: Some(n.thread.clone()),
                 run_dir: Some(n.run_dir.clone()),
                 reason: format!("{}: {}", n.thread, n.note),
+                attempt: Some(n.number),
             });
         }
         let mine: Vec<_> = tasks.iter().filter(|t| &t.0 == id).collect();
@@ -328,6 +344,7 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
             .iter()
             .all(|t| matches!(t.2.as_str(), "merged" | "cancelled"));
         if !mine.is_empty() && finished {
+            sort_plan(&mut out[start..], order);
             continue;
         }
         let line = |kind, key: Option<&str>, reason: &str| Line {
@@ -337,6 +354,7 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
             thread: None,
             run_dir: None,
             reason: reason.to_string(),
+            attempt: None,
         };
         if let Standing::Halted(why) = standing {
             out.push(line(Kind::Halted, None, why));
@@ -392,8 +410,23 @@ pub(crate) fn collect(conn: &Connection, plans: &[(String, Standing)]) -> Result
                 _ => {}
             }
         }
+        sort_plan(&mut out[start..], order);
     }
     Ok(out)
+}
+
+/// Put the lines of one plan in order (see `collect`).
+fn sort_plan(lines: &mut [Line], order: &[String]) {
+    lines.sort_by_cached_key(|l| {
+        let at = order.iter().position(|k| Some(k) == l.key.as_ref());
+        (
+            l.kind != Kind::Halted,
+            at.unwrap_or(order.len()),
+            l.key.clone().unwrap_or_default(),
+            l.kind == Kind::Cleanup,
+            l.attempt,
+        )
+    });
 }
 
 #[cfg(test)]
@@ -437,7 +470,8 @@ mod tests {
     }
 
     fn of(c: &Connection, standing: Standing) -> Vec<(Kind, Option<String>, String)> {
-        collect(c, &[("p1".to_string(), standing)])
+        let order = vec!["a".to_string(), "b".to_string()];
+        collect(c, &[("p1".to_string(), standing, order)])
             .unwrap()
             .into_iter()
             .map(|l| (l.kind, l.key, l.reason))
@@ -658,6 +692,89 @@ mod tests {
         .unwrap();
         assert_eq!(of(&c, Standing::Served(plan())), vec![]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn kinds(
+        c: &Connection,
+        standing: Standing,
+        order: &[&str],
+    ) -> Vec<(Kind, String, Option<i64>)> {
+        let order = order.iter().map(|k| k.to_string()).collect();
+        collect(c, &[("p1".to_string(), standing, order)])
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.kind, l.key.unwrap_or_default(), l.attempt))
+            .collect()
+    }
+
+    #[test]
+    fn lines_follow_the_plan_task_order_and_cleanups_follow_attempts() {
+        let dir = run_folder("order", false);
+        let c = db(
+            ("needs_person", Some("r")),
+            ("needs_person", Some("r")),
+            AUTO,
+        );
+        c.execute("DELETE FROM attempts", []).unwrap();
+        for (k, n) in [("a", 2), ("b", 1), ("a", 1)] {
+            c.execute(
+                "INSERT INTO attempts (plan_id, key, number, thread_id, run_dir, start_commit,
+                     task_text, config_text, publish_json, approval_id, outcome, clean_note,
+                     created_at)
+                 VALUES ('p1', ?1, ?2, ?3, ?4, 's', 't', ?5, '{}', 1, 'stalled', 'n', 0)",
+                rusqlite::params![
+                    k,
+                    n,
+                    format!("p1-{k}-{n}"),
+                    dir.as_os_str().as_encoded_bytes(),
+                    AUTO
+                ],
+            )
+            .unwrap();
+        }
+        let y = plan::parse(plan_yaml_with_order(&["b", "a"]).as_bytes(), "t", 10).unwrap();
+        let got = kinds(&c, Standing::Served(y), &["b", "a"]);
+        let want = |k: &str, kind, n| (kind, k.to_string(), n);
+        assert_eq!(
+            got,
+            [
+                want("b", Kind::NeedsPerson, None),
+                want("b", Kind::Cleanup, Some(1)),
+                want("a", Kind::NeedsPerson, None),
+                want("a", Kind::Cleanup, Some(1)),
+                want("a", Kind::Cleanup, Some(2)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan_yaml_with_order(keys: &[&str]) -> String {
+        let task = |k: &str| {
+            format!(
+                "- key: {k}\n  title: t\n  why: w\n  change: [c]\n  limits: [l]\n  done_when: [d]\n  paths: [{k}]\n  needs: []\n"
+            )
+        };
+        let body: String = keys.iter().map(|k| task(k)).collect();
+        format!("version: 1\ntasks:\n{body}")
+    }
+
+    #[test]
+    fn a_halted_plan_with_no_order_gives_halted_then_key_order() {
+        let c = db(
+            ("needs_person", Some("r")),
+            ("needs_person", Some("r")),
+            AUTO,
+        );
+        let got = kinds(&c, Standing::Halted("changed"), &[]);
+        let want = |k: &str, kind| (kind, k.to_string(), None);
+        assert_eq!(
+            got,
+            [
+                want("", Kind::Halted),
+                want("a", Kind::NeedsPerson),
+                want("b", Kind::NeedsPerson),
+            ]
+        );
     }
 
     #[test]

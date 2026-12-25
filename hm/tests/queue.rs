@@ -3154,3 +3154,39 @@ fn a_did_not_run_record_written_without_the_goal_is_stale_once_it_is_back() {
     std::fs::write(dir.join("goal.md"), goal).unwrap();
     assert_eq!(stale_of(&fx, &id), json!(true));
 }
+
+#[test]
+fn needs_you_lists_the_tasks_of_a_plan_in_its_task_order() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("b", &[]), ("a", &[])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    for key in ["a", "b"] {
+        fx.set(&id, key, "needs_person", Some("stalled"), None);
+    }
+    let v = queue_json(&fx);
+    let ids: Vec<&str> = v["needs_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            format!("needs_person:{id}:b"),
+            format!("needs_person:{id}:a")
+        ]
+    );
+    let text = fx.ok(&["queue"]);
+    let at = |k: &str| {
+        text.find(&format!("  {k} of {id} needs you: stalled\n"))
+            .unwrap_or_else(|| panic!("{text}"))
+    };
+    assert!(at("b") < at("a"), "{text}");
+}

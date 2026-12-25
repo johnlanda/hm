@@ -1780,8 +1780,30 @@ impl Supervisor {
                 self.report_tasks(id, "  ")?;
             }
         }
-        for (thread, why) in &self.uncleaned {
-            println!("not cleaned  {thread}  {why}");
+        // In the order of `needs.rs`; the lookup is best-effort.
+        let lines = needs::lines(&self.conn, &self.repo).unwrap_or_default();
+        let mut order: Vec<&String> = Vec::new();
+        for l in &lines {
+            if l.kind != needs::Kind::Cleanup || self.one.as_ref().is_some_and(|o| *o != l.plan_id)
+            {
+                continue;
+            }
+            if let Some(t) = l
+                .thread
+                .as_ref()
+                .and_then(|t| self.uncleaned.get_key_value(t))
+                && !order.contains(&t.0)
+            {
+                order.push(t.0);
+            }
+        }
+        for thread in self.uncleaned.keys() {
+            if !order.contains(&thread) {
+                order.push(thread);
+            }
+        }
+        for thread in order {
+            println!("not cleaned  {thread}  {}", self.uncleaned[thread]);
         }
         // For the repository, 0 only when nothing waits on a person.
         // A plan halted in the last pass (its destination could not be

@@ -202,6 +202,10 @@ pub fn review_within(
     path: Option<&OsStr>,
     limit: Option<Duration>,
 ) -> Result<Record> {
+    let db = crate::approval::db_path(repo)?;
+    if db.is_file() && crate::withdraw::is_withdrawn(&crate::queue::open_run_db(&db)?, id)? {
+        anyhow::bail!("{id} was withdrawn; it is not reviewed");
+    }
     let stored = crate::plan::read_stored(id, repo)?;
     let plan = stored.plan?;
     let plan_dir = crate::plan::stored_dir(repo, id)?;

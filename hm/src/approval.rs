@@ -253,18 +253,27 @@ pub struct Expected {
 
 /// What `hm plan preview` prints. Writes nothing.
 pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
+    let db = db_path(repo)?;
+    let conn = if db.is_file() {
+        Some(crate::queue::open_run_db(&db)?)
+    } else {
+        None
+    };
+    if let Some(conn) = &conn
+        && crate::withdraw::is_withdrawn(conn, id)?
+    {
+        bail!("{id} was withdrawn");
+    }
     let (loaded, bytes) = plan::load_stored_bytes(id, repo)?;
     let (cfg, publish) = publishing_config(repo)?;
     let rendered = cfg.render()?;
     let destination = resolve(repo, &publish)?;
-    let db = db_path(repo)?;
-    if db.is_file() {
-        let conn = crate::queue::open_run_db(&db)?;
-        if work::has_table(&conn, "approvals")? {
-            check_criteria(&conn, id, plan::criteria_json(&loaded).as_deref())?;
+    if let Some(conn) = &conn {
+        if work::has_table(conn, "approvals")? {
+            check_criteria(conn, id, plan::criteria_json(&loaded).as_deref())?;
         }
-        if work::has_table(&conn, "attempts")? {
-            work::check_attempts_unchanged(&conn, id, &loaded)?;
+        if work::has_table(conn, "attempts")? {
+            work::check_attempts_unchanged(conn, id, &loaded)?;
         }
     }
     let forecast = crate::forecast::forecast(id, &loaded, cfg.work.stack);

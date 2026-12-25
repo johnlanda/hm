@@ -18,6 +18,21 @@ pub fn write_editable(path: impl AsRef<std::path::Path>, contents: impl AsRef<[u
     std::fs::write(path, contents).unwrap();
 }
 
+/// Poll `f` every 10 ms until it returns `Some`, for at most 30 s; then panic naming `what`.
+pub fn wait_until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{what}: not within 30 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub const TID: &str = "t1";
 pub const LEASE: i64 = 100;
 pub const DEADLINE: i64 = 10_000;

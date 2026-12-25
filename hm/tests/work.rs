@@ -277,10 +277,16 @@ impl Setup {
     }
 
     fn spawn_with(&self, id: &str, tag: &str, extra: &[&str]) -> Work {
+        self.spawn_with_path(id, tag, extra, &self.path)
+    }
+
+    /// `spawn_with` with `path` as the child's PATH.
+    fn spawn_with_path(&self, id: &str, tag: &str, extra: &[&str], path: &str) -> Work {
         let out = self.p(&format!("{tag}.out"));
         let err = self.p(&format!("{tag}.err"));
         let child = self
             .hm(&["work", id, "--repo"])
+            .env("PATH", path)
             .arg(&self.repo)
             .arg("--run-root")
             .arg(self.runs())
@@ -524,6 +530,13 @@ fn hm_work_starts_while_another_process_takes_and_releases_a_shared_lock() {
     assert_eq!(s.lines("starts").len(), 1);
 }
 
+/// The lock is released once a fake `git` shows that `hm work` has answered
+/// its second `rev-parse --git-common-dir`, the one right before the first
+/// try. Limits: hm leaves no trace of a failed try, so this cannot prove the
+/// retry happened, only that the lock was held when the step was reached; and
+/// the unlock must still land within the retry window of about 80 ms
+/// (`LOCK_TRIES` x `LOCK_RETRY`), so a test thread that stalls longer than
+/// that can still fail it.
 #[test]
 fn hm_work_retries_a_lock_that_is_held_for_a_moment() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
@@ -536,10 +549,33 @@ fn hm_work_retries_a_lock_that_is_held_for_a_moment() {
         .open(&path)
         .unwrap();
     held.try_lock().unwrap();
-    // `hm work` begins while the lock is held, so its first try fails and a
-    // retry (within 80 ms of it) must find the lock free.
-    let work = s.spawn(&id, "retry");
-    std::thread::sleep(Duration::from_millis(50));
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .env("PATH", &s.path)
+        .output()
+        .unwrap();
+    assert!(found.status.success(), "{found:?}");
+    let real = String::from_utf8(found.stdout).unwrap().trim().to_string();
+    assert!(Path::new(&real).is_absolute(), "git at {real:?}");
+    let gitbin = s.p("gitbin");
+    std::fs::create_dir(&gitbin).unwrap();
+    let d = s.root.0.display();
+    script(
+        &gitbin.join("git"),
+        &format!(
+            "{real} \"$@\"\ns=$?\ncase \" $* \" in *\" rev-parse --git-common-dir \"*) echo x >> \"{d}/common-dir\";; esac\nexit $s\n"
+        ),
+    );
+    let path_with_fake = format!("{}:{}", gitbin.display(), s.path);
+    let work = s.spawn_with_path(&id, "retry", &[], &path_with_fake);
+    let start = std::time::Instant::now();
+    while s.lines("common-dir").len() < 2 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "hm work did not reach the lock step within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     held.unlock().unwrap();
     let f = work.finish();
     assert!(f.ok, "{}", f.err);

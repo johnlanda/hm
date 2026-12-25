@@ -3803,3 +3803,32 @@ fn not_cleaned_lines_follow_the_order_of_the_plan_tasks() {
     };
     assert!(at("b") < at("a"), "{out}");
 }
+
+#[test]
+fn a_ready_entry_alone_leaves_repository_work_exiting_0() {
+    let s = Setup::new();
+    s.until_pr_is_opened();
+    let head = s.approved_commit("a");
+    s.view_mergeable("OPEN", "main", &head, None, Some("MERGEABLE"));
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.state("a"), "pr_open");
+    let o = s
+        .hm(&["queue", "--json", "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let needs = v["needs_you"].as_array().unwrap();
+    assert_eq!(needs.len(), 1, "{v}");
+    assert_eq!(needs[0]["kind"], "ready", "{v}");
+    let o = s
+        .hm(&["work", "--repo"])
+        .arg(&s.repo)
+        .arg("--run-root")
+        .arg(s.p("runs"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+}

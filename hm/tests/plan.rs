@@ -305,6 +305,9 @@ fn dismiss_withdraws_a_stored_plan_twice_over_and_keeps_its_folder() {
     assert_eq!(listing(), before);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("was withdrawn"), "{o:?}");
+    let o = hm(&["plan", "preview", "p1"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("was withdrawn"), "{o:?}");
     let o = hm(&["plan", "amend", "p1", "a", "--approve"], &repo);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("was withdrawn"), "{o:?}");

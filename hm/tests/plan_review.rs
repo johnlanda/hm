@@ -471,6 +471,23 @@ fn a_missing_goal_file_does_not_call_codex() {
 }
 
 #[test]
+fn a_withdrawn_plan_is_not_reviewed() {
+    let env = Env::new("rev-withdrawn", None, None);
+    let id = env.import(Some(&env.first), Some("goal\n"));
+    let o = env.hm(&["plan", "dismiss", &id]);
+    assert!(o.status.success(), "{o:?}");
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(&format!("{id} was withdrawn; it is not reviewed")),
+        "{err}"
+    );
+    assert!(env.records(&id).is_empty());
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
 fn a_broken_config_stops_the_review_before_codex() {
     let env = Env::new("rev-badconfig", None, None);
     let id = env.import(Some(&env.first), Some("goal\n"));

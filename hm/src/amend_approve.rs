@@ -26,6 +26,7 @@ pub struct Done {
 }
 
 pub fn approve(repo: &Path, plan_id: &str, task: &str, e: &Expected) -> Result<Done> {
+    crate::withdraw::check_early(repo, plan_id)?;
     let db = approval::db_path(repo)?;
     if db.is_file()
         && let Some(row) = amendment::get(&queue::open_read_only(&db)?, plan_id, task)?
@@ -56,6 +57,9 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
     )?;
     let mut conn = approval::open(repo)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if crate::withdraw::is_withdrawn(&tx, plan_id)? {
+        return Err(crate::withdraw::refusal(plan_id));
+    }
     let now = proposal::resolve_in(&tx, repo, plan_id, task)?;
     if now.key != stall.key {
         bail!(

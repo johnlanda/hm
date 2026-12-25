@@ -251,3 +251,89 @@ fn preview_lists_the_criteria_in_plan_order_and_only_when_there_are_some() {
     let v = preview_json(&dir, &repo, &plain);
     assert!(v.get("criteria").is_none());
 }
+
+fn stored(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let repo = repo(dir);
+    let text = format!("version: 1\ngoal: goal.md\ntasks:\n{}", task("a"));
+    std::fs::write(dir.0.join("plan.yaml"), &text).unwrap();
+    std::fs::write(dir.0.join("goal.md"), "the goal\n").unwrap();
+    assert_eq!(out(&hm(&["plan", "import", "../plan.yaml"], &repo)), "p1\n");
+    let folder = std::fs::canonicalize(repo.join(".git/hm/plans/p1")).unwrap();
+    (repo, folder)
+}
+
+fn withdrawals(repo: &Path) -> i64 {
+    let conn = hm::approval::open(repo).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM withdrawals", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn dismiss_withdraws_a_stored_plan_twice_over_and_keeps_its_folder() {
+    let dir = TempDir::new("plan-withdraw");
+    let (repo, folder) = stored(&dir);
+    std::fs::write(folder.join("review-k.json"), "x").unwrap();
+    for _ in 0..2 {
+        let o = hm(&["plan", "dismiss", "p1"], &repo);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(out(&o), "dismissed p1\n");
+    }
+    assert_eq!(withdrawals(&repo), 1);
+    for f in ["plan.yaml", "goal.md", "review-k.json"] {
+        assert!(folder.join(f).is_file(), "{f}");
+    }
+    // Approval paths refuse, with no configuration at all.
+    let o = hm(&["plan", "approve", "p1"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("was withdrawn"), "{o:?}");
+    let o = hm(&["plan", "amend", "p1", "a", "--approve"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("was withdrawn"), "{o:?}");
+}
+
+#[test]
+fn dismiss_refuses_an_approved_plan_a_plan_with_tasks_and_a_missing_plan() {
+    let dir = TempDir::new("plan-withdraw-refuse");
+    let (repo, _) = stored(&dir);
+    let conn = hm::approval::open(&repo).unwrap();
+    conn.execute(
+        "INSERT INTO approvals (plan_id, plan_hash, config_hash, destination, approved_at)
+         VALUES ('p1', 'h', 'c', 'd', 1)",
+        [],
+    )
+    .unwrap();
+    let o = hm(&["plan", "dismiss", "p1"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("p1 has an approval"), "{o:?}");
+    conn.execute("DELETE FROM approvals", []).unwrap();
+    conn.execute(
+        "INSERT INTO tasks (plan_id, key, state) VALUES ('p1', 'a', 'planned')",
+        [],
+    )
+    .unwrap();
+    let o = hm(&["plan", "dismiss", "p1"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("p1 has tasks in the work database"),
+        "{o:?}"
+    );
+    let o = hm(&["plan", "dismiss", "p9"], &repo);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("no stored plan p9"), "{o:?}");
+    assert_eq!(withdrawals(&repo), 0);
+}
+
+#[test]
+fn dismiss_withdraws_despite_a_held_review_lock_and_an_unparsable_plan() {
+    let dir = TempDir::new("plan-withdraw-lock");
+    let (repo, folder) = stored(&dir);
+    let _lock = hm::plan_review::ReviewLock::take(&folder, "k").unwrap();
+    common::write_editable(folder.join("plan.yaml"), "not: [a plan");
+    let o = hm(&["plan", "dismiss", "p1"], &repo);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(withdrawals(&repo), 1);
+}

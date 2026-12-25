@@ -131,10 +131,11 @@ pub fn db_path(repo: &Path) -> Result<PathBuf> {
 /// The work database with every table in it: approvals, tasks and attempts.
 pub fn open(repo: &Path) -> Result<Connection> {
     let schema = format!(
-        "{SCHEMA}{}{}{}",
+        "{SCHEMA}{}{}{}{}",
         work::SCHEMA,
         amendment::SCHEMA,
-        crate::usage::SCHEMA
+        crate::usage::SCHEMA,
+        crate::withdraw::SCHEMA
     );
     let mut conn = backlog::open_database(&db_path(repo)?, Duration::from_secs(10), &schema)?;
     migrate(&mut conn)?;
@@ -386,6 +387,7 @@ pub fn approve(repo: &Path, id: &str) -> Result<Approved> {
 /// `approve`, refusing before anything is written when a value in `expected`
 /// differs from the one about to be recorded.
 pub fn approve_expecting(repo: &Path, id: &str, expected: &Expected) -> Result<Approved> {
+    crate::withdraw::check_early(repo, id)?;
     let (loaded, bytes) = plan::load_stored_bytes(id, repo)?;
     let now = current(repo, &bytes)?;
     let destination_hash = match &expected.destination {
@@ -433,6 +435,9 @@ pub(crate) fn insert(
     acceptance: bool,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if crate::withdraw::is_withdrawn(&tx, &approval.plan_id)? {
+        return Err(crate::withdraw::refusal(&approval.plan_id));
+    }
     let criteria = plan::criteria_json(loaded);
     check_criteria(&tx, &approval.plan_id, criteria.as_deref())?;
     work::check_attempts_unchanged(&tx, &approval.plan_id, loaded)?;

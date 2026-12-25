@@ -74,7 +74,7 @@ pub(crate) fn refusal(id: &str) -> anyhow::Error {
 /// and creates nothing.
 pub(crate) fn check_early(repo: &Path, id: &str) -> Result<()> {
     let db = approval::db_path(repo)?;
-    if db.is_file() && is_withdrawn(&queue::open_read_only(&db)?, id)? {
+    if db.is_file() && is_withdrawn(&queue::open_run_db(&db)?, id)? {
         return Err(refusal(id));
     }
     Ok(())

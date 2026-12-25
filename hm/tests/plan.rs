@@ -286,8 +286,23 @@ fn dismiss_withdraws_a_stored_plan_twice_over_and_keeps_its_folder() {
     for f in ["plan.yaml", "goal.md", "review-k.json"] {
         assert!(folder.join(f).is_file(), "{f}");
     }
-    // Approval paths refuse, with no configuration at all.
+    // Approval paths refuse, with no configuration at all, and the early
+    // check leaves no new file beside the closed database.
+    let db_dir = std::path::Path::new(&hm::approval::db_path(&repo).unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&db_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
     let o = hm(&["plan", "approve", "p1"], &repo);
+    assert_eq!(listing(), before);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("was withdrawn"), "{o:?}");
     let o = hm(&["plan", "amend", "p1", "a", "--approve"], &repo);

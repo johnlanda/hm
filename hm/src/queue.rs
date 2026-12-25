@@ -35,6 +35,7 @@ pub enum Approval {
     Approved,
     NotApproved,
     Changed,
+    Withdrawn,
 }
 
 impl Approval {
@@ -43,6 +44,7 @@ impl Approval {
             Approval::Approved => "approved",
             Approval::NotApproved => "not_approved",
             Approval::Changed => "changed",
+            Approval::Withdrawn => "withdrawn",
         }
     }
 }
@@ -130,8 +132,11 @@ pub struct QueuedPlan {
     /// `hm peek --run-dir`.
     pub review_dir: Option<String>,
     pub tasks: Vec<QueuedTask>,
-    /// `approve`, when `hm plan approve` would be offered for the plan.
+    /// `approve`, when `hm plan approve` would be offered for the plan, then
+    /// `dismiss` for an unapproved plan with no task rows.
     pub actions: Vec<&'static str>,
+    /// The first line of the plan's `goal.md`; `None` when it cannot be read.
+    pub goal_first_line: Option<String>,
     /// The groups of pull requests ready to merge; none for a plan that does
     /// not load or is finished.
     pub ready: Vec<crate::ready::ReadyGroup>,
@@ -443,6 +448,8 @@ struct Snapshot {
     approval_ids: HashMap<String, i64>,
     /// The tasks with a recorded conflict, by the base they conflict with.
     conflicts: HashMap<(String, String), String>,
+    /// The plans that were withdrawn.
+    withdrawn: BTreeSet<String>,
     /// The tasks with a stop request.
     stops: Vec<(String, String)>,
 }
@@ -531,6 +538,12 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
                 s.plan_ids.push(id.clone());
                 s.approved.push(id);
             }
+        }
+    }
+    if has("withdrawals") {
+        let mut stmt = conn.prepare("SELECT plan_id FROM withdrawals")?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            s.withdrawn.insert(id?);
         }
     }
     if has("stop_requests") {
@@ -758,6 +771,7 @@ fn needs_you(
     };
     let standings: Vec<(String, needs::Standing, Vec<String>)> = plans
         .iter()
+        .filter(|p| p.approval != Approval::Withdrawn)
         .map(|p| {
             let standing = match (p.approval, &p.load_error) {
                 (Approval::Approved, None) => match plan::load_stored(&p.id, repo) {
@@ -767,6 +781,7 @@ fn needs_you(
                 (_, Some(_)) => needs::Standing::Halted("does not load"),
                 (Approval::NotApproved, _) => needs::Standing::Halted("not approved"),
                 (Approval::Changed, _) => needs::Standing::Halted("changed"),
+                (Approval::Withdrawn, _) => unreachable!("withdrawn plans are filtered out"),
             };
             // The tasks the stored plan lists have a title; none when the
             // plan did not load.
@@ -1437,7 +1452,10 @@ fn plans(
         let loaded = stored_plans
             .remove(&id)
             .unwrap_or_else(|| plan::load_stored(&id, repo));
-        let (approval, standing) = if loaded.is_err() {
+        let withdrawn = snap.withdrawn.contains(&id);
+        let (approval, standing) = if withdrawn {
+            (Approval::Withdrawn, None)
+        } else if loaded.is_err() {
             (Approval::Changed, Some("does not load"))
         } else if !snap.approved.contains(&id) {
             (Approval::NotApproved, Some("not approved"))
@@ -1530,7 +1548,7 @@ fn plans(
             .collect();
 
         let forecast = match &loaded {
-            Ok(p) if !finished && approval != Approval::Approved => {
+            Ok(p) if !finished && !withdrawn && approval != Approval::Approved => {
                 Some(crate::forecast::forecast(&id, p, stack))
             }
             _ => None,
@@ -1600,11 +1618,11 @@ fn plans(
                 };
                 // What the commands would accept now, by the checks they make.
                 let mut actions = Vec::new();
-                let in_plan = loaded.is_ok() && title.is_some();
+                let in_plan = loaded.is_ok() && title.is_some() && !withdrawn;
                 if in_plan && work::cancel_offered(checked, &id, &row.key, Some(&row.state)) {
                     actions.push("cancel");
                 }
-                if work::check_stop(checked, &id, &row.key).is_ok() {
+                if !withdrawn && work::check_stop(checked, &id, &row.key).is_ok() {
                     actions.push("stop");
                 }
                 if let (true, Some(max), Some(approval_id)) = (
@@ -1686,11 +1704,24 @@ fn plans(
             _ => Vec::new(),
         };
         // A plan that is not approved can be, when `hm plan preview` works.
-        let approve =
-            !finished && approval != Approval::Approved && approval::preview(repo, &id).is_ok();
-        let review = (!finished && approval != Approval::Approved && loaded.is_ok())
+        let approve = !finished
+            && !withdrawn
+            && approval != Approval::Approved
+            && approval::preview(repo, &id).is_ok();
+        let mut plan_actions = Vec::new();
+        if approve {
+            plan_actions.push("approve");
+        }
+        if approval == Approval::NotApproved && !snap.rows.contains_key(&id) {
+            plan_actions.push("dismiss");
+        }
+        let goal_path = common.join("hm").join("plans").join(&id).join("goal.md");
+        let goal_first_line = fs::read_to_string(goal_path)
+            .ok()
+            .map(|g| g.lines().next().unwrap_or_default().to_string());
+        let review = (!finished && !withdrawn && approval != Approval::Approved && loaded.is_ok())
             .then(|| review_state(repo, &id));
-        let review_dir = (!finished && loaded.is_ok())
+        let review_dir = (!finished && !withdrawn && loaded.is_ok())
             .then(|| review_dir(repo, &id))
             .flatten();
         let finish = crate::finish::read(checked, &id).ok().flatten();
@@ -1732,7 +1763,8 @@ fn plans(
             checking,
             review,
             review_dir,
-            actions: if approve { vec!["approve"] } else { Vec::new() },
+            actions: plan_actions,
+            goal_first_line,
             ready,
             open_attempt: snap
                 .attempts
@@ -1808,6 +1840,7 @@ pub fn to_json(q: &Queue) -> Value {
             "id": p.id,
             "actions": p.actions,
             "approval": p.approval.name(),
+            "goal_first_line": p.goal_first_line,
             "halted": p.halted,
             "finished": p.finished,
             "approved_at": p.approved_at,
@@ -2033,9 +2066,13 @@ pub fn to_text(q: &Queue) -> String {
             Approval::Approved => "approved",
             Approval::NotApproved => "waiting for approval",
             Approval::Changed => "CHANGED since it was approved: it will not run",
+            Approval::Withdrawn => "withdrawn",
         };
         // A plan that does not load says why, and nothing about approval.
         match &p.load_error {
+            _ if p.approval == Approval::Withdrawn => {
+                out.push_str(&format!("{}  withdrawn\n", p.id))
+            }
             Some(e) => out.push_str(&format!(
                 "{}  {}the plan does not load: {}{}\n",
                 p.id,

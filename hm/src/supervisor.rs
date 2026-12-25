@@ -447,8 +447,14 @@ impl Supervisor {
         self.halts.clear();
         let Some(one) = self.one.clone() else {
             let (with_rows, finished) = self.plans_with_rows()?;
+            let mut ids = Vec::new();
+            for id in crate::queue::plan_ids(&self.repo)? {
+                if !crate::withdraw::is_withdrawn(&self.conn, &id)? {
+                    ids.push(id);
+                }
+            }
             let mut view = PlanView {
-                ids: crate::queue::plan_ids(&self.repo)?,
+                ids,
                 with_rows,
                 finished,
                 ..PlanView::default()
@@ -1812,6 +1818,9 @@ impl Supervisor {
         let mut waiting = false;
         if self.one.is_none() {
             for id in self.halts.keys() {
+                if crate::withdraw::is_withdrawn(&self.conn, id)? {
+                    continue;
+                }
                 if !matches!(
                     needs::standing(&self.repo, id)?,
                     needs::Standing::Halted("not approved")

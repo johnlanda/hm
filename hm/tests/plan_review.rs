@@ -471,6 +471,21 @@ fn a_missing_goal_file_does_not_call_codex() {
 }
 
 #[test]
+fn a_broken_config_stops_the_review_before_codex() {
+    let env = Env::new("rev-badconfig", None, None);
+    let id = env.import(Some(&env.first), Some("goal\n"));
+    std::fs::write(env.repo.join(".hm/config.yaml"), "a: [unclosed\n  - : :\n").unwrap();
+    let o = env.review(&id);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("config.yaml"),
+        "{o:?}"
+    );
+    assert!(env.records(&id).is_empty());
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
 fn without_planned_at_the_fetched_tip_is_reviewed() {
     let env = Env::new("rev-tip", None, None);
     let id = env.import(None, None);

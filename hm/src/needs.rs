@@ -286,6 +286,9 @@ impl Line {
 pub fn lines(conn: &Connection, repo: &Path) -> Result<Vec<Line>> {
     let mut plans = Vec::new();
     for id in queue::plan_ids(repo)? {
+        if crate::withdraw::is_withdrawn(conn, &id)? {
+            continue;
+        }
         let standing = standing(repo, &id)?;
         let order = plan::load_stored(&id, repo)
             .map(|p| p.tasks.into_iter().map(|t| t.key).collect())

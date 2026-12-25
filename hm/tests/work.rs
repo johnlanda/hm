@@ -739,6 +739,24 @@ fn a_plan_that_was_never_approved_leaves_no_work_database() {
 }
 
 #[test]
+fn a_withdrawn_plan_that_does_not_load_gives_no_halt_and_exit_zero() {
+    let s = Setup::new(&config(2, 3), 0, "NEVER");
+    let id = s.import(&plan_text(None, &[("a", "pa", &[])]));
+    let o = s
+        .hm(&["plan", "dismiss", &id, "--repo"])
+        .arg(&s.repo)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    common::write_editable(stored_plan(&s, &id), "not: [a plan");
+    let f = s.work_all();
+    assert_eq!(f.code, Some(0), "{}", f.err);
+    assert!(f.out.is_empty(), "{}", f.out);
+    assert!(!f.err.contains("does not load"), "{}", f.err);
+    assert!(!f.err.contains("halt"), "{}", f.err);
+}
+
+#[test]
 fn no_run_folder_is_made_when_the_attempt_is_refused() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let id = s.plan(&plan_text(None, &[("a", "pa", &[])]));

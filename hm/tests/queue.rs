@@ -363,6 +363,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                 "approved_at",
                 "finish",
                 "finished",
+                "goal_first_line",
                 "halted",
                 "id",
                 "review",
@@ -1117,6 +1118,29 @@ fn queue_reports_the_review_of_a_plan_that_is_not_approved() {
         json!({"state": "done", "findings": 0, "blocking": 0})
     );
     line(&fx, "review: no findings");
+}
+
+#[test]
+fn a_withdrawn_plan_shows_as_withdrawn_and_does_not_need_you() {
+    let fx = Fx::new();
+    std::fs::write(fx.root.0.join("goal.md"), "Add b.\nMore.\n").unwrap();
+    let text = plan_text(&[("a", &[])]).replace("tasks:", "goal: goal.md\ntasks:");
+    let id = fx.import(&text);
+    let v = queue_json(&fx);
+    assert_eq!(plan_actions(&v, &id), json!(["approve", "dismiss"]));
+    assert_eq!(v["plans"][0]["goal_first_line"], "Add b.");
+    assert!(fx.ok(&["queue"]).contains("waiting for approval"));
+    fx.ok(&["plan", "dismiss", &id]);
+    let out = fx.ok(&["queue"]);
+    assert!(out.contains("p1  withdrawn\n  a  planned\n"), "{out}");
+    assert!(!out.contains("waiting for approval"), "{out}");
+    assert!(!out.contains("Needs you"), "{out}");
+    let v = queue_json(&fx);
+    assert_eq!(v["version"], 2);
+    assert_eq!(v["plans"][0]["approval"], "withdrawn");
+    assert_eq!(v["plans"][0]["actions"], json!([]));
+    assert_eq!(v["plans"][0]["tasks"][0]["actions"], json!([]));
+    assert_eq!(v["needs_you"], json!([]));
 }
 
 #[test]
@@ -1964,7 +1988,7 @@ fn approve_is_offered_for_a_plan_that_is_not_approved_and_loads() {
     )
     .unwrap();
     let v = queue_json(&fx);
-    assert_eq!(plan_actions(&v, &id), json!(["approve"]));
+    assert_eq!(plan_actions(&v, &id), json!(["approve", "dismiss"]));
     // A plan that does not load cannot be previewed, so it is not offered.
     assert_eq!(plan_actions(&v, &broken), json!([]));
     fx.ok(&["plan", "approve", &id]);

@@ -1860,9 +1860,18 @@ fn pr(opts: &Options, raw: &RawOptions) -> Result<ExitCode> {
             }
         }
     }
+    // Only a missing work.db is absent; a database that cannot be looked at
+    // (for example no search permission on its directory) stops the command.
     let mut conn = match cfg.get("repo").and_then(Value::as_str).map(Path::new) {
-        Some(repo) if hm::approval::db_path(repo)?.exists() => Some(hm::approval::open(repo)?),
-        _ => None,
+        Some(repo) => {
+            let db = hm::approval::db_path(repo)?;
+            match db.try_exists() {
+                Ok(true) => Some(hm::approval::open(repo)?),
+                Ok(false) => None,
+                Err(e) => bail!("{}: {e}; nothing was pushed", db.display()),
+            }
+        }
+        None => None,
     };
     let dry = opts.contains_key("dry-run");
     let task_now = match &conn {

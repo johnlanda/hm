@@ -1344,3 +1344,26 @@ fn dry_run_prints_the_stack_line_and_calls_nothing() {
     );
     assert_eq!(f.calls(), "");
 }
+
+#[test]
+fn a_work_db_that_cannot_be_looked_at_stops_pr_before_any_push() {
+    let f = fixture(true);
+    sh(&f.repo, &["push", "-q", "origin", "main"]);
+    stacked(&f, "merged", &f.later, "cancelled", Some("approved"));
+    let db = hm::approval::db_path(&f.repo).unwrap();
+    let hm_dir = db.parent().unwrap().to_path_buf();
+    let before = f.remote_branches();
+    std::fs::set_permissions(&hm_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A permission bit does not stop root: skip when the database is still visible.
+    let visible = db.try_exists().unwrap_or(false);
+    let o = (!visible).then(|| f.hm_no_repo(&[]));
+    std::fs::set_permissions(&hm_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Some(o) = o else { return };
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(db.to_str().unwrap()), "{err}");
+    assert!(err.contains("nothing was pushed"), "{err}");
+    assert_eq!(f.remote_branches(), before);
+    assert!(!f.remote_branches().contains("hm/t1"));
+    assert_eq!(f.calls(), "");
+}

@@ -101,8 +101,8 @@ impl Setup {
     /// agents. The builder sleeps `sleep` seconds. A thread whose id contains
     /// `stall` gets a blocking review issue every round. Every builder start
     /// is logged in `starts`, with the number of threads between their
-    /// builder's start and their review in `counts`. While the file `holdall`
-    /// exists in the root, every builder waits, whatever its thread id.
+    /// builder's start and their review in `counts`.
+    /// While the file `holdall` exists, every builder waits, whatever its id.
     fn new(config_text: &str, sleep: u32, stall: &str) -> Setup {
         let root = TempDir::new("work");
         let repo = root.0.join("repo");
@@ -1723,16 +1723,14 @@ fn every_approved_plan_gets_a_thread_in_one_run_and_the_lock_says_repository() {
     let s = Setup::new(&config(2, 3), 0, "NEVER");
     let p1 = s.plan(&plan_text(None, &[("a", "pa", &[])]));
     let p2 = s.plan(&plan_text(None, &[("b", "pb", &[])]));
-    // Every builder stays live until both have started, so `max_running` is 2
-    // whatever order they start in.
+    // Holdall keeps each builder live until both start, in any order, so the
+    // result does not depend on the builder's sleep.
     std::fs::write(s.p("holdall"), "").unwrap();
     let w = s.spawn_repo("all", &[]);
     let pid = w.child.id();
     s.wait_for_starts(2);
-    wait_for(
-        "both builders did not record who was live within 60 s",
-        || s.lines("together").len() >= 2,
-    );
+    #[rustfmt::skip]
+    wait_for("both builders did not record who was live within 60 s", || s.lines("together").len() >= 2);
     std::fs::remove_file(s.p("holdall")).unwrap();
     let f = w.finish();
     // The tasks wait for a person to publish them.
@@ -1783,32 +1781,27 @@ fn a_task_overlapping_an_open_attempt_waits_and_a_disjoint_one_after_it_starts()
         format!("{p2}-b-1"),
         format!("{p2}-c-1"),
     );
-    // Every builder stays live until both have started, so the result does
-    // not depend on the builder's sleep or on the start order.
+    // Holdall keeps each builder live until both start, in any order, so the
+    // result does not depend on the builder's sleep.
     std::fs::write(s.p("holdall"), "").unwrap();
     let w = s.spawn_repo("all", &[]);
     s.wait_for_starts(2);
     let early = s.lines("starts");
     assert_eq!(early.len(), 2, "{early:?}");
     assert!(!early.iter().any(|l| l.contains(&b)), "{early:?}");
-    wait_for(
-        "both builders did not record who was live within 60 s",
-        || s.lines("together").len() >= 2,
-    );
+    #[rustfmt::skip]
+    wait_for("both builders did not record who was live within 60 s", || s.lines("together").len() >= 2);
     std::fs::remove_file(s.p("holdall")).unwrap();
     let f = w.finish();
     assert_eq!(f.code, Some(1), "{}", f.err);
     let starts = s.lines("starts");
     let together = s.lines("together");
-    // c, later in the plan, ran beside a: each line lists every live builder
-    // including its writer, so the second writer's line holds both. b stays
-    // planned while a is approved and not merged.
+    // c ran beside a (some line lists both); b stays planned while a is
+    // approved and not merged.
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(starts.iter().any(|l| l.contains(&c)), "{starts:?}");
-    assert!(
-        together.iter().any(|l| l.contains(&a) && l.contains(&c)),
-        "{together:?}"
-    );
+    #[rustfmt::skip]
+    assert!(together.iter().any(|l| l.contains(&a) && l.contains(&c)), "{together:?}");
     assert_eq!(
         lines_of(&f),
         plan_lines(&[

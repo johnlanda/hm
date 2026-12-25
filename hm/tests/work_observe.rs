@@ -3806,8 +3806,9 @@ fn not_cleaned_lines_follow_the_order_of_the_plan_tasks() {
 
 #[test]
 fn a_ready_entry_alone_leaves_repository_work_exiting_0() {
-    let s = Setup::new();
-    s.until_pr_is_opened();
+    let s = Setup::with_plan(&[("a", "")]);
+    assert!(s.work().ok);
+    s.by_hand("pr", "a");
     let head = s.approved_commit("a");
     s.view_mergeable("OPEN", "main", &head, None, Some("MERGEABLE"));
     let w = s.work();

@@ -224,7 +224,7 @@ pub fn review_within(
     if matches!(goal, GoalState::Missing) {
         return finish(did_not(None, "the declared goal.md is missing".into()));
     }
-    let config = crate::config::load(repo).ok().flatten();
+    let config = crate::config::load(repo)?;
     let commit = match &plan.planned_at {
         Some(name) => match git::resolve(repo, name)? {
             Some(c) => c,

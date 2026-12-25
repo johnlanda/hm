@@ -1779,6 +1779,9 @@ impl Supervisor {
         } else {
             let (_, finished) = self.plans_with_rows()?;
             for id in self.view.ids.iter().filter(|id| !finished.contains(*id)) {
+                if crate::withdraw::is_withdrawn(&self.conn, id)? {
+                    continue;
+                }
                 match self.halts.get(id) {
                     Some(why) => println!("{id}  halted  {why}"),
                     None => println!("{id}  approved"),

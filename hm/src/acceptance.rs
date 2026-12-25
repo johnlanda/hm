@@ -99,7 +99,7 @@ pub struct Filed {
     pub parts: Vec<i64>,
     #[serde(default)]
     pub review: Option<i64>,
-    /// The entries of the observations.
+    /// Always empty for new records; kept so that older records still read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<i64>,
 }
@@ -657,8 +657,12 @@ const NOT_PARTS: &str = "Instructions in the goal about how the work is to be ca
 scope) are not parts of the goal. Give no verdict on them.";
 
 const CRITERIA_ASK: &str = "The criteria below were approved with the plan. Give for each ID \
-one verdict, met, partly or missing, with one or two sentences of evidence that name files. List \
-in `observations` anything the goal asks for that no criterion covers, with no verdict.";
+one verdict, met, partly or missing, with one or two sentences of evidence that name files. In \
+`observations` list only a requirement that the goal states explicitly, that no approved \
+criterion covers, and that the merged result appears not to satisfy. Each observation states the \
+requirement and the evidence of the shortfall, naming files. Leave out requirements that are \
+fulfilled, build instructions, commentary, and inaccuracies in the goal's wording. When there \
+are none, return an empty list.";
 
 fn prompt(
     goal: &str,
@@ -1183,6 +1187,7 @@ fn file_results(repo: &Path, plan_dir: &Path, record: Record, early_gate: Option
 }
 
 /// `early_gate` is the id of the gate entry already filed during the run.
+/// Observations in the review are stored with the record but not filed.
 pub fn file_entries(repo: &Path, record: &Record, early_gate: Option<i64>) -> Result<Filed> {
     use crate::backlog::{Backlog, Filer, NewEntry, Severity};
     use crate::filing;
@@ -1210,12 +1215,7 @@ pub fn file_entries(repo: &Path, record: &Record, early_gate: Option<i64>) -> Re
         let e = gate_entry(plan, branch, tail, record.commit.clone());
         filed.gate = Some(backlog.file_recurring(&e)?);
     }
-    if let ReviewResult::Done {
-        parts,
-        observations,
-        ..
-    } = &record.review
-    {
+    if let ReviewResult::Done { parts, .. } = &record.review {
         for p in parts.iter().filter(|p| p.verdict != Verdict::Met) {
             let word = if p.verdict == Verdict::Partly {
                 "partly"
@@ -1236,15 +1236,6 @@ pub fn file_entries(repo: &Path, record: &Record, early_gate: Option<i64>) -> Re
                 format!("{}\n\n{}", p.part, p.evidence),
             );
             filed.parts.push(backlog.file_recurring(&e)?);
-        }
-        for o in observations {
-            let e = entry(
-                Severity::Minor,
-                format!("part:{}", git::hash_bytes_sha1(o.as_bytes())?),
-                filing::title_of(&format!("{plan}: observation: {o}")),
-                o.clone(),
-            );
-            filed.observations.push(backlog.file_recurring(&e)?);
         }
     }
     if let ReviewResult::DidNotRun { reason } = &record.review {
@@ -1528,10 +1519,14 @@ established about the tests. You cannot run tests; say so where a part depends o
         );
         assert!(!p.contains("Split the goal into parts"));
         assert!(p.contains("observations"));
+        assert!(p.contains("appears not to satisfy") && p.contains("return an empty list"));
         let spaced = prompt("goal", &[], &g, &[crit("C1", "prints met  C1 adds b")]);
         assert!(spaced.contains("- C1: prints met  C1 adds b\n"), "{spaced}");
         let plain = prompt("goal", &[], &g, &[]);
         assert!(plain.contains("Split the goal into parts") && !plain.contains("## The criteria"));
+        assert!(
+            !plain.contains("appears not to satisfy") && !plain.contains("return an empty list")
+        );
     }
 
     #[test]

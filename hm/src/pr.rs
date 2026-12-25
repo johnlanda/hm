@@ -632,7 +632,14 @@ pub fn open_pull_request(
         ],
     )?;
     if !push.success() {
-        bail!("git push failed: {}", push.stderr.trim());
+        let one_line = push
+            .stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        bail!("git push failed: {one_line}");
     }
     *pushed = true;
 

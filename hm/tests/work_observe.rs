@@ -1190,6 +1190,39 @@ fn a_failed_push_leaves_a_reason_and_is_not_tried_again() {
 }
 
 #[test]
+fn a_failed_push_reason_is_gits_whole_error_on_one_line() {
+    let s = Setup::with_config(&[("a", "")], AUTO);
+    let pushes = s.p("pushes");
+    let bin = s.p("bin");
+    script(
+        &bin.join("git"),
+        &format!(
+            "for a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n    echo x >> {}\n\
+             printf 'fatal: Could not read from remote repository.\\n\\n\
+             Please make sure you have the correct access rights\\nand the repository exists.\\n' >&2\n\
+             exit 128\n  fi\ndone\n\
+             PATH=${{PATH#\"{}:\"}}\nexec git \"$@\"\n",
+            pushes.display(),
+            bin.display()
+        ),
+    );
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    let (state, reason, url, _) = s.task("a");
+    assert_eq!((state.as_str(), url), ("approved", None));
+    let reason = reason.unwrap_or_default();
+    assert!(
+        reason.contains(
+            "Could not read from remote repository. Please make sure you have the correct \
+             access rights and the repository exists."
+        ),
+        "{reason:?}"
+    );
+    assert!(!reason.contains('\n'), "{reason:?}");
+    assert_eq!(std::fs::read_to_string(&pushes).unwrap().lines().count(), 1);
+}
+
+#[test]
 fn publish_auto_skips_a_task_above_a_cancelled_one() {
     let s = stacked(true);
     s.view("OPEN", "main", &s.approved_commit("a"), None);

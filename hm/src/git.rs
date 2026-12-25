@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn concurrent_change_of_shared_ref_does_not_change_the_answer() {
         use std::os::unix::fs::PermissionsExt;
-        let (root, local, first, tip) = remote_and_local("race");
+        let (root, local, first, _) = remote_and_local("race");
         let url = root.join("remote").to_str().unwrap().to_string();
         // Make `first` available locally.
         run(&local, &["fetch", "-q", &url, "main"]);
@@ -594,21 +594,41 @@ mod tests {
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![bin.clone()];
         paths.extend(std::env::split_paths(&old_path));
-        // SAFETY: the fake only acts on this test's own repository.
-        unsafe {
-            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-            std::env::set_var("HM_FAKE_REPO", &local);
-            std::env::set_var("HM_FAKE_REF", &shared);
-            std::env::set_var("HM_FAKE_COMMIT", &first);
-        }
+        // The changed environment reaches only the child process.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "git::tests::concurrent_change_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HM_FAKE_REPO", &local)
+            .env("HM_FAKE_REF", &shared)
+            .env("HM_FAKE_COMMIT", &first)
+            .env("HM_GIT_RACE_DIR", &root)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}{stderr}");
+    }
+
+    #[test]
+    fn concurrent_change_child() {
+        // Only meaningful in the child process started above.
+        let Some(root) = std::env::var_os("HM_GIT_RACE_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let local = std::path::PathBuf::from(std::env::var_os("HM_FAKE_REPO").unwrap());
+        let shared = std::env::var("HM_FAKE_REF").unwrap();
+        let first = std::env::var("HM_FAKE_COMMIT").unwrap();
+        let url = root.join("remote").to_str().unwrap().to_string();
+        let tip = run(&root.join("remote"), &["rev-parse", "main"]);
         let got = fetch_destination(&local, &url, "main");
-        unsafe {
-            std::env::set_var("PATH", &old_path);
-            std::env::remove_var("HM_FAKE_REPO");
-        }
         // The fake did move the shared ref after the fetch.
         assert_eq!(resolve(&local, &shared).unwrap().as_deref(), Some(&*first));
         assert_eq!(got.unwrap(), tip);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

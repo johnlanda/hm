@@ -75,13 +75,18 @@ pub fn check_in(conn: &Connection, repo: &Path, plan_id: &str, task: &str) -> Re
     if crate::amendment::get(conn, plan_id, task)?.is_some() {
         return Ok(Check::No(format!("{task} was amended before")));
     }
-    let row: Option<(String, Option<String>)> = conn
+    let row = conn
         .query_row(
             "SELECT state, reason FROM tasks WHERE plan_id = ?1 AND key = ?2",
             params![plan_id, task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
-        .optional()?;
+        .optional();
+    // A database made only to record usage has no `tasks` table: the task is planned.
+    let row = match row {
+        Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg.contains("no such table") => None,
+        other => other?,
+    };
     let (state, reason) = row.unwrap_or_else(|| ("planned".to_string(), None));
     if (state.as_str(), reason.as_deref()) != ("needs_person", Some("stalled")) {
         return Ok(Check::No(match reason {

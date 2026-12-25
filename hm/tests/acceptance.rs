@@ -341,6 +341,10 @@ fn a_plan_with_criteria_is_judged_by_id() {
     let v: serde_json::Value = serde_json::from_slice(&fx.stored()).unwrap();
     assert_eq!(v["review"]["parts"][0]["id"], "C1");
     assert!(acceptance::describe(&r).contains("observation  docs\n"));
+    assert_eq!(v["review"]["observations"], serde_json::json!(["docs"]));
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].source_key.as_deref(), Some("criterion:C2"));
 }
 
 #[test]
@@ -860,7 +864,7 @@ fn a_criterion_is_filed_under_its_id_and_a_rerun_finds_it() {
 }
 
 #[test]
-fn observations_and_parts_without_ids_are_filed_by_hash() {
+fn parts_without_ids_are_filed_by_hash_and_observations_are_not_filed() {
     let fx = Fx::new("obs-filing", "merged", true);
     let r = record_of(
         &fx,
@@ -868,22 +872,53 @@ fn observations_and_parts_without_ids_are_filed_by_hash() {
         vec!["docs too"],
     );
     let filed = acceptance::file_entries(&fx.repo, &r, None).unwrap();
-    assert_eq!((filed.parts.len(), filed.observations.len()), (1, 1));
+    assert_eq!(filed.parts.len(), 1);
+    assert!(filed.observations.is_empty());
     let entries = backlog(&fx);
-    let find = |id| entries.iter().find(|e| e.id == id).unwrap();
-    let hash = |t: &str| {
-        let key = hm::git::hash_bytes_sha1(t.as_bytes()).unwrap();
-        format!("part:{key}")
-    };
-    assert_eq!(find(filed.parts[0]).source_key, Some(hash("adds d")));
-    let o = find(filed.observations[0]);
-    assert_eq!(o.source_key, Some(hash("docs too")));
-    assert_eq!(o.severity, hm::backlog::Severity::Minor);
-    assert_eq!(o.title, "p1: observation: docs too");
-    assert_eq!(o.detail, "docs too");
+    assert_eq!(entries.len(), 1);
+    assert!(entries.iter().all(|e| !e.title.contains("observation")));
+    let key = hm::git::hash_bytes_sha1(b"adds d").unwrap();
+    assert_eq!(entries[0].id, filed.parts[0]);
+    assert_eq!(entries[0].source_key, Some(format!("part:{key}")));
     let again = acceptance::file_entries(&fx.repo, &r, None).unwrap();
-    assert_eq!(again.observations, filed.observations);
-    assert_eq!(backlog(&fx).len(), 2);
+    assert_eq!(again.parts, filed.parts);
+    assert_eq!(backlog(&fx).len(), 1);
+}
+
+#[test]
+fn older_observation_entries_are_left_as_they_are() {
+    use hm::backlog::{Backlog, Closing, Filer, NewEntry, Severity, Status};
+    let fx = Fx::new("obs-old", "merged", true);
+    let texts = ["docs too", "more docs"];
+    let ids: Vec<i64> = {
+        let mut b = Backlog::open_waiting(&fx.repo, Duration::from_secs(5)).unwrap();
+        texts
+            .iter()
+            .map(|t| {
+                let key = hm::git::hash_bytes_sha1(t.as_bytes()).unwrap();
+                b.file_recurring(&NewEntry {
+                    title: format!("p1: observation: {t}"),
+                    detail: t.to_string(),
+                    severity: Severity::Minor,
+                    filed_by: Filer::Reviewer,
+                    source_run: Some("acceptance:p1".into()),
+                    source_key: Some(format!("part:{key}")),
+                    commit: None,
+                    created: 1,
+                })
+                .unwrap()
+            })
+            .collect()
+    };
+    close(&fx, ids[1], Closing::Done);
+    let r = record_of(&fx, vec![], texts.to_vec());
+    let filed = acceptance::file_entries(&fx.repo, &r, None).unwrap();
+    assert!(filed.observations.is_empty());
+    let entries = backlog(&fx);
+    assert_eq!(entries.len(), 2);
+    let status = |id| entries.iter().find(|e| e.id == id).unwrap().status;
+    assert_eq!(status(ids[0]), Status::Open);
+    assert_eq!(status(ids[1]), Status::Done);
 }
 
 #[test]

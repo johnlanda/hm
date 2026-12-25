@@ -346,6 +346,46 @@ fn an_ineligible_task_is_refused_with_its_line() {
 }
 
 #[test]
+fn a_usage_only_database_says_the_task_is_planned() {
+    let fx = Fx::new();
+    let db = approval::db_path(&fx.repo).unwrap();
+    // Approving made the full database; start over with one made for usage.
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    hm::usage::open_until(
+        &db,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    let tables: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('tasks', 'amendments')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    let e = format!(
+        "{:#}",
+        proposal::propose(&fx.repo, "p1", "a", None).unwrap_err()
+    );
+    assert!(e.contains("a is planned, not stalled"), "{e}");
+    assert!(!e.contains("no such table"), "{e}");
+}
+
+#[test]
+fn a_database_without_amendments_says_the_task_is_planned() {
+    let fx = Fx::new();
+    fx.db().execute("DROP TABLE amendments", []).unwrap();
+    assert_eq!(
+        err(proposal::resolve(&fx.repo, "p1", "a")),
+        "a is planned, not stalled"
+    );
+}
+
+#[test]
 fn an_amended_task_is_refused() {
     let fx = Fx::new();
     fx.stalled_attempt(Branch::Built);

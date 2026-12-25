@@ -1850,9 +1850,13 @@ fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
             ReviewResult::DidNotRun { reason } => {
                 json!({"state": "did not run", "reason": reason, "dir": dir, "gate": r.gate, "stale": stale})
             }
-            ReviewResult::Done { summary, parts, .. } => {
+            ReviewResult::Done {
+                summary,
+                parts,
+                observations,
+            } => {
                 let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
-                json!({
+                let mut v = json!({
                     "state": "done",
                     "dir": dir,
                     "commit": r.commit,
@@ -1864,7 +1868,11 @@ fn acceptance_json(a: Option<&QueuedAcceptance>) -> Value {
                     "parts": parts,
                     "gate": r.gate,
                     "stale": stale,
-                })
+                });
+                if parts.iter().all(|p| p.id.is_some()) {
+                    v["observations"] = json!(observations);
+                }
+                v
             }
         },
     }
@@ -1893,15 +1901,25 @@ fn acceptance_text(a: Option<&QueuedAcceptance>) -> String {
         Some(Status::DidNotRun(_)) => format!("{head} did not run"),
         Some(Status::Done(r)) => match &r.review {
             ReviewResult::DidNotRun { .. } => format!("{head} did not run"),
-            ReviewResult::Done { parts, .. } => {
+            ReviewResult::Done {
+                parts,
+                observations,
+                ..
+            } => {
                 let count = |v: Verdict| parts.iter().filter(|p| p.verdict == v).count();
+                let omissions = match observations.len() {
+                    _ if parts.iter().any(|p| p.id.is_none()) => String::new(),
+                    0 => String::new(),
+                    1 => "; 1 possible omission".to_string(),
+                    n => format!("; {n} possible omissions"),
+                };
                 let gate = match r.gate {
                     GateResult::Passed { .. } => "gate passed",
                     GateResult::Failed { .. } => "gate failed",
                     GateResult::DidNotRun { .. } => "gate did not run",
                 };
                 format!(
-                    "{head}: {} met, {} partly, {} missing; {gate}",
+                    "{head}: {} met, {} partly, {} missing; {gate}{omissions}",
                     count(Verdict::Met),
                     count(Verdict::Partly),
                     count(Verdict::Missing)

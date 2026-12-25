@@ -2653,6 +2653,53 @@ fn a_finished_plan_shows_its_acceptance_in_text_and_json() {
 }
 
 #[test]
+fn possible_omissions_show_in_text_and_json_for_a_plan_with_criteria() {
+    let fx = Fx::new();
+    let (id, dir) = finished_plan(&fx);
+    let gate = json!({"state": "passed", "duration_ms": 5});
+    let write = |review: Value| {
+        let rec = acceptance_record(&id, review, gate.clone());
+        std::fs::write(dir.join("acceptance.json"), rec.to_string()).unwrap();
+    };
+    let review = |obs: Value| {
+        json!({"state": "done", "summary": "s", "observations": obs,
+               "parts": [{"id": "c1", "part": "one", "verdict": "met", "evidence": "e"}]})
+    };
+    write(review(json!([])));
+    assert_eq!(plan_of(&fx, &id)["acceptance"]["observations"], json!([]));
+    assert!(!fx.ok(&["queue"]).contains("omission"));
+    write(review(json!(["no docs"])));
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"]["observations"],
+        json!(["no docs"])
+    );
+    let text = fx.ok(&["queue"]);
+    assert!(
+        text.contains("acceptance: 1 met, 0 partly, 0 missing; gate passed; 1 possible omission\n"),
+        "{text}"
+    );
+    write(review(json!(["no docs", "no tests"])));
+    assert_eq!(
+        plan_of(&fx, &id)["acceptance"]["observations"],
+        json!(["no docs", "no tests"])
+    );
+    assert!(
+        fx.ok(&["queue"])
+            .contains("gate passed; 2 possible omissions\n")
+    );
+    // Parts without an id: no field and no mention.
+    let mut old = review(json!(["x"]));
+    old["parts"][0].as_object_mut().unwrap().remove("id");
+    write(old);
+    assert!(
+        plan_of(&fx, &id)["acceptance"]
+            .get("observations")
+            .is_none()
+    );
+    assert!(!fx.ok(&["queue"]).contains("omission"));
+}
+
+#[test]
 fn a_review_that_did_not_run_and_a_missing_record_show_as_did_not_run() {
     let fx = Fx::new();
     let (id, dir) = finished_plan(&fx);

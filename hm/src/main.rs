@@ -90,7 +90,7 @@ USAGE
       else. Exits 0 when the review is done, 1 when it did not run; a plan
       that is not finished, or is running an acceptance, is refused.
       --automatic is for the supervisor: it runs only a claimed, unstarted finish.
-  hm plan dismiss <run id> [--repo <path>]
+  hm plan dismiss <run id or plan id> [--repo <path>]
       Remove an ended planner run (questions or a failure) from the planning
       list of `hm queue`. Refused for a run in progress; running it twice is
       not an error. Nothing is deleted from the run folder.
@@ -628,7 +628,14 @@ fn real_main() -> Result<ExitCode> {
             let id = file
                 .to_str()
                 .ok_or_else(|| anyhow!("{file:?} is not a planner run id"))?;
-            hm::plan_run::dismiss(&hm::supervisor::default_run_root(&repo)?, id)?;
+            let is_plan_id = id
+                .strip_prefix('p')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            if is_plan_id {
+                hm::withdraw::dismiss(&repo, id)?;
+            } else {
+                hm::plan_run::dismiss(&hm::supervisor::default_run_root(&repo)?, id)?;
+            }
             println!("dismissed {id}");
             return Ok(ExitCode::SUCCESS);
         }

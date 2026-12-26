@@ -2428,7 +2428,13 @@ mod tests {
         };
         let id = plan_run::create(&root, b"goal").unwrap();
         let run = plan_run::begin(&root, &id).unwrap();
-        assert_eq!(states(), [State::Running]);
+        assert_eq!(
+            states(),
+            [State::Running],
+            "default_run_root: {:?}, list: {:?}",
+            supervisor::default_run_root(&repo),
+            plan_run::list(&root)
+        );
         run.finish(&Ended::Questions(vec!["q".into()])).unwrap();
         let dir = root.join("plan-runs").join(&id);
         drop(run);

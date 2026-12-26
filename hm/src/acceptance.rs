@@ -1,9 +1,15 @@
 //! `hm plan acceptance`: the merged result of a finished plan is checked at
 //! the destination, by the gate and then by a read-only reviewer who is asked
-//! whether the work did what the goal asked. A person runs it by hand.
+//! whether the work did what the goal asked. The supervisor (`hm work`) starts
+//! it for a plan that finished, through `finish::Launcher`, and a person can
+//! also run it by hand.
+//!
+//! This module files repository backlog entries for a failed gate, for each
+//! criterion or part judged partly or missing, and for a review that did not
+//! run. Observations are stored with the record and not filed.
 //!
 //! The lock and the stored result follow rules A3, A4 and A6 of
-//! `spec/hm_accept.qnt`. Nothing here reverts, reopens, blocks or files.
+//! `spec/hm_accept.qnt`. Nothing here reverts, reopens or blocks.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};

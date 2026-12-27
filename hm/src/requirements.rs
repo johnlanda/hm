@@ -34,12 +34,10 @@ pub fn parse(goal: &str) -> Result<Option<Vec<String>>, String> {
     if !lines.peek().is_some_and(|l| item_start(l).is_some()) {
         return Ok(None);
     }
-    let mut items: Vec<String> = Vec::new();
-    // The text of the current item, as trimmed non-blank lines.
-    let mut parts: Vec<&str> = Vec::new();
+    // Each item's trimmed, non-blank lines.
+    let mut items: Vec<Vec<&str>> = Vec::new();
     for line in lines {
         if let Some((num, rest)) = item_start(line) {
-            finish(&mut items, &mut parts)?;
             let n = items.len() + 1;
             if num.parse::<usize>().ok() != Some(n) {
                 return Err(if n == 1 {
@@ -48,44 +46,40 @@ pub fn parse(goal: &str) -> Result<Option<Vec<String>>, String> {
                     format!("G2a: requirement {num} follows requirement {}", n - 1)
                 });
             }
-            parts.push(rest.trim());
+            items.push(vec![rest.trim()]);
         } else if line.trim().is_empty() || line.starts_with([' ', '\t']) {
-            parts.push(line.trim());
+            if let Some(item) = items.last_mut() {
+                item.push(line.trim());
+            }
         } else {
             break;
         }
     }
-    finish(&mut items, &mut parts)?;
-    Ok(Some(items))
-}
-
-/// Close the current item (if any), applying the checks on its text.
-fn finish(items: &mut Vec<String>, parts: &mut Vec<&str>) -> Result<(), String> {
-    if parts.is_empty() {
-        return Ok(());
+    // Numbering is settled; now each refusal is checked over the whole section.
+    let texts: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let kept: Vec<&str> = item.iter().copied().filter(|p| !p.is_empty()).collect();
+            kept.join(" ")
+        })
+        .collect();
+    if let Some(i) = texts.iter().position(String::is_empty) {
+        return Err(format!("G2a: requirement {} is empty", i + 1));
     }
-    let n = items.len() + 1;
-    let text = parts
-        .drain(..)
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
-        return Err(format!("G2a: requirement {n} is empty"));
-    }
-    if n > MAX_ITEMS {
+    if texts.len() > MAX_ITEMS {
         return Err(format!(
-            "G2a: requirement {n}: at most {MAX_ITEMS} requirements are allowed"
+            "G2a: requirement {}: at most {MAX_ITEMS} requirements are allowed",
+            MAX_ITEMS + 1
         ));
     }
-    if text.len() > MAX_BYTES {
+    if let Some(i) = texts.iter().position(|t| t.len() > MAX_BYTES) {
         return Err(format!(
-            "G2a: requirement {n} is {} bytes, more than {MAX_BYTES}",
-            text.len()
+            "G2a: requirement {} is {} bytes, more than {MAX_BYTES}",
+            i + 1,
+            texts[i].len()
         ));
     }
-    items.push(text);
-    Ok(())
+    Ok(Some(texts))
 }
 
 #[cfg(test)]
@@ -148,6 +142,33 @@ mod tests {
         assert_eq!(
             refused("Requirements\n1. \n\n  \n2. b"),
             "G2a: requirement 1 is empty"
+        );
+    }
+
+    #[test]
+    fn precedence() {
+        // Numbering beats an earlier empty item.
+        assert_eq!(
+            refused("Requirements\n1. \n3. text"),
+            "G2a: requirement 3 follows requirement 1"
+        );
+        let big = "a".repeat(601);
+        // Numbering beats an earlier oversized item.
+        assert_eq!(
+            refused(&format!("Requirements\n1. {big}\n3. x")),
+            "G2a: requirement 3 follows requirement 1"
+        );
+        // Empty beats an earlier oversized item.
+        assert_eq!(
+            refused(&format!("Requirements\n1. {big}\n2. ")),
+            "G2a: requirement 2 is empty"
+        );
+        // The 21st item beats an earlier oversized item.
+        let body: Vec<String> = (2..=21).map(|i| format!("{i}. x")).collect();
+        let e = refused(&format!("Requirements\n1. {big}\n{}", body.join("\n")));
+        assert_eq!(
+            e,
+            "G2a: requirement 21: at most 20 requirements are allowed"
         );
     }
 

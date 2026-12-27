@@ -569,7 +569,8 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(code));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review [--extra]|acceptance|dismiss <id>,\
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|acceptance|dismiss <id>, \
+             hm plan review <id> [--extra], \
              hm plan amend <id> <key> or hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);

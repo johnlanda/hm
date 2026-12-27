@@ -304,6 +304,19 @@ fn is_entry_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('0') && name.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Fail when the stored plan has already had `plan.review_limit` reviews.
+pub fn refuse_past_limit(repo: &Path, id: &str) -> Result<()> {
+    let limit = crate::config::load(repo)?
+        .map_or(PlanConfig::default().review_limit, |c| c.plan.review_limit);
+    let count = history_count(&crate::plan::stored_dir(repo, id)?)?;
+    if i64::try_from(count).unwrap_or(i64::MAX) >= limit {
+        bail!(
+            "{id} has had {count} reviews, the limit; the person now decides (hm plan review {id} --extra runs one more)"
+        );
+    }
+    Ok(())
+}
+
 /// The number of history entries of the stored plan in `plan_dir`.
 pub fn history_count(plan_dir: &Path) -> Result<usize> {
     let reviews = plan_dir.join("reviews");

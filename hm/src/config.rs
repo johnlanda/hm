@@ -496,8 +496,11 @@ impl Config {
                     "review_limit",
                 ],
             )?;
-            match p.get("review_limit")? {
+            match p.map.get("review_limit") {
                 None => {}
+                Some(Value::Null) => bail!(
+                    "{source}: plan.review_limit: must be a whole number from 1 to 100, not null"
+                ),
                 Some(Value::Number(n)) if n.as_i64().is_some() => {
                     plan.review_limit = n.as_i64().unwrap_or_default();
                 }
@@ -1053,7 +1056,14 @@ work:
             let e = err(&format!("version: 1\ngate: g\nplan:\n  {bad}\n"));
             assert!(e.contains("cfg.yaml") && e.contains(key), "{bad}: {e}");
         }
-        for (bad, shown) in [("0", "0"), ("101", "101"), ("1.5", "1.5"), ("many", "many")] {
+        for (bad, shown) in [
+            ("", "null"),
+            ("null", "null"),
+            ("0", "0"),
+            ("101", "101"),
+            ("1.5", "1.5"),
+            ("many", "many"),
+        ] {
             let e = err(&format!(
                 "version: 1\ngate: g\nplan:\n  review_limit: {bad}\n"
             ));

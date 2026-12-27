@@ -1108,6 +1108,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "dismiss"
                 | "draft"
                 | "dry-run"
+                | "extra"
                 | "follow"
                 | "json"
                 | "keep-remote"

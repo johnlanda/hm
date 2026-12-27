@@ -22,6 +22,8 @@ pub struct Plan {
     #[serde(default, deserialize_with = "opt_text")]
     pub goal: Option<String>,
     #[serde(default, deserialize_with = "opt_text")]
+    pub criteria_from: Option<String>,
+    #[serde(default, deserialize_with = "opt_text")]
     pub planned_at: Option<String>,
     #[serde(deserialize_with = "seq")]
     pub tasks: Vec<Task>,
@@ -163,6 +165,14 @@ fn validate(plan: &Plan, max_tasks: i64) -> Result<()> {
     if plan.goal.as_deref().is_some_and(|g| g != "goal.md") {
         bail!("goal must be exactly goal.md");
     }
+    if let Some(from) = &plan.criteria_from {
+        if from != "goal" {
+            bail!("criteria_from must be exactly goal");
+        }
+        if plan.goal.is_none() || plan.criteria.is_none() {
+            bail!("criteria_from needs goal: goal.md and criteria");
+        }
+    }
     if plan.tasks.is_empty() {
         bail!("tasks must not be empty");
     }
@@ -258,8 +268,8 @@ fn validate(plan: &Plan, max_tasks: i64) -> Result<()> {
     Ok(())
 }
 
-fn bad_line(s: &str) -> bool {
-    s.trim().is_empty() || s.contains(['\n', '\r']) || s.len() > 200
+fn bad_line(s: &str, max: usize) -> bool {
+    s.trim().is_empty() || s.contains(['\n', '\r']) || s.len() > max
 }
 
 fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usize>) -> Result<()> {
@@ -288,10 +298,15 @@ fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usiz
             bail!("criterion {}: id is listed twice", c.id);
         }
     }
+    let max = if plan.criteria_from.is_some() {
+        600
+    } else {
+        200
+    };
     for c in list {
-        if bad_line(&c.text) {
+        if bad_line(&c.text, max) {
             bail!(
-                "criterion {}: text must be one non-blank line of at most 200 bytes",
+                "criterion {}: text must be one non-blank line of at most {max} bytes",
                 c.id
             );
         }
@@ -318,11 +333,42 @@ fn validate_criteria(plan: &Plan, list: &[Criterion], index: &HashMap<&str, usiz
         }
     }
     for c in list {
-        if c.already.as_deref().is_some_and(bad_line) {
+        if c.already.as_deref().is_some_and(|a| bad_line(a, 200)) {
             bail!(
                 "criterion {}: already must be one non-blank line of at most 200 bytes",
                 c.id
             );
+        }
+    }
+    Ok(())
+}
+
+/// For a plan marked `criteria_from: goal`, refuse criteria that differ from
+/// the items of the goal's requirements section. Does nothing for an
+/// unmarked plan.
+pub fn check_goal_criteria(plan: &Plan, goal: &[u8]) -> Result<()> {
+    if plan.criteria_from.is_none() {
+        return Ok(());
+    }
+    let goal = std::str::from_utf8(goal).map_err(|_| anyhow!("goal.md is not UTF-8"))?;
+    let items = match crate::requirements::parse(goal) {
+        Ok(Some(items)) => items,
+        Ok(None) => bail!("goal.md has no requirements section"),
+        Err(e) => bail!("goal.md: {e}"),
+    };
+    let list = plan.criteria.as_deref().unwrap_or(&[]);
+    for i in 1..=items.len().max(list.len()) {
+        match (list.get(i - 1), items.get(i - 1)) {
+            (None, _) => bail!("criteria: goal.md has requirement C{i}, the plan does not"),
+            (Some(c), None) => bail!("criterion {}: goal.md has no requirement {i}", c.id),
+            (Some(c), Some(t)) => {
+                if c.id != format!("C{i}") {
+                    bail!("criterion {}: expected C{i}", c.id);
+                }
+                if c.text != *t {
+                    bail!("criterion C{i}: text differs from requirement {i} of goal.md");
+                }
+            }
         }
     }
     Ok(())
@@ -388,7 +434,14 @@ pub fn summary(plan: &Plan) -> String {
 /// Validate the plan file at `file`, without writing anything.
 pub fn check(file: &Path, repo: &Path) -> Result<Plan> {
     let bytes = fs::read(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
-    parse(&bytes, &file.display().to_string(), max_tasks(repo)?)
+    let name = file.display().to_string();
+    let plan = parse(&bytes, &name, max_tasks(repo)?)?;
+    if plan.criteria_from.is_some() {
+        let goal = file.with_file_name("goal.md");
+        let g = fs::read(&goal).map_err(|e| anyhow!("{name}: {}: {e}", goal.display()))?;
+        check_goal_criteria(&plan, &g).map_err(|e| anyhow!("{name}: {e}"))?;
+    }
+    Ok(plan)
 }
 
 /// Where the plans of `repo` are kept: `hm/plans` in its common Git directory.
@@ -411,6 +464,10 @@ pub fn import(file: &Path, repo: &Path) -> Result<String> {
         Some(g) => Some(fs::read(g).map_err(|e| anyhow!("{}: {e}", g.display()))?),
         None => None,
     };
+    if let Some(g) = &goal_bytes {
+        let name = file.display().to_string();
+        check_goal_criteria(&plan, g).map_err(|e| anyhow!("{name}: {e}"))?;
+    }
     store_in(repo, &bytes, goal_bytes.as_deref())
 }
 
@@ -538,7 +595,15 @@ pub fn goal_state(plan: &Plan, plan_dir: &Path) -> GoalState {
 pub fn read_stored(id: &str, repo: &Path) -> Result<Stored> {
     let path = stored_dir(repo, id)?.join("plan.yaml");
     let bytes = fs::read(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    let plan = parse(&bytes, &path.display().to_string(), max_tasks(repo)?);
+    let name = path.display().to_string();
+    let plan = parse(&bytes, &name, max_tasks(repo)?).and_then(|plan| {
+        if plan.criteria_from.is_some() {
+            let goal = path.with_file_name("goal.md");
+            let g = fs::read(&goal).map_err(|e| anyhow!("{name}: {}: {e}", goal.display()))?;
+            check_goal_criteria(&plan, &g).map_err(|e| anyhow!("{name}: {e}"))?;
+        }
+        Ok(plan)
+    });
     Ok(Stored { bytes, plan })
 }
 
@@ -856,6 +921,77 @@ tasks:
             task("c", "    needs: [a, b]\n"),
         ]);
         assert!(parse(ok.as_bytes(), "p", 8).is_ok());
+    }
+
+    fn marked(criteria: &str) -> String {
+        with_criteria(criteria).replace("goal: goal.md\n", "goal: goal.md\ncriteria_from: goal\n")
+    }
+
+    fn row(i: usize, text: &str) -> String {
+        format!("  - id: C{i}\n    text: {text}\n    already: x\n")
+    }
+
+    const GOAL: &str = "# G\n\n## Requirements\n\n1. First\n2. Second\n";
+
+    fn gerr(plan: &str, goal: &str) -> String {
+        let p = parse(plan.as_bytes(), "p", 8).unwrap();
+        format!(
+            "{:#}",
+            check_goal_criteria(&p, goal.as_bytes()).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn goal_criteria_are_compared_in_order() {
+        let ok = marked(&format!("{}{}", row(1, "First"), row(2, "Second")));
+        let p = parse(ok.as_bytes(), "p", 8).unwrap();
+        check_goal_criteria(&p, GOAL.as_bytes()).unwrap();
+        assert!(gerr(&ok, "# G\n").contains("no requirements"));
+        assert!(gerr(&ok, "## Requirements\n\n2. A\n").contains("G2a"));
+        assert!(check_goal_criteria(&p, &[0xff]).is_err());
+        let one = marked(&row(1, "First"));
+        let want = "criteria: goal.md has requirement C2, the plan does not";
+        assert_eq!(gerr(&one, GOAL), want);
+        let three = marked(&format!(
+            "{}{}{}",
+            row(1, "First"),
+            row(2, "Second"),
+            row(3, "T")
+        ));
+        assert_eq!(
+            gerr(&three, GOAL),
+            "criterion C3: goal.md has no requirement 3"
+        );
+        let id = marked(&format!("{}{}", row(2, "First"), row(1, "Second")));
+        assert_eq!(gerr(&id, GOAL), "criterion C2: expected C1");
+        let text = marked(&format!("{}{}", row(1, "First"), row(2, "Other")));
+        let want = "criterion C2: text differs from requirement 2 of goal.md";
+        assert_eq!(gerr(&text, GOAL), want);
+        // An unmarked plan passes whatever the goal says.
+        let plain = parse(with_criteria(&row(1, "Zzz")).as_bytes(), "p", 8).unwrap();
+        check_goal_criteria(&plain, GOAL.as_bytes()).unwrap();
+        check_goal_criteria(&plain, b"").unwrap();
+    }
+
+    #[test]
+    fn criteria_from_rules_and_text_limits() {
+        assert!(err(&format!("{EXAMPLE}criteria_from: goal\n")).contains("criteria_from"));
+        let other = marked(&row(1, "T")).replace("criteria_from: goal", "criteria_from: other");
+        assert!(err(&other).contains("criteria_from"));
+        let no_goal = marked(&row(1, "T")).replace("goal: goal.md\n", "");
+        assert!(err(&no_goal).contains("criteria_from"));
+        let text = |m: bool, n: usize| {
+            let r = row(1, &"x".repeat(n));
+            let t = if m { marked(&r) } else { with_criteria(&r) };
+            parse(t.as_bytes(), "p", 8).map(|_| ())
+        };
+        text(true, 600).unwrap();
+        assert!(text(true, 601).is_err());
+        text(false, 200).unwrap();
+        assert!(text(false, 201).is_err());
+        let long = "x".repeat(201);
+        let already = marked(&format!("  - id: C1\n    text: T\n    already: {long}\n"));
+        assert!(err(&already).contains("already"));
     }
 
     #[test]

@@ -540,6 +540,16 @@ fn a_review_without_an_answer_adds_no_history_entry() {
     assert_eq!(env.review(&id).status.code(), Some(1));
     env.codex("exit 0\n");
     assert_eq!(env.review(&id).status.code(), Some(1));
+    // An answer file that is written but invalid.
+    env.codex(
+        "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && o=\"$2\"; shift; done\necho '{not json' > \"$o\"\n",
+    );
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    assert!(
+        reason(&env.records(&id)[0]).starts_with("the answer is invalid: "),
+        "{:?}",
+        env.records(&id)
+    );
     assert!(!env.plan_dir(&id).join("reviews").exists());
 }
 

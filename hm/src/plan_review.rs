@@ -300,12 +300,8 @@ pub fn review_within(
 }
 
 /// A history entry name: a decimal number without leading zeros.
-fn entry_number(name: &str) -> Option<u32> {
-    let numeric = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
-    if !numeric || name.starts_with('0') {
-        return None;
-    }
-    name.parse().ok()
+fn is_entry_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('0') && name.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The number of history entries of the stored plan in `plan_dir`.
@@ -320,12 +316,7 @@ pub fn history_count(plan_dir: &Path) -> Result<usize> {
     for entry in entries {
         let entry = entry.with_context(|| reviews.display().to_string())?;
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()) && entry_number(s).is_some())
-        {
+        if is_dir && entry.file_name().to_str().is_some_and(is_entry_name) {
             n += 1;
         }
     }
@@ -340,8 +331,9 @@ fn append_history(plan_dir: &Path, plan: &[u8], goal: &GoalState, r: &Record) ->
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp = reviews.join(format!(".tmp-{}-{nanos}", std::process::id()));
+    // Only a folder this call created is removed on failure.
+    fs::create_dir(&tmp).with_context(|| tmp.display().to_string())?;
     let result = (|| {
-        fs::create_dir(&tmp).with_context(|| tmp.display().to_string())?;
         fs::write(tmp.join("plan.yaml"), plan)?;
         if let GoalState::Bytes(g) = goal {
             fs::write(tmp.join("goal.md"), String::from_utf8_lossy(g).as_bytes())?;

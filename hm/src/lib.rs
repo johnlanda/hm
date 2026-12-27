@@ -43,6 +43,7 @@ pub mod proposal;
 pub mod protected;
 pub mod queue;
 pub mod ready;
+pub mod requirements;
 pub mod session;
 pub mod session_install;
 pub mod stats;

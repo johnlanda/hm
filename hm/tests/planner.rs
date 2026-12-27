@@ -76,6 +76,7 @@ impl Setup {
             backlog: &[1, 2],
             commit: COMMIT,
             max_tasks: 8,
+            requirements: None,
             limit,
             events: None,
             usage: None,
@@ -93,6 +94,7 @@ impl Setup {
             backlog: &[1, 2],
             commit: COMMIT,
             max_tasks: 8,
+            requirements: None,
             limit: Duration::from_secs(30),
             events: None,
             usage: Some(planner::PlannerUsage {
@@ -116,6 +118,7 @@ impl Setup {
             backlog: &[1, 2],
             commit: COMMIT,
             max_tasks: 8,
+            requirements: None,
             limit: Duration::from_secs(30),
             events: Some(events),
             usage: None,
@@ -355,7 +358,7 @@ fn the_prompt_holds_what_g7_lists() {
         title: "Fix the thing".into(),
         detail: "It is broken in b.".into(),
     }];
-    let p = planner::prompt("GOAL TEXT", &items, "WRITING TASKS TEXT", 5);
+    let p = planner::prompt("GOAL TEXT", &items, "WRITING TASKS TEXT", 5, None);
     for needle in [
         "GOAL TEXT",
         "21",
@@ -647,6 +650,20 @@ mod command {
 
     fn prompt_of(env: &Env) -> String {
         std::fs::read_to_string(env.root.0.join("state/args1")).unwrap()
+    }
+
+    #[test]
+    fn a_goal_with_requirements_stores_criteria_from_the_items() {
+        let criteria = r#"[{"id":"C1","tasks":["a"]},{"id":"C2","already":"true now"}]"#;
+        let text = format!(r#"{{"tasks":[{}],"criteria":{criteria}}}"#, task("a", ""));
+        let env = Env::new("cmd-reqs", true, &[reply("s1", &text)]);
+        let goal = "Do it.\n\nRequirements\n1. First thing\n2. Second thing\n";
+        let o = env.plan(&["--goal-text", goal]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        let yaml = std::fs::read_to_string(env.plans().join("p1/plan.yaml")).unwrap();
+        assert!(yaml.contains("criteria_from: goal\n"), "{yaml}");
+        assert!(yaml.contains("text: First thing\n"), "{yaml}");
+        assert!(yaml.contains("text: Second thing\n"), "{yaml}");
     }
 
     #[test]

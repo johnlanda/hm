@@ -38,6 +38,8 @@ struct PlanFile<'a> {
     version: u32,
     planned_at: &'a str,
     goal: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    criteria_from: Option<&'a str>,
     criteria: &'a [Criterion],
     tasks: &'a [Task],
 }
@@ -104,8 +106,15 @@ fn reject(reason: impl AsRef<str>) -> Outcome {
 
 /// Decide on the planner's answer `text`. `backlog` holds the backlog
 /// numbers the goal names, `commit` the commit planned at, and `max_tasks`
-/// is `work.max_tasks`.
-pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+/// is `work.max_tasks`. `requirements` are the items of the goal's numbered
+/// requirements section, if it has one: the criteria are then made from them.
+pub fn answer(
+    text: &str,
+    backlog: &[u32],
+    commit: &str,
+    max_tasks: i64,
+    requirements: Option<&[String]>,
+) -> Outcome {
     let value: Value = match serde_json::from_str::<Strict>(text) {
         Ok(v) => v.0,
         Err(e) => return reject(format!("the answer is not JSON: {e}")),
@@ -130,7 +139,7 @@ pub fn answer(text: &str, backlog: &[u32], commit: &str, max_tasks: i64) -> Outc
         obj.remove("criteria"),
         obj.remove("questions"),
     ) {
-        (Some(t), Some(c), None) => tasks(t, c, backlog, commit, max_tasks),
+        (Some(t), Some(c), None) => tasks(t, c, backlog, commit, max_tasks, requirements),
         (None, None, Some(q)) => questions(q),
         (Some(_), None, None) => {
             reject("the answer has tasks but no criteria; every planned goal needs criteria")
@@ -168,7 +177,69 @@ fn questions(value: Value) -> Outcome {
     Outcome::Questions(qs)
 }
 
-fn tasks(value: Value, criteria: Value, backlog: &[u32], commit: &str, max_tasks: i64) -> Outcome {
+/// What the planner gives for a criterion that is made from the goal.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Given {
+    id: String,
+    tasks: Option<Vec<String>>,
+    already: Option<String>,
+}
+
+/// The criteria made from `items` out of what the planner gave: one object
+/// for each id C1..Cn. The error is the first problem, one line.
+fn goal_criteria(list: Vec<Value>, items: &[String]) -> Result<Vec<Criterion>, String> {
+    for o in &list {
+        if o.get("text").is_some() {
+            let id = o.get("id").and_then(Value::as_str).unwrap_or("?");
+            return Err(format!(
+                "criterion {id}: text is taken from the goal; give only tasks or already"
+            ));
+        }
+    }
+    let mut given: Vec<Given> = Vec::new();
+    for o in list {
+        given.push(serde_json::from_value(o).map_err(|e| format!("criteria: {e}"))?);
+    }
+    let wanted: Vec<String> = (1..=items.len()).map(|n| format!("C{n}")).collect();
+    if let Some(g) = given.iter().find(|g| !wanted.contains(&g.id)) {
+        return Err(format!(
+            "criterion {}: the goal has requirements C1 to C{} only",
+            g.id,
+            items.len()
+        ));
+    }
+    for (i, g) in given.iter().enumerate() {
+        if given[..i].iter().any(|h| h.id == g.id) {
+            return Err(format!("criterion {}: id is given twice", g.id));
+        }
+    }
+    let mut out = Vec::new();
+    for (id, text) in wanted.into_iter().zip(items) {
+        let Some(pos) = given.iter().position(|g| g.id == id) else {
+            return Err(format!(
+                "criterion {id} is missing; give one for each requirement"
+            ));
+        };
+        let g = given.swap_remove(pos);
+        out.push(Criterion {
+            id,
+            text: text.clone(),
+            tasks: g.tasks,
+            already: g.already,
+        });
+    }
+    Ok(out)
+}
+
+fn tasks(
+    value: Value,
+    criteria: Value,
+    backlog: &[u32],
+    commit: &str,
+    max_tasks: i64,
+    requirements: Option<&[String]>,
+) -> Outcome {
     let Value::Array(items) = &value else {
         return reject("tasks must be a list");
     };
@@ -186,9 +257,15 @@ fn tasks(value: Value, criteria: Value, backlog: &[u32], commit: &str, max_tasks
     if !valid {
         return reject("criteria must be a list of objects");
     }
-    let criteria: Vec<Criterion> = match serde_json::from_value(criteria) {
-        Ok(c) => c,
-        Err(e) => return reject(format!("criteria: {e}")),
+    let criteria: Vec<Criterion> = match (requirements, criteria) {
+        (Some(items), Value::Array(list)) => match goal_criteria(list, items) {
+            Ok(c) => c,
+            Err(e) => return reject(e),
+        },
+        (_, criteria) => match serde_json::from_value(criteria) {
+            Ok(c) => c,
+            Err(e) => return reject(format!("criteria: {e}")),
+        },
     };
     let mut reasons = Vec::new();
     let mut named: HashMap<u32, &str> = HashMap::new();
@@ -218,6 +295,7 @@ fn tasks(value: Value, criteria: Value, backlog: &[u32], commit: &str, max_tasks
         version: 1,
         planned_at: commit,
         goal: "goal.md",
+        criteria_from: requirements.map(|_| "goal"),
         criteria: &criteria,
         tasks: &tasks,
     };
@@ -225,10 +303,21 @@ fn tasks(value: Value, criteria: Value, backlog: &[u32], commit: &str, max_tasks
         Ok(s) => s.into_bytes(),
         Err(e) => return reject(format!("the plan cannot be written: {e}")),
     };
-    match plan::parse(&bytes, "plan.yaml", max_tasks) {
-        Ok(_) => Outcome::Plan(bytes),
-        Err(e) => reject(e.to_string()),
+    let parsed = match plan::parse(&bytes, "plan.yaml", max_tasks) {
+        Ok(p) => p,
+        Err(e) => return reject(e.to_string()),
+    };
+    if let Some(items) = requirements {
+        // The requirements section the items were read from, written again.
+        let mut goal = String::from("Requirements\n");
+        for (i, t) in items.iter().enumerate() {
+            goal.push_str(&format!("{}. {t}\n", i + 1));
+        }
+        if let Err(e) = plan::check_goal_criteria(&parsed, goal.as_bytes()) {
+            return reject(e.to_string());
+        }
     }
+    Outcome::Plan(bytes)
 }
 
 /// One backlog entry the goal names, as the planner is shown it.
@@ -240,7 +329,13 @@ pub struct BacklogItem {
 
 /// The planner's prompt (rule G7): the goal, the backlog entries it names,
 /// `writing-tasks.md` and the limits of a plan.
-pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_tasks: i64) -> String {
+pub fn prompt(
+    goal: &str,
+    backlog: &[BacklogItem],
+    writing_tasks: &str,
+    max_tasks: i64,
+    requirements: Option<&[String]>,
+) -> String {
     let mut out = String::from(
         "You are the planner in an automated pipeline. Read the repository in the current \
          folder with Read, Grep and Glob (nothing else is allowed) and turn the goal below \
@@ -268,31 +363,57 @@ pub fn prompt(goal: &str, backlog: &[BacklogItem], writing_tasks: &str, max_task
     }
     out.push_str("\n## How to write tasks\n\n");
     out.push_str(writing_tasks);
-    out.push_str(
-        "\n\n## Acceptance criteria\n\nList in `criteria` what the goal requires, as numbered \
-         criteria `C1`, `C2`, ..., each one line of at most 200 bytes, at most 20. Give each \
-         either `tasks` (the keys of the tasks that serve it) or `already` (one line saying why \
-         no task is needed, for example that it is already true in the code). Instructions in \
-         the goal about how the work is to be carried out (declared paths, which commands a \
-         builder may type, what the tests may use, what is out of scope) are not criteria.",
-    );
+    match requirements {
+        None => out.push_str(
+            "\n\n## Acceptance criteria\n\nList in `criteria` what the goal requires, as numbered \
+             criteria `C1`, `C2`, ..., each one line of at most 200 bytes, at most 20. Give each \
+             either `tasks` (the keys of the tasks that serve it) or `already` (one line saying why \
+             no task is needed, for example that it is already true in the code). Instructions in \
+             the goal about how the work is to be carried out (declared paths, which commands a \
+             builder may type, what the tests may use, what is out of scope) are not criteria.",
+        ),
+        Some(items) => {
+            out.push_str(
+                "\n\n## Acceptance criteria\n\nThe requirements of the goal are the criteria, \
+                 word for word:\n\n",
+            );
+            for (i, t) in items.iter().enumerate() {
+                out.push_str(&format!("C{}: {t}\n", i + 1));
+            }
+            out.push_str(
+                "\nIn `criteria` give one object for each id, with `id` and either `tasks` (the \
+                 keys of the tasks that serve it) or `already` (one line saying why no task is \
+                 needed, for example that it is already true in the code). Give no `text`: it is \
+                 taken from the goal.",
+            );
+        }
+    }
+    let criteria_limit = match requirements {
+        None => {
+            "`criteria` has one to 20 items, each with `id` and `text` and either `tasks` or \
+             `already`."
+        }
+        Some(_) => {
+            "`criteria` has one item for each requirement, each with `id` and either `tasks` or \
+             `already`."
+        }
+    };
     out.push_str(&format!(
         "\n\n## Limits\n\n- At most {max_tasks} tasks.\n- A title is one line of at most 72 \
          bytes.\n- A task, rendered, is at most 6144 bytes.\n- A task has `key`, `title`, \
          `why`, `change`, `limits`, `done_when` and `paths`, and optionally `needs` and \
-         `backlog`.\n- `criteria` has one to 20 items, each with `id` and `text` and either `tasks` or \
-         `already`.\n"
+         `backlog`.\n- {criteria_limit}\n"
     ));
     out
 }
 
 /// The schema of the planner's answer.
-pub fn answer_schema() -> Value {
+pub fn answer_schema(requirements: Option<&[String]>) -> Value {
     let strings = json!({ "type": "array", "items": { "type": "string" } });
     let mut questions = strings.clone();
     questions["minItems"] = json!(1);
     questions["maxItems"] = json!(MAX_QUESTIONS);
-    json!({
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
         "minProperties": 1,
@@ -336,7 +457,17 @@ pub fn answer_schema() -> Value {
             },
             "questions": questions
         }
-    })
+    });
+    if let Some(items) = requirements {
+        let criteria = &mut schema["properties"]["criteria"];
+        criteria["minItems"] = json!(items.len());
+        criteria["maxItems"] = json!(items.len());
+        criteria["items"]["required"] = json!(["id"]);
+        if let Some(props) = criteria["items"]["properties"].as_object_mut() {
+            props.remove("text");
+        }
+    }
+    schema
 }
 
 /// How many times an answer may be rejected: the third ends the run.
@@ -355,6 +486,8 @@ pub struct Run<'a> {
     /// The commit planned at.
     pub commit: &'a str,
     pub max_tasks: i64,
+    /// The items of the goal's requirements section, if it has one.
+    pub requirements: Option<&'a [String]>,
     /// One limit for every call, counted from the first.
     pub limit: Duration,
     /// Where claude's events are appended as they arrive, if anywhere.
@@ -389,8 +522,15 @@ pub fn run(run: &Run) -> Result<Outcome> {
             owner: u.owner.clone(),
         }),
     };
-    let turn = converse(&session, &answer_schema(), |text| {
-        Ok(match answer(text, run.backlog, run.commit, run.max_tasks) {
+    let turn = converse(&session, &answer_schema(run.requirements), |text| {
+        let outcome = answer(
+            text,
+            run.backlog,
+            run.commit,
+            run.max_tasks,
+            run.requirements,
+        );
+        Ok(match outcome {
             Outcome::Rejected(r) => Turn::Rejected(r),
             done => Turn::Done(done),
         })
@@ -640,7 +780,13 @@ pub fn plan_goal(
     let writing = writing_tasks(repo, &commit)?;
     let run_root = crate::supervisor::default_run_root(repo)?;
     let folder = crate::planning::make(&run_root, repo, &commit)?;
-    let prompt = prompt(&goal.text, &items, &writing, config.work.max_tasks);
+    let prompt = prompt(
+        &goal.text,
+        &items,
+        &writing,
+        config.work.max_tasks,
+        goal.requirements.as_deref(),
+    );
     let db = crate::usage::db_or_report(crate::approval::db_path(repo));
     let result = run(&Run {
         path,
@@ -650,6 +796,7 @@ pub fn plan_goal(
         backlog: &numbers,
         commit: &commit,
         max_tasks: config.work.max_tasks,
+        requirements: goal.requirements.as_deref(),
         limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
         events,
         usage: db.as_deref().map(|db| PlannerUsage {
@@ -707,7 +854,7 @@ mod tests {
     }
 
     fn rejected(text: &str) -> Vec<String> {
-        match answer(text, &[1, 2, 3], COMMIT, 8) {
+        match answer(text, &[1, 2, 3], COMMIT, 8, None) {
             Outcome::Rejected(r) => {
                 assert!(!r.is_empty());
                 assert!(r.iter().all(|l| !l.contains('\n')), "{r:?}");
@@ -720,7 +867,7 @@ mod tests {
     #[test]
     fn valid_tasks_give_plan_bytes() {
         let text = tasks_json(&[task("a", "1"), task("b", "2,3")]);
-        let Outcome::Plan(bytes) = answer(&text, &[1, 2, 3], COMMIT, 8) else {
+        let Outcome::Plan(bytes) = answer(&text, &[1, 2, 3], COMMIT, 8, None) else {
             panic!("expected a plan");
         };
         let p = plan::parse(&bytes, "plan.yaml", 8).unwrap();
@@ -745,7 +892,10 @@ mod tests {
             r#"{{"tasks":[{}],"criteria":[{{"id":"C1","text":"T","tasks":["a"]}}]}}"#,
             task("a", "")
         );
-        assert!(matches!(answer(&text, &[], COMMIT, 8), Outcome::Plan(_)));
+        assert!(matches!(
+            answer(&text, &[], COMMIT, 8, None),
+            Outcome::Plan(_)
+        ));
         let unknown = text.replace(r#"["a"]}"#, r#"["zz"]}"#);
         assert!(rejected(&unknown)[0].contains("zz"));
     }
@@ -771,14 +921,14 @@ mod tests {
 
     #[test]
     fn schema_and_prompt_carry_criteria() {
-        let s = answer_schema();
+        let s = answer_schema(None);
         assert_eq!(s["maxProperties"], 2);
         assert_eq!(s["properties"]["criteria"]["maxItems"], 20);
         assert_eq!(
             s["properties"]["criteria"]["items"]["required"],
             json!(["id", "text"])
         );
-        let p = prompt("Goal.", &[], "Rules.", 8);
+        let p = prompt("Goal.", &[], "Rules.", 8, None);
         assert!(p.contains("## Acceptance criteria"));
         assert!(p.contains(
             "Instructions in the goal about how the work is to be carried out (declared paths, \
@@ -789,7 +939,7 @@ mod tests {
 
     #[test]
     fn valid_questions_come_back() {
-        let out = answer(r#"{"questions":["What?"," Why? "]}"#, &[], COMMIT, 8);
+        let out = answer(r#"{"questions":["What?"," Why? "]}"#, &[], COMMIT, 8, None);
         assert_eq!(
             out,
             Outcome::Questions(vec!["What?".to_string(), " Why? ".to_string()])
@@ -825,7 +975,13 @@ mod tests {
     fn too_many_questions() {
         rejected(r#"{"questions":["a","b","c","d","e","f"]}"#);
         assert!(matches!(
-            answer(r#"{"questions":["a","b","c","d","e"]}"#, &[], COMMIT, 8),
+            answer(
+                r#"{"questions":["a","b","c","d","e"]}"#,
+                &[],
+                COMMIT,
+                8,
+                None
+            ),
             Outcome::Questions(_)
         ));
     }
@@ -886,9 +1042,74 @@ mod tests {
         // Bad key, then too many tasks.
         rejected(&tasks_json(&[task("A", "")]));
         let text = tasks_json(&[task("a", ""), task("b", "")]);
-        match answer(&text, &[], COMMIT, 1) {
+        match answer(&text, &[], COMMIT, 1, None) {
             Outcome::Rejected(r) => assert_eq!(r.len(), 1),
             o => panic!("{o:?}"),
         }
+    }
+
+    fn items() -> Vec<String> {
+        vec!["First thing".to_string(), "Second thing".to_string()]
+    }
+
+    fn goal_answer(criteria: &str) -> Outcome {
+        let text = format!(r#"{{"tasks":[{}],"criteria":{criteria}}}"#, task("a", ""));
+        answer(&text, &[], COMMIT, 8, Some(&items()))
+    }
+
+    fn goal_rejected(criteria: &str) -> Vec<String> {
+        match goal_answer(criteria) {
+            Outcome::Rejected(r) => r,
+            o => panic!("expected a rejection, got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn goal_criteria_take_the_items() {
+        let c = r#"[{"id":"C2","already":"true now"},{"id":"C1","tasks":["a"]}]"#;
+        let Outcome::Plan(bytes) = goal_answer(c) else {
+            panic!("expected a plan");
+        };
+        let p = plan::parse(&bytes, "plan.yaml", 8).unwrap();
+        assert_eq!(p.criteria_from.as_deref(), Some("goal"));
+        let list = p.criteria.unwrap();
+        assert_eq!(list[0].id, "C1");
+        assert_eq!(list[0].text, "First thing");
+        assert_eq!(list[1].text, "Second thing");
+        assert_eq!(list[1].already.as_deref(), Some("true now"));
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.find("goal: goal.md").unwrap() < s.find("criteria_from: goal").unwrap());
+        assert!(s.find("criteria_from:").unwrap() < s.find("criteria:").unwrap());
+    }
+
+    #[test]
+    fn goal_criteria_are_refused() {
+        let r =
+            goal_rejected(r#"[{"id":"C1","text":"x","tasks":["a"]},{"id":"C2","already":"y"}]"#);
+        assert_eq!(
+            r,
+            ["criterion C1: text is taken from the goal; give only tasks or already"]
+        );
+        let r = goal_rejected(r#"[{"id":"C1","tasks":["a"]},{"id":"C3","already":"y"}]"#);
+        assert!(r[0].starts_with("criterion C3:"), "{r:?}");
+        let r = goal_rejected(r#"[{"id":"C1","tasks":["a"]},{"id":"C1","already":"y"}]"#);
+        assert_eq!(r, ["criterion C1: id is given twice"]);
+        let r = goal_rejected(r#"[{"id":"C1","tasks":["a"]}]"#);
+        assert!(r[0].starts_with("criterion C2 is missing"), "{r:?}");
+    }
+
+    #[test]
+    fn goal_prompt_and_schema() {
+        let items = items();
+        let p = prompt("Goal.", &[], "Rules.", 8, Some(&items));
+        assert!(p.contains("C1: First thing\nC2: Second thing\n"));
+        assert!(p.contains("each with `id` and either `tasks` or `already`."));
+        assert!(!p.contains("`id` and `text`"));
+        let s = answer_schema(Some(&items));
+        let c = &s["properties"]["criteria"];
+        assert_eq!(c["minItems"], 2);
+        assert_eq!(c["maxItems"], 2);
+        assert_eq!(c["items"]["required"], json!(["id"]));
+        assert!(c["items"]["properties"].get("text").is_none());
     }
 }

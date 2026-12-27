@@ -292,7 +292,82 @@ pub fn review_within(
     let outcome = run.run();
     // A folder that cannot be removed must not discard the outcome.
     let _ = folder.remove();
-    finish(record(Some(commit), outcome))
+    let r = finish(record(Some(commit), outcome))?;
+    if matches!(r.outcome, Outcome::Done { .. }) {
+        append_history(&plan_dir, &stored.bytes, &goal, &r)?;
+    }
+    Ok(r)
+}
+
+/// A history entry name: a decimal number without leading zeros.
+fn entry_number(name: &str) -> Option<u32> {
+    let numeric = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+    if !numeric || name.starts_with('0') {
+        return None;
+    }
+    name.parse().ok()
+}
+
+/// The number of history entries of the stored plan in `plan_dir`.
+pub fn history_count(plan_dir: &Path) -> Result<usize> {
+    let reviews = plan_dir.join("reviews");
+    let entries = match fs::read_dir(&reviews) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(anyhow!("{}: {e}", reviews.display())),
+    };
+    let mut n = 0;
+    for entry in entries {
+        let entry = entry.with_context(|| reviews.display().to_string())?;
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()) && entry_number(s).is_some())
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Add the next numbered history entry for a review that got an answer.
+fn append_history(plan_dir: &Path, plan: &[u8], goal: &GoalState, r: &Record) -> Result<u32> {
+    let reviews = plan_dir.join("reviews");
+    fs::create_dir_all(&reviews).with_context(|| reviews.display().to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = reviews.join(format!(".tmp-{}-{nanos}", std::process::id()));
+    let result = (|| {
+        fs::create_dir(&tmp).with_context(|| tmp.display().to_string())?;
+        fs::write(tmp.join("plan.yaml"), plan)?;
+        if let GoalState::Bytes(g) = goal {
+            fs::write(tmp.join("goal.md"), String::from_utf8_lossy(g).as_bytes())?;
+        }
+        let mut bytes = serde_json::to_vec(r)?;
+        bytes.push(b'\n');
+        fs::write(tmp.join("review.json"), bytes)?;
+        let first = u32::try_from(history_count(plan_dir)?)? + 1;
+        for n in first..first + 10 {
+            let dest = reviews.join(n.to_string());
+            match fs::rename(&tmp, &dest) {
+                Ok(()) => return Ok(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(e) => return Err(anyhow!("{}: {e}", dest.display())),
+            }
+        }
+        bail!("no free history number in {}", reviews.display())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    result
 }
 
 /// Create (truncating) `review-<key>.events.jsonl` and write its first line;
@@ -787,6 +862,45 @@ mod tests {
         discard_record(&d, "k").unwrap();
         drop(lock);
         assert_eq!(settled(&d), ended);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn history_entries() {
+        let d = dir("hist");
+        assert_eq!(history_count(&d).unwrap(), 0);
+        let r = done("k");
+        write_record(&d, &r).unwrap();
+        let goal = GoalState::Bytes(b"goal".to_vec());
+        assert_eq!(append_history(&d, b"plan", &goal, &r).unwrap(), 1);
+        assert_eq!(append_history(&d, b"plan", &goal, &r).unwrap(), 2);
+        let rec = fs::read(d.join("review-k.json")).unwrap();
+        for n in ["1", "2"] {
+            let e = d.join("reviews").join(n);
+            assert_eq!(fs::read(e.join("plan.yaml")).unwrap(), b"plan");
+            assert_eq!(fs::read(e.join("goal.md")).unwrap(), b"goal");
+            assert_eq!(fs::read(e.join("review.json")).unwrap(), rec);
+        }
+        assert_eq!(history_count(&d).unwrap(), 2);
+        assert_eq!(append_history(&d, b"p", &GoalState::NoGoal, &r).unwrap(), 3);
+        assert!(!d.join("reviews/3/goal.md").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn history_skips_taken_and_odd_names() {
+        let d = dir("hist2");
+        let r = done("k");
+        let one = d.join("reviews/1");
+        fs::create_dir_all(&one).unwrap();
+        fs::write(one.join("x"), "keep").unwrap();
+        fs::create_dir(d.join("reviews/01")).unwrap();
+        fs::create_dir(d.join("reviews/x")).unwrap();
+        fs::write(d.join("reviews/3"), "file").unwrap();
+        assert_eq!(history_count(&d).unwrap(), 1);
+        assert_eq!(append_history(&d, b"p", &GoalState::NoGoal, &r).unwrap(), 2);
+        assert_eq!(fs::read(one.join("x")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&one).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 

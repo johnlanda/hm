@@ -303,21 +303,10 @@ fn tasks(
         Ok(s) => s.into_bytes(),
         Err(e) => return reject(format!("the plan cannot be written: {e}")),
     };
-    let parsed = match plan::parse(&bytes, "plan.yaml", max_tasks) {
-        Ok(p) => p,
-        Err(e) => return reject(e.to_string()),
-    };
-    if let Some(items) = requirements {
-        // The requirements section the items were read from, written again.
-        let mut goal = String::from("Requirements\n");
-        for (i, t) in items.iter().enumerate() {
-            goal.push_str(&format!("{}. {t}\n", i + 1));
-        }
-        if let Err(e) = plan::check_goal_criteria(&parsed, goal.as_bytes()) {
-            return reject(e.to_string());
-        }
+    match plan::parse(&bytes, "plan.yaml", max_tasks) {
+        Ok(_) => Outcome::Plan(bytes),
+        Err(e) => reject(e.to_string()),
     }
-    Outcome::Plan(bytes)
 }
 
 /// One backlog entry the goal names, as the planner is shown it.
@@ -814,6 +803,7 @@ pub fn plan_goal(
         Outcome::Rejected(r) => Ok(Planned::Rejected(r)),
         Outcome::Plan(bytes) => {
             let parsed = plan::parse(&bytes, "plan.yaml", config.work.max_tasks)?;
+            plan::check_goal_criteria(&parsed, goal.text.as_bytes())?;
             let id = plan::store_in(repo, &bytes, Some(goal.text.as_bytes()))?;
             if let (Some(db), Some(run_id)) = (&db, run_id)
                 && let Err(e) = crate::usage::set_planner_plan(db, run_id, &id, RECORD_WAIT)

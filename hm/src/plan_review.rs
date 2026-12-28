@@ -189,6 +189,12 @@ fn prompt(plan_yaml: &[u8], goal: &GoalState, writing: &str, has_criteria: bool)
     )
 }
 
+/// Whether the review asks the criteria questions: the plan has criteria that
+/// are its own, not the goal's items (`criteria_from`).
+fn asks_criteria(plan: &Plan) -> bool {
+    plan.criteria.is_some() && plan.criteria_from.is_none()
+}
+
 /// Review the stored plan `id` with a read-only Codex and store the outcome.
 /// `path` replaces `PATH` when looking up `codex`.
 pub fn review(repo: &Path, id: &str, path: Option<&OsStr>) -> Result<Record> {
@@ -281,7 +287,7 @@ pub fn review_within(
                 |_| crate::planner::WRITING_TASKS.to_string(),
                 |w| String::from_utf8_lossy(&w).into_owned(),
             ),
-            plan.criteria.is_some(),
+            asks_criteria(&plan),
         ),
         plan: &plan,
         limit,
@@ -708,6 +714,23 @@ mod tests {
         let with = prompt(b"plan", &GoalState::NoGoal, "w", true);
         assert!(with.starts_with(&format!("{PROMPT_HEAD}{PROMPT_CRITERIA}## The plan")));
         assert!(with.contains("The plan has acceptance criteria, the criteria list in the plan, which the person approves with it. Also report, with task null and severity blocking: a requirement of the goal that no criterion covers; a criterion that asks for something the goal does not; and a criterion that is an instruction about how the work is carried out (declared paths, which commands a builder may type, what the tests may use, what is out of scope), which is not a criterion."));
+    }
+
+    #[test]
+    fn marked_plan_skips_the_criteria_questions() {
+        let base = "version: 1\ngoal: goal.md\n";
+        let tasks = "tasks:\n  - key: a\n    title: t\n    why: w\n    change: [c]\n    limits: [l]\n    done_when: [d]\n    paths: [p]\n";
+        let criteria = "criteria:\n  - id: C1\n    text: First\n    already: x\n";
+        let parse = |y: String| crate::plan::parse(y.as_bytes(), "t", 10).unwrap();
+        let marked = parse(format!("{base}criteria_from: goal\n{tasks}{criteria}"));
+        let unmarked = parse(format!("{base}{tasks}{criteria}"));
+        let build = |p: &Plan| prompt(b"plan", &GoalState::NoGoal, "w", asks_criteria(p));
+        let m = build(&marked);
+        assert!(!m.contains(PROMPT_CRITERIA));
+        assert!(m.contains("a part of the goal that no task does"));
+        let u = build(&unmarked);
+        assert!(u.contains(PROMPT_CRITERIA));
+        assert!(u.contains("a part of the goal that no task does"));
     }
 
     #[test]

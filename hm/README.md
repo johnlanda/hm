@@ -103,6 +103,7 @@ tasks:                  # at most work.max_tasks (default 8)
     paths: [hm/src/osc7501.rs]   # relative, no `.`, no `..`, no empty component; the path need not exist
     needs: []           # optional; other tasks' keys, no cycle
     backlog: [6]        # optional; positive integers, no duplicates
+criteria_from: goal     # optional; exactly goal; needs goal and criteria
 criteria:               # optional; needs goal
   - id: C1              # C followed by a number without a leading zero, unique
     text: One line      # non-blank, one line, at most 200 bytes
@@ -112,7 +113,7 @@ criteria:               # optional; needs goal
     already: why it holds today   # non-blank, one line, at most 200 bytes
 ```
 
-`criteria` is the plan's numbered list of acceptance criteria, which later steps refer to by id. It has 1 to 20 items and needs `goal`. Ids need not be consecutive or in order. Each criterion names either `tasks` (a non-empty list of keys of the plan's tasks, each once) or `already`, not both. The list belongs to the plan, so no task's hash changes. `hm plan check` and the planner print `criteria:` after the task lines, then one line per criterion in plan order.
+`criteria` is the plan's numbered list of acceptance criteria, which later steps refer to by id. It has 1 to 20 items and needs `goal`. Ids need not be consecutive or in order. Each criterion names either `tasks` (a non-empty list of keys of the plan's tasks, each once) or `already`, not both. The list belongs to the plan, so no task's hash changes. `criteria_from: goal` marks a plan whose criteria are the items of the numbered `Requirements` section of its goal (planner.md G2a): `hm plan` writes it when the goal has such a section, with `C1` = item 1, `C2` = item 2 and so on, and the planner gives only `tasks` or `already` for each. The text limit of a criterion is 600 bytes in a marked plan and 200 otherwise. `hm plan check` and loading a stored plan refuse a marked plan whose criteria differ from the items of `goal.md` (read from beside the plan file), naming the first difference (for example `criterion C2: text differs from requirement 2 of goal.md`, or `goal.md has no requirements section`). Plans stored before the mark have none and are unchanged. `hm plan` refuses a goal whose section is badly numbered, has an empty item, has more than 20 items or has an item over 600 bytes (`G2a: ...`), before the planner runs. `hm plan check` and the planner print `criteria:` after the task lines, then one line per criterion in plan order.
 
 Unknown keys, wrong types and missing fields are refused with the parser's message and the file name. `hm` reports the first violation it finds, not all of them. A task rendered as Markdown (title, why, Change, Limits, Done when, Files this task expects to touch; `key`, `needs` and `backlog` are left out) is at most 6144 bytes. For `hm plan check`, `--repo` is used only to find `.hm/config.yaml` for `work.max_tasks`. For `import` and `approve` it also selects the repository whose `hm/plans` directory holds the stored plans.
 

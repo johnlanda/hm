@@ -44,6 +44,30 @@ G2. A goal may have one line of the form `Backlog: 21, 24`: the word, a
     form, when two numbers are equal, or when an entry does not exist or
     is closed.
 
+G2a. A goal may have a numbered requirements section. Its heading is a
+     line that is exactly `Requirements`, or one to six `#` characters, a
+     space and `Requirements` (`## Requirements`); the first such line is
+     the section's. Blank lines may follow it; the section exists only
+     when the next non-blank line is an item, `<digits>. <text>` with no
+     white space before the digits. A heading with no item after it is
+     not a section.
+
+     - Items are numbered 1, 2, 3, ... in order, in decimal.
+     - An item continues on the lines after it that are blank or start
+       with a space or a tab. Its text is its non-blank lines, trimmed
+       and joined with one space.
+     - The section ends at the first line that is not an item, blank or
+       indented, or at the end of the goal. `\r\n` counts as `\n`.
+     - `hm` refuses the goal, before the planner runs, with one of these
+       messages (numbering is checked first, then the rest over the whole
+       section): `G2a: requirement <n> is the first; it must be 1`;
+       `G2a: requirement <n> follows requirement <m>`;
+       `G2a: requirement <n> is empty`;
+       `G2a: requirement 21: at most 20 requirements are allowed`;
+       `G2a: requirement <n> is <b> bytes, more than 600`.
+     - The text of an item is never judged. A goal without a section is
+       read as before.
+
 G3. A goal is given in one of two ways: `--goal <file>`, for a person, or
     `--goal-text <text>`, where the goal is one argument of the command.
     The session uses the second, so it never writes a file and there is no
@@ -113,13 +137,19 @@ G8. **What it answers.** One JSON object that is either a plan, `"tasks"`
       and no `criteria`, `criteria` and no `tasks`, or `questions` with
       either is refused with one line. Which criteria a goal has is the
       planner's judgement: `hm` checks the form (the rules of the plan
-      format), and the plan review covers the rest; or
+      format), and the plan review covers the rest. When the goal has a
+      requirements section (G2a), `hm` writes the criteria itself, `C<n>`
+      being item `n` word for word, and the planner gives only `id` with
+      `tasks` or `already` for each, no `text`; a criterion with a text,
+      an id the goal does not have, an id twice or a missing id is
+      refused with one line; or
     - `"questions"`: a list of one to five strings, each with some text
       that is not white space and no line break, when the goal does not
       say enough to write tasks a reviewer could check.
 
 G9. **Validation.** `hm` writes the plan file itself from `tasks` and
-    `criteria`: it sets `version`, `planned_at` and `goal: goal.md`, and applies every check
+    `criteria`: it sets `version`, `planned_at` and `goal: goal.md` (and
+    `criteria_from: goal` when the goal has a requirements section), and applies every check
     `hm plan check` makes. Two more checks apply to a planner's answer:
 
     - a task names only backlog entries the goal names;
@@ -165,6 +195,12 @@ G13. `hm plan review <plan id> [--repo <path>]` runs a reviewer on a
      the `source/` of a folder made as in G5, which is not a repository. `hm plan --goal`
      runs it after storing a plan; a person or the session may run it for
      any stored plan.
+
+     For a plan marked `criteria_from: goal` the criteria are the goal's
+     items, not the planner's, so the criteria questions (a requirement
+     no criterion covers, a criterion the goal does not ask for, a
+     criterion that is an instruction) are not asked. Plans stored before
+     the mark existed have none and are reviewed as before.
 
 G14. **What is reviewed.** The commit is the plan's `planned_at`. Only
      when the plan has no `planned_at` is the destination tip fetched,

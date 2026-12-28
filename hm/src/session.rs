@@ -485,6 +485,7 @@ mod tests {
             format!("{x} queue --repo {r} extra"),
             format!("{x} queue --json --repo {r}"),
             format!("{x} plan preview x3 --repo {r}"),
+            format!("{x} plan review p3 --repo {r} --extra"),
             format!("{x} backlog show --repo {r} --id 1a"),
             format!("{x} plan check -f --repo {r}"),
         ];

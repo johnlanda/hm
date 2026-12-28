@@ -77,10 +77,12 @@ USAGE
       with its hash, and each task as `hm plan render` prints it, then, as
       context that never fails the preview, the goal, its backlog entries and
       the stored review. Fails as approve would.
-  hm plan review <id> [--repo <path>]
+  hm plan review <id> [--repo <path>] [--extra]
       Run a read-only Codex reviewer on stored plan <id> and store its findings
       in the plan's folder, one record per plan and goal. Advisory: approve is
       not affected. Exits 0 when the review completed, 1 when it did not run.
+      Refused once the plan has had plan.review_limit reviews (default 3);
+      --extra runs one more.
   hm plan acceptance <id> [--repo <path>] [--run-root <dir>] [--automatic]
       For a finished plan with a merged task and a stored goal: fetch the
       destination commit of the newest attempt's approval, run the gate on it
@@ -567,7 +569,8 @@ fn real_main() -> Result<ExitCode> {
         return Ok(ExitCode::from(code));
     }
     if command == "plan" {
-        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|review|acceptance|dismiss <id>, \
+        const PLAN_USAGE: &str = "usage: hm plan check|import <file>, hm plan approve|preview|acceptance|dismiss <id>, \
+             hm plan review <id> [--extra], \
              hm plan amend <id> <key> or hm plan render <id or file> <key>; try `hm help`";
         let sub = args.next().and_then(|s| s.into_string().ok());
         let file = args.next().map(PathBuf::from);
@@ -605,6 +608,8 @@ fn real_main() -> Result<ExitCode> {
             } else {
                 &["repo", "run-root"]
             }
+        } else if sub == "review" {
+            &["repo", "extra"]
         } else if sub == "approve" {
             &[
                 "repo",
@@ -662,6 +667,9 @@ fn real_main() -> Result<ExitCode> {
             let id = file
                 .to_str()
                 .ok_or_else(|| anyhow!("{file:?} is not a plan id"))?;
+            if !opts.contains_key("extra") {
+                hm::plan_review::refuse_past_limit(&repo, id)?;
+            }
             let record = hm::plan_review::review(&repo, id, None)?;
             print!("{}", hm::plan_review::describe(&record));
             return Ok(match record.outcome {
@@ -1054,6 +1062,7 @@ fn parse_os_options_for(
                 | "dismiss"
                 | "draft"
                 | "dry-run"
+                | "extra"
                 | "follow"
                 | "json"
                 | "keep-remote"
@@ -1099,6 +1108,7 @@ fn early_id(args: &[OsString]) -> Option<&str> {
                 | "dismiss"
                 | "draft"
                 | "dry-run"
+                | "extra"
                 | "follow"
                 | "json"
                 | "keep-remote"

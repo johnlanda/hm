@@ -553,6 +553,83 @@ fn a_review_without_an_answer_adds_no_history_entry() {
     assert!(!env.plan_dir(&id).join("reviews").exists());
 }
 
+fn set_limit(env: &Env, n: u32) {
+    let path = env.repo.join(".hm/config.yaml");
+    let mut c = std::fs::read_to_string(&path).unwrap();
+    c.push_str(&format!("plan:\n  review_limit: {n}\n"));
+    std::fs::write(path, c).unwrap();
+}
+
+#[test]
+fn a_review_past_the_limit_is_refused_until_extra() {
+    let env = Env::new("rev-limit", None, None);
+    let id = env.import(Some(&env.first), None);
+    for _ in 0..3 {
+        assert!(env.review(&id).status.success());
+    }
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        format!(
+            "hm: {id} has had 3 reviews, the limit; the person now decides (hm plan review {id} --extra runs one more)\n"
+        )
+    );
+    assert_eq!(env.calls(), 3);
+    assert!(!env.plan_dir(&id).join("reviews/4").exists());
+    let o = env.hm(&["plan", "review", &id, "--extra"]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(env.calls(), 4);
+    assert!(env.plan_dir(&id).join("reviews/4").exists());
+}
+
+#[test]
+fn the_configured_limit_counts_only_reviews_that_ran() {
+    let env = Env::new("rev-limit-one", None, None);
+    set_limit(&env, 1);
+    let id = env.import(Some(&env.first), None);
+    env.codex("exit 1\n");
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    assert_eq!(env.calls(), 2);
+    env.codex(
+        "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+         cat \"$d/answer\" > \"$out\"\n",
+    );
+    assert!(env.review(&id).status.success());
+    let o = env.review(&id);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("has had 1 reviews, the limit"));
+}
+
+#[test]
+fn the_limit_is_per_plan() {
+    let env = Env::new("rev-limit-plans", None, None);
+    set_limit(&env, 1);
+    let a = env.import(Some(&env.first), None);
+    let b = env.import(Some(&env.first), Some("other\n"));
+    assert_ne!(a, b);
+    assert!(env.review(&a).status.success());
+    assert_eq!(env.review(&a).status.code(), Some(1));
+    let calls = env.calls();
+    assert!(env.review(&b).status.success());
+    assert_eq!(env.calls(), calls + 1);
+    assert!(env.plan_dir(&b).join("reviews/1").exists());
+}
+
+#[test]
+fn preview_refuses_extra() {
+    let env = Env::new("rev-extra-preview", None, None);
+    let id = env.import(Some(&env.first), None);
+    let o = env.hm(&["plan", "preview", &id, "--extra"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("--extra is not an option of `hm plan preview`"),
+        "{o:?}"
+    );
+}
+
 #[test]
 fn one_record_per_plan_and_goal() {
     let env = Env::new("rev-once", None, None);

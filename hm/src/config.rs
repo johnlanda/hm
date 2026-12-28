@@ -51,6 +51,7 @@ pub struct PlanConfig {
     pub reviewer_model: Option<String>,
     pub minutes: i64,
     pub review_minutes: i64,
+    pub review_limit: i64,
 }
 
 impl Default for PlanConfig {
@@ -60,6 +61,7 @@ impl Default for PlanConfig {
             reviewer_model: None,
             minutes: 15,
             review_minutes: 10,
+            review_limit: 3,
         }
     }
 }
@@ -355,6 +357,12 @@ impl Config {
                 bail!("{key}: must be a whole number from 1 to 120, not {n}");
             }
         }
+        if !(1..=100).contains(&self.plan.review_limit) {
+            bail!(
+                "plan.review_limit: must be a whole number from 1 to 100, not {}",
+                self.plan.review_limit
+            );
+        }
         for (key, m) in [
             ("plan.model", &self.plan.model),
             ("plan.reviewer_model", &self.plan.reviewer_model),
@@ -480,12 +488,19 @@ impl Config {
                 source,
                 "plan",
                 v,
-                &["model", "reviewer_model", "minutes", "review_minutes"],
+                &[
+                    "model",
+                    "reviewer_model",
+                    "minutes",
+                    "review_minutes",
+                    "review_limit",
+                ],
             )?;
             plan.model = p.string("model")?;
             plan.reviewer_model = p.string("reviewer_model")?;
             plan.minutes = p.int("minutes")?.unwrap_or(plan.minutes);
             plan.review_minutes = p.int("review_minutes")?.unwrap_or(plan.review_minutes);
+            plan.review_limit = p.int("review_limit")?.unwrap_or(plan.review_limit);
         }
         let mut session = SessionConfig::default();
         if let Some(v) = top.get("session")? {
@@ -1000,6 +1015,10 @@ work:
         assert_eq!(with.plan.reviewer_model.as_deref(), Some("r"));
         assert_eq!((with.plan.minutes, with.plan.review_minutes), (30, 5));
         assert_eq!(with.render().unwrap(), c.render().unwrap());
+        assert_eq!(c.plan.review_limit, 3);
+        let five = parse("version: 1\ngate: g\nplan:\n  review_limit: 5\n").unwrap();
+        assert_eq!(five.plan.review_limit, 5);
+        assert!(!five.render().unwrap().contains("review_limit"));
     }
 
     #[test]
@@ -1012,10 +1031,15 @@ work:
             ("minutes: 1.5", "plan.minutes"),
             ("model: ''", "plan.model"),
             ("bogus: 1", "plan.bogus"),
+            ("review_limit: 0", "plan.review_limit"),
+            ("review_limit: 101", "plan.review_limit"),
+            ("review_limit: many", "plan.review_limit"),
         ] {
             let e = err(&format!("version: 1\ngate: g\nplan:\n  {bad}\n"));
             assert!(e.contains("cfg.yaml") && e.contains(key), "{bad}: {e}");
         }
+        let e = err("version: 1\ngate: g\nplan:\n  review_limit: 101\n");
+        assert!(e.contains("plan.review_limit: must be a whole number from 1 to 100, not 101"));
         let c = parse("version: 1\ngate: g\nplan:\n  minutes: 120\n  review_minutes: 1\n").unwrap();
         assert_eq!((c.plan.minutes, c.plan.review_minutes), (120, 1));
     }

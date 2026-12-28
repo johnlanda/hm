@@ -512,6 +512,48 @@ fn without_planned_at_the_fetched_tip_is_reviewed() {
 }
 
 #[test]
+fn each_answered_review_adds_a_history_entry() {
+    let env = Env::new("rev-history", None, None);
+    let id = env.import(Some(&env.first), Some("one\n"));
+    let dir = env.plan_dir(&id);
+    assert!(env.review(&id).status.success());
+    assert!(env.review(&id).status.success());
+    for n in ["1", "2"] {
+        let e = dir.join("reviews").join(n);
+        assert_eq!(
+            std::fs::read(e.join("plan.yaml")).unwrap(),
+            std::fs::read(dir.join("plan.yaml")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(e.join("goal.md")).unwrap(),
+            std::fs::read(dir.join("goal.md")).unwrap()
+        );
+    }
+    assert!(!dir.join("reviews/3").exists());
+}
+
+#[test]
+fn a_review_without_an_answer_adds_no_history_entry() {
+    let env = Env::new("rev-nohistory", None, None);
+    let id = env.import(Some(&env.first), None);
+    env.codex("echo 'it broke' >&2\nexit 1\n");
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    env.codex("exit 0\n");
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    // An answer file that is written but invalid.
+    env.codex(
+        "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && o=\"$2\"; shift; done\necho '{not json' > \"$o\"\n",
+    );
+    assert_eq!(env.review(&id).status.code(), Some(1));
+    assert!(
+        reason(&env.records(&id)[0]).starts_with("the answer is invalid: "),
+        "{:?}",
+        env.records(&id)
+    );
+    assert!(!env.plan_dir(&id).join("reviews").exists());
+}
+
+#[test]
 fn one_record_per_plan_and_goal() {
     let env = Env::new("rev-once", None, None);
     let id = env.import(Some(&env.first), Some("one\n"));

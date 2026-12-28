@@ -1,0 +1,598 @@
+//! `hm tui`, the Belay window: the queue, a chat with Claude and the evidence for the selected
+//! entry, in one terminal window. A prototype.
+//!
+//! The state (`App`) and its key handling are pure, so tests drive them
+//! without a terminal; `run` adds the terminal, the queue poll and the chat
+//! process.
+
+pub mod chat;
+pub mod launch;
+pub mod view;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::plan_run;
+use crate::queue::{Queue, QueuedPlan, QueuedTask};
+
+/// What the keys do now. It is always shown in the footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// Single keys act on the window.
+    Normal,
+    /// Keys go to the chat input.
+    Write,
+    /// Typing the plan id approves that plan; every other key is off.
+    Confirm { plan: String, typed: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Queue,
+    Chat,
+    Evidence,
+}
+
+/// One selectable line of the queue pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    /// An index into `Queue::needs_you`.
+    Need(usize),
+    /// A running task: indices of the plan and of the task in it.
+    Task(usize, usize),
+    /// An index into `Queue::planning`.
+    Planning(usize),
+    /// An index into `Queue::plans`.
+    Plan(usize),
+}
+
+/// The four groups of the queue pane, in the order they are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    NeedsYou,
+    Running,
+    Planning,
+    Plans,
+}
+
+impl Section {
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::NeedsYou => "NEEDS YOU",
+            Section::Running => "RUNNING",
+            Section::Planning => "PLANNING",
+            Section::Plans => "PLANS",
+        }
+    }
+}
+
+/// One line of the chat pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatLine {
+    You(String),
+    Claude(String),
+    Tool(String),
+    Refused(String),
+    Error(String),
+}
+
+/// What the event loop must do after a key: the state cannot do it itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Quit,
+    /// Send this text to Claude.
+    Send(String),
+    /// Stop Claude's turn.
+    Interrupt,
+    /// Load the transcript or the plan preview of the selected entry.
+    LoadDetail,
+    /// Approve this plan; the person typed its id.
+    Approve(String),
+    /// Gather the queue now.
+    Refresh,
+}
+
+pub struct App {
+    pub repo_name: String,
+    pub queue: Queue,
+    pub queue_error: Option<String>,
+    /// Whether a queue has been read yet.
+    pub loaded: bool,
+    pub mode: Mode,
+    pub focus: Focus,
+    /// The index of the selected row in `rows()`.
+    pub selected: usize,
+    pub chat: Vec<ChatLine>,
+    pub input: String,
+    pub chat_busy: bool,
+    pub session: Option<String>,
+    /// Text loaded for the selected entry with enter, and what it is.
+    pub detail: Option<(String, String)>,
+    pub evidence_scroll: u16,
+    pub chat_scroll: u16,
+    /// The result of the last action, shown above the footer.
+    pub notice: Option<String>,
+    pub help: bool,
+    /// Whether the terminal takes 24-bit colour; without it the accent is
+    /// drawn in reverse video.
+    pub true_color: bool,
+    /// While the launch screen shows: how far its animation has run, 0 to 1
+    /// and beyond.
+    pub launch: Option<f32>,
+    /// Whether the launch screen shows the fall and not the climb.
+    pub fall: bool,
+}
+
+impl App {
+    pub fn new(repo_name: impl Into<String>) -> Self {
+        App {
+            repo_name: repo_name.into(),
+            queue: Queue::default(),
+            queue_error: None,
+            loaded: false,
+            mode: Mode::Normal,
+            focus: Focus::Queue,
+            selected: 0,
+            chat: Vec::new(),
+            input: String::new(),
+            chat_busy: false,
+            session: None,
+            detail: None,
+            evidence_scroll: 0,
+            chat_scroll: 0,
+            notice: None,
+            help: false,
+            true_color: true,
+            launch: None,
+            fall: false,
+        }
+    }
+
+    /// The rows of the queue pane with the section each belongs to.
+    pub fn rows(&self) -> Vec<(Section, Row)> {
+        let q = &self.queue;
+        let mut rows = Vec::new();
+        for i in 0..q.needs_you.len() {
+            rows.push((Section::NeedsYou, Row::Need(i)));
+        }
+        for (pi, p) in q.plans.iter().enumerate() {
+            for (ti, t) in p.tasks.iter().enumerate() {
+                if is_running(t) {
+                    rows.push((Section::Running, Row::Task(pi, ti)));
+                }
+            }
+        }
+        for i in 0..q.planning.len() {
+            rows.push((Section::Planning, Row::Planning(i)));
+        }
+        for (i, p) in q.plans.iter().enumerate() {
+            if !p.finished {
+                rows.push((Section::Plans, Row::Plan(i)));
+            }
+        }
+        rows
+    }
+
+    pub fn selected_row(&self) -> Option<Row> {
+        self.rows().get(self.selected).map(|(_, r)| r.clone())
+    }
+
+    /// The plan the selected row belongs to.
+    pub fn selected_plan(&self) -> Option<&QueuedPlan> {
+        let q = &self.queue;
+        match self.selected_row()? {
+            Row::Need(i) => {
+                let id = &q.needs_you.get(i)?.plan;
+                q.plans.iter().find(|p| &p.id == id)
+            }
+            Row::Task(pi, _) | Row::Plan(pi) => q.plans.get(pi),
+            Row::Planning(_) => None,
+        }
+    }
+
+    /// The id of the plan that `hm plan approve` would be offered for, when
+    /// the selected row is one.
+    pub fn approvable(&self) -> Option<String> {
+        let plan = self.selected_plan()?;
+        plan.actions.contains(&"approve").then(|| plan.id.clone())
+    }
+
+    /// The folder `hm peek` reads for the selected row, when it has one.
+    pub fn peek_dir(&self) -> Option<PathBuf> {
+        let q = &self.queue;
+        match self.selected_row()? {
+            Row::Task(pi, ti) => q.plans.get(pi)?.tasks.get(ti)?.run_dir.clone(),
+            Row::Need(i) => {
+                let n = q.needs_you.get(i)?;
+                n.run_dir.clone().or_else(|| {
+                    let plan = q.plans.iter().find(|p| p.id == n.plan)?;
+                    let key = n.key.as_ref()?;
+                    plan.tasks.iter().find(|t| &t.key == key)?.run_dir.clone()
+                })
+            }
+            Row::Plan(pi) => q.plans.get(pi)?.review_dir.clone(),
+            Row::Planning(_) => None,
+        }
+        .map(PathBuf::from)
+    }
+
+    /// Replace the queue, keeping the selection on the same entry when it is
+    /// still listed.
+    pub fn set_queue(&mut self, queue: Queue) {
+        let before = self.selected_row().map(|r| self.row_id(&r));
+        self.queue = queue;
+        self.queue_error = None;
+        self.loaded = true;
+        let rows = self.rows();
+        let kept = before.and_then(|id| rows.iter().position(|(_, r)| self.row_id(r) == id));
+        match kept {
+            Some(i) => self.selected = i,
+            None => {
+                self.selected = self.selected.min(rows.len().saturating_sub(1));
+                self.detail = None;
+                self.evidence_scroll = 0;
+            }
+        }
+    }
+
+    /// A name for a row that survives a new queue.
+    fn row_id(&self, row: &Row) -> String {
+        let q = &self.queue;
+        match row {
+            Row::Need(i) => q.needs_you.get(*i).map(|n| format!("need:{}", n.id)),
+            Row::Task(pi, ti) => q.plans.get(*pi).and_then(|p| {
+                let t = p.tasks.get(*ti)?;
+                Some(format!("task:{}:{}", p.id, t.key))
+            }),
+            Row::Planning(i) => q.planning.get(*i).map(|r| format!("planning:{}", r.id)),
+            Row::Plan(i) => q.plans.get(*i).map(|p| format!("plan:{}", p.id)),
+        }
+        .unwrap_or_default()
+    }
+
+    fn select(&mut self, to: usize) {
+        if to != self.selected {
+            self.selected = to;
+            self.detail = None;
+            self.evidence_scroll = 0;
+        }
+    }
+
+    /// Move the selection in the queue by one row.
+    fn move_selection(&mut self, down: bool) {
+        let last = self.rows().len().saturating_sub(1);
+        let to = if down {
+            (self.selected + 1).min(last)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        self.select(to);
+    }
+
+    /// Scroll the chat when it has the focus, else the evidence.
+    fn scroll_pane(&mut self, down: bool, by: u16) {
+        if self.focus == Focus::Chat {
+            // The chat is drawn from its end: scrolling up shows older lines.
+            self.chat_scroll = if down {
+                self.chat_scroll.saturating_sub(by)
+            } else {
+                self.chat_scroll.saturating_add(by)
+            };
+        } else if down {
+            self.evidence_scroll = self.evidence_scroll.saturating_add(by);
+        } else {
+            self.evidence_scroll = self.evidence_scroll.saturating_sub(by);
+        }
+    }
+
+    /// The selected entry as plain text, for Claude.
+    pub fn context(&self) -> String {
+        let Some(row) = self.selected_row() else {
+            return "Nothing is selected.".into();
+        };
+        let (head, sub) = view::row_text(self, &row);
+        let mut out = format!("{head}\n{sub}\n");
+        for line in view::evidence_lines(self, 100) {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            out.push_str(text.trim_end());
+            out.push('\n');
+        }
+        out.chars().take(6000).collect()
+    }
+
+    /// Move the launch screen on to `progress`. It ends once the animation
+    /// is over and the queue has been read, or could not be.
+    pub fn tick_launch(&mut self, progress: f32) {
+        if let Some(at) = self.launch {
+            let progress = progress.max(at);
+            let ready = self.loaded || self.queue_error.is_some();
+            self.launch = (progress < 1.0 || !ready).then_some(progress);
+        }
+    }
+
+    /// Apply one key press. The effect, if any, is the caller's to carry out.
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Effect::Quit);
+        }
+        if self.launch.is_some() {
+            // Escape and enter end the animation, never the read of the queue.
+            return match key.code {
+                KeyCode::Char('q') => Some(Effect::Quit),
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.tick_launch(1.0);
+                    None
+                }
+                _ => None,
+            };
+        }
+        match &mut self.mode {
+            Mode::Confirm { plan, typed } => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Backspace => {
+                        typed.pop();
+                    }
+                    KeyCode::Char(c) => typed.push(c),
+                    KeyCode::Enter if typed == plan => {
+                        let id = plan.clone();
+                        self.mode = Mode::Normal;
+                        return Some(Effect::Approve(id));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Mode::Write => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Backspace => {
+                        self.input.pop();
+                    }
+                    KeyCode::Char(c) => self.input.push(c),
+                    KeyCode::Enter if !self.chat_busy && !self.input.trim().is_empty() => {
+                        let text = std::mem::take(&mut self.input);
+                        self.chat.push(ChatLine::You(text.clone()));
+                        self.chat_busy = true;
+                        self.chat_scroll = 0;
+                        return Some(Effect::Send(text));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Mode::Normal => self.on_normal_key(key.code),
+        }
+    }
+
+    fn on_normal_key(&mut self, code: KeyCode) -> Option<Effect> {
+        if self.help {
+            self.help = false;
+            return None;
+        }
+        self.notice = None;
+        match code {
+            KeyCode::Char('q') => return Some(Effect::Quit),
+            KeyCode::Char('?') => self.help = true,
+            // These move the queue whichever pane has the focus.
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
+            KeyCode::Char('g') => self.select(0),
+            KeyCode::Char('G') => self.select(self.rows().len().saturating_sub(1)),
+            KeyCode::Char('J') => self.scroll_pane(true, 1),
+            KeyCode::Char('K') => self.scroll_pane(false, 1),
+            KeyCode::PageDown => self.scroll_pane(true, 10),
+            KeyCode::PageUp => self.scroll_pane(false, 10),
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Queue => Focus::Chat,
+                    Focus::Chat => Focus::Evidence,
+                    Focus::Evidence => Focus::Queue,
+                }
+            }
+            KeyCode::Char('i') => {
+                self.focus = Focus::Chat;
+                self.mode = Mode::Write;
+            }
+            KeyCode::Enter => return Some(Effect::LoadDetail),
+            KeyCode::Char('r') => return Some(Effect::Refresh),
+            KeyCode::Esc if self.chat_busy => return Some(Effect::Interrupt),
+            KeyCode::Char('A') => match self.approvable() {
+                Some(plan) => {
+                    self.mode = Mode::Confirm {
+                        plan,
+                        typed: String::new(),
+                    }
+                }
+                None => self.notice = Some("The selected entry has no plan to approve.".into()),
+            },
+            _ => {}
+        }
+        None
+    }
+
+    /// Apply one event of Claude's turn.
+    pub fn on_chat(&mut self, ev: chat::ChatEvent) {
+        use chat::ChatEvent::*;
+        match ev {
+            Session(id) => self.session = Some(id),
+            Text(t) => self.chat.push(ChatLine::Claude(t)),
+            Tool(t) => self.chat.push(ChatLine::Tool(t)),
+            Refused(t) => self.chat.push(ChatLine::Refused(t)),
+            Error(t) => self.chat.push(ChatLine::Error(t)),
+            Done => self.chat_busy = false,
+        }
+    }
+}
+
+/// Whether an agent is working on the task now.
+pub fn is_running(t: &QueuedTask) -> bool {
+    t.state == "running"
+}
+
+/// How a planner run stands, in a word.
+pub fn planning_state(r: &plan_run::Listed) -> &'static str {
+    match &r.state {
+        plan_run::State::Running => "planner running",
+        plan_run::State::Ended(plan_run::Ended::Questions(_)) => "planner asked a question",
+        plan_run::State::Ended(plan_run::Ended::Failed { .. }) => "planner failed",
+        plan_run::State::Ended(plan_run::Ended::Stored { .. }) => "plan stored",
+    }
+}
+
+enum Msg {
+    Queue(Result<Queue, String>),
+    Chat(chat::ChatEvent),
+}
+
+fn poll_queue(repo: PathBuf, run_root: Option<PathBuf>, tx: Sender<Msg>, wake: Receiver<()>) {
+    loop {
+        let q = crate::queue::gather(&repo, run_root.as_deref()).map_err(|e| format!("{e:#}"));
+        if tx.send(Msg::Queue(q)).is_err() {
+            return;
+        }
+        // Gather again after two seconds, or at once when asked to.
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(Duration::from_secs(2))
+        {
+            return;
+        }
+    }
+}
+
+/// The transcript or plan preview of the selected entry, with what it is.
+fn load_detail(app: &App, repo: &Path) -> Result<(String, String)> {
+    if let Some(id) = app.approvable() {
+        let preview = crate::approval::preview(repo, &id)?;
+        let text = serde_json::to_string_pretty(&preview)?;
+        return Ok((format!("what approving {id} approves"), text));
+    }
+    match app.peek_dir() {
+        Some(dir) => Ok(("transcript".into(), crate::peek::transcript(&dir)?)),
+        None => Ok((
+            "detail".into(),
+            "Nothing more is recorded for this entry.".into(),
+        )),
+    }
+}
+
+/// Approve the plan as the preview shows it now: the approval is refused if
+/// the plan, the configuration or the destination changes in between.
+fn approve(repo: &Path, id: &str) -> Result<String> {
+    let preview = crate::approval::preview(repo, id)?;
+    let field = |name: &str| preview[name].as_str().map(str::to_owned);
+    let expected = crate::approval::Expected {
+        plan: field("plan_hash"),
+        config: field("config_hash"),
+        destination: field("destination_hash"),
+    };
+    let done = crate::approval::approve_expecting(repo, id, &expected)?;
+    Ok(format!("Approved plan {id}: {} task(s).", done.tasks))
+}
+
+/// Run the window until the person quits.
+pub fn run(repo: &Path, run_root: Option<&Path>) -> Result<()> {
+    let repo = std::fs::canonicalize(repo)?;
+    let name = repo.file_name().map_or_else(
+        || repo.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let mut app = App::new(name);
+    app.true_color = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
+
+    let (tx, rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = mpsc::channel();
+    {
+        let (repo, run_root, tx) = (repo.clone(), run_root.map(Path::to_path_buf), tx.clone());
+        std::thread::spawn(move || poll_queue(repo, run_root, tx, wake_rx));
+    }
+    let mut turn: Option<chat::Turn> = None;
+
+    let mut terminal = ratatui::try_init()?;
+    app.launch = Some(0.0);
+    // One launch in ten shows the fall. The clock is chance enough for that.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    app.fall = (nanos / 1000).is_multiple_of(10);
+    let started = std::time::Instant::now();
+    let result = (|| -> Result<()> {
+        loop {
+            app.tick_launch(started.elapsed().as_millis() as f32 / launch::MILLIS as f32);
+            terminal.draw(|f| view::draw(f, &app))?;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Msg::Queue(Ok(q)) => app.set_queue(q),
+                    Msg::Queue(Err(e)) => app.queue_error = Some(e),
+                    Msg::Chat(ev) => {
+                        if ev == chat::ChatEvent::Done {
+                            turn = None;
+                        }
+                        app.on_chat(ev)
+                    }
+                }
+            }
+            // The launch screen is redrawn often enough to move smoothly.
+            let wait = if app.launch.is_some() { 33 } else { 100 };
+            if !event::poll(Duration::from_millis(wait))? {
+                continue;
+            }
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match app.on_key(key) {
+                Some(Effect::Quit) => return Ok(()),
+                Some(Effect::Refresh) => {
+                    let _ = wake_tx.send(());
+                }
+                Some(Effect::Send(text)) => {
+                    let tx = tx.clone();
+                    let sink = move |ev| {
+                        let _ = tx.send(Msg::Chat(ev));
+                    };
+                    match chat::start(&repo, &text, app.session.as_deref(), &app.context(), sink) {
+                        Ok(t) => turn = Some(t),
+                        Err(e) => {
+                            app.on_chat(chat::ChatEvent::Error(format!("{e:#}")));
+                            app.on_chat(chat::ChatEvent::Done);
+                        }
+                    }
+                }
+                Some(Effect::Interrupt) => {
+                    if let Some(t) = &mut turn {
+                        t.interrupt();
+                    }
+                }
+                Some(Effect::LoadDetail) => {
+                    app.detail = Some(
+                        load_detail(&app, &repo)
+                            .unwrap_or_else(|e| ("could not be read".into(), format!("{e:#}"))),
+                    );
+                    app.evidence_scroll = 0;
+                    app.focus = Focus::Evidence;
+                }
+                Some(Effect::Approve(id)) => {
+                    app.notice = Some(approve(&repo, &id).unwrap_or_else(|e| {
+                        format!(
+                            "Not approved: {}",
+                            crate::notes::one_line(&format!("{e:#}"))
+                        )
+                    }));
+                    let _ = wake_tx.send(());
+                }
+                None => {}
+            }
+        }
+    })();
+    ratatui::restore();
+    if let Some(mut t) = turn {
+        t.interrupt();
+    }
+    result
+}

@@ -132,6 +132,11 @@ USAGE
       blocking issues of each review round. --run-root is where to look for
       a run folder that is no longer where the attempt recorded it. --json
       prints one JSON object instead.
+  hm tui [--repo <path>] [--run-root <path>]
+      A prototype of Belay. Open one terminal window with the queue, a chat with
+      Claude and the evidence for the selected entry. The chat runs under
+      the session hook, so it reads and changes nothing. A plan is approved
+      there by typing its id.
   hm stats [--repo <path>] [--plan <id>] [--json]
       Show outcome figures per plan and task from the work database and the
       run databases of its attempts: tasks by state, attempts, first-round
@@ -736,6 +741,20 @@ fn real_main() -> Result<ExitCode> {
         } else {
             print!("{}", hm::queue::to_text(&queue));
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "tui" {
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo", "run-root"])?;
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+        {
+            bail!("--{name} is not an option of `hm tui`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let run_root = raw.get("run-root").map(PathBuf::from);
+        hm::tui::run(&repo, run_root.as_deref())?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stats" {

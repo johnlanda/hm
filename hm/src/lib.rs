@@ -50,6 +50,7 @@ pub mod stats;
 pub mod steps;
 pub mod store;
 pub mod supervisor;
+pub mod tui;
 pub mod usage;
 pub mod waits;
 pub mod withdraw;

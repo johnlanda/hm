@@ -318,6 +318,12 @@ const MAIN_JS: &str = include_str!("../herdr/mod/main.js");
 const MOD_JSON: &str = include_str!("../herdr/mod/mod.json");
 
 #[test]
+fn panel_shows_the_review_count_of_a_plan() {
+    assert!(MAIN_JS.contains("function reviewCount(plan)"));
+    assert!(MAIN_JS.contains("`review ${plan.reviews.count} of ${plan.reviews.limit}`"));
+}
+
+#[test]
 fn panel_looks_at_the_queue_after_cancel_and_pr() {
     assert!(
         MAIN_JS.contains(

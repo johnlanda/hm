@@ -298,7 +298,7 @@ p1  approved
   g  cancelled
   h  running
   i  approved
-p2  waiting for approval  not reviewed
+p2  waiting for approval  not reviewed  review 0 of 3
   x  planned
     forecast: starts at once
   y  planned  starts after x is merged: needs it
@@ -368,6 +368,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                 "id",
                 "review",
                 "review_dir",
+                "reviews",
                 "tasks"
             ]
         );
@@ -698,7 +699,7 @@ fn an_imported_plan_is_queued_and_can_be_cancelled_before_any_approval() {
         fx.ok(&["queue"]),
         format!(
             "Needs you:\n  {id} is waiting for your approval\n\
-             {id}  waiting for approval  not reviewed\n  a  planned\n    forecast: starts at once\n  \
+             {id}  waiting for approval  not reviewed  review 0 of 3\n  a  planned\n    forecast: starts at once\n  \
              b  planned  starts after a is merged: needs it\n    \
              forecast: starts after a is merged: needs it\n"
         )
@@ -856,7 +857,7 @@ fn a_database_from_before_the_task_tables_still_lists_plans() {
     assert_eq!(
         fx.ok(&["queue"]),
         format!(
-            "Needs you:\n  {id} is waiting for your approval\n{id}  waiting for approval  not reviewed\n  a  planned\n    forecast: starts at once\n"
+            "Needs you:\n  {id} is waiting for your approval\n{id}  waiting for approval  not reviewed  review 0 of 3\n  a  planned\n    forecast: starts at once\n"
         )
     );
 }
@@ -1069,8 +1070,9 @@ fn queue_reports_the_review_of_a_plan_that_is_not_approved() {
     let review = |fx: &Fx| queue_json(fx)["plans"][0]["review"].clone();
     let line = |fx: &Fx, end: &str| {
         assert!(
-            fx.ok(&["queue"])
-                .contains(&format!("{id}  waiting for approval  {end}\n")),
+            fx.ok(&["queue"]).contains(&format!(
+                "{id}  waiting for approval  {end}  review 0 of 3\n"
+            )),
             "{end}"
         );
     };
@@ -3260,4 +3262,38 @@ fn needs_you_lists_the_tasks_of_a_plan_in_its_task_order() {
             .unwrap_or_else(|| panic!("{text}"))
     };
     assert!(at("b") < at("a"), "{text}");
+}
+
+#[test]
+fn a_plan_waiting_for_approval_shows_how_many_reviews_it_has_had() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[])]);
+    let dir = plan::stored_dir(&fx.repo, &id).unwrap();
+    let line = |fx: &Fx| {
+        let text = fx.ok(&["queue"]);
+        text.lines()
+            .find(|l| l.starts_with(&format!("{id}  waiting for approval")))
+            .unwrap()
+            .to_string()
+    };
+    assert!(line(&fx).contains("  review 0 of 3"));
+    assert_eq!(
+        queue_json(&fx)["plans"][0]["reviews"],
+        json!({"count": 0, "limit": 3})
+    );
+    for n in ["1", "2"] {
+        std::fs::create_dir_all(dir.join("reviews").join(n)).unwrap();
+    }
+    assert!(line(&fx).contains("  review 2 of 3"));
+    assert_eq!(
+        queue_json(&fx)["plans"][0]["reviews"],
+        json!({"count": 2, "limit": 3})
+    );
+    let cfg = fx.repo.join(".hm/config.yaml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}plan:\n  review_limit: 5\n")).unwrap();
+    assert!(line(&fx).contains("  review 2 of 5"));
+    fx.ok(&["plan", "approve", &id]);
+    assert!(!fx.ok(&["queue"]).contains("review 2 of"));
+    assert_eq!(queue_json(&fx)["plans"][0]["reviews"], Value::Null);
 }

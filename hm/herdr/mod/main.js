@@ -170,6 +170,14 @@ function reviewText(r) {
   return n === 1 ? "review: 1 finding, none blocking" : `review: ${n} findings, none blocking`;
 }
 
+// How many reviews a plan waiting for approval has had, and the limit; empty
+// when the queue gives none.
+function reviewCount(plan) {
+  return plan.reviews != null && typeof plan.reviews === "object"
+    ? `review ${plan.reviews.count} of ${plan.reviews.limit}`
+    : "";
+}
+
 // The acceptance of a finished plan as the text form of `hm queue` words it;
 // empty when there is none.
 function acceptanceText(a) {
@@ -407,7 +415,8 @@ export default class Hm extends View {
     const withdrawn = plan.approval === "withdrawn";
     const waiting = !withdrawn && plan.halted === "not approved";
     const label = withdrawn ? "withdrawn" : waiting ? "waiting for approval" : (plan.halted ?? "approved");
-    const status = `${label}${review ? ` · ${review}` : ""}`;
+    const count = reviewCount(plan);
+    const status = `${label}${review ? ` · ${review}` : ""}${count ? ` · ${count}` : ""}`;
     const statusColour = waiting ? t.accent : plan.halted != null ? t.blocked : t.muted;
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))

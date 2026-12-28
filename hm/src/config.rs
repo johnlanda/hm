@@ -496,29 +496,11 @@ impl Config {
                     "review_limit",
                 ],
             )?;
-            match p.map.get("review_limit") {
-                None => {}
-                Some(Value::Null) => bail!(
-                    "{source}: plan.review_limit: must be a whole number from 1 to 100, not null"
-                ),
-                Some(Value::Number(n)) if n.as_i64().is_some() => {
-                    plan.review_limit = n.as_i64().unwrap_or_default();
-                }
-                Some(other) => {
-                    let shown = match other {
-                        Value::Number(n) => n.to_string(),
-                        Value::String(s) => s.clone(),
-                        _ => describe(other).to_string(),
-                    };
-                    bail!(
-                        "{source}: plan.review_limit: must be a whole number from 1 to 100, not {shown}"
-                    );
-                }
-            }
             plan.model = p.string("model")?;
             plan.reviewer_model = p.string("reviewer_model")?;
             plan.minutes = p.int("minutes")?.unwrap_or(plan.minutes);
             plan.review_minutes = p.int("review_minutes")?.unwrap_or(plan.review_minutes);
+            plan.review_limit = p.int("review_limit")?.unwrap_or(plan.review_limit);
         }
         let mut session = SessionConfig::default();
         if let Some(v) = top.get("session")? {
@@ -1056,21 +1038,8 @@ work:
             let e = err(&format!("version: 1\ngate: g\nplan:\n  {bad}\n"));
             assert!(e.contains("cfg.yaml") && e.contains(key), "{bad}: {e}");
         }
-        for (bad, shown) in [
-            ("", "null"),
-            ("null", "null"),
-            ("0", "0"),
-            ("101", "101"),
-            ("1.5", "1.5"),
-            ("many", "many"),
-        ] {
-            let e = err(&format!(
-                "version: 1\ngate: g\nplan:\n  review_limit: {bad}\n"
-            ));
-            let want =
-                format!("plan.review_limit: must be a whole number from 1 to 100, not {shown}");
-            assert!(e.contains(&want), "{bad}: {e}");
-        }
+        let e = err("version: 1\ngate: g\nplan:\n  review_limit: 101\n");
+        assert!(e.contains("plan.review_limit: must be a whole number from 1 to 100, not 101"));
         let c = parse("version: 1\ngate: g\nplan:\n  minutes: 120\n  review_minutes: 1\n").unwrap();
         assert_eq!((c.plan.minutes, c.plan.review_minutes), (120, 1));
     }

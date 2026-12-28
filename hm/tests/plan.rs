@@ -355,3 +355,22 @@ fn dismiss_withdraws_despite_a_held_review_lock_and_an_unparsable_plan() {
     assert!(o.status.success(), "{o:?}");
     assert_eq!(withdrawals(&repo), 1);
 }
+
+#[test]
+fn check_refuses_criteria_that_differ_from_the_goal() {
+    let dir = TempDir::new("plan-marked");
+    let plan = format!(
+        "version: 1\ngoal: goal.md\ncriteria_from: goal\ncriteria:\n  - id: C1\n    text: First\n    \
+         tasks: [a]\ntasks:\n{}",
+        task("a")
+    );
+    std::fs::write(dir.0.join("p.yaml"), plan).unwrap();
+    std::fs::write(dir.0.join("goal.md"), "## Requirements\n\n1. First\n").unwrap();
+    let o = hm(&["plan", "check", "p.yaml"], &dir.0);
+    assert!(o.status.success(), "{o:?}");
+    std::fs::write(dir.0.join("goal.md"), "## Requirements\n\n1. Edited\n").unwrap();
+    let o = hm(&["plan", "check", "p.yaml"], &dir.0);
+    assert!(!o.status.success());
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("p.yaml") && e.contains("criterion C1"), "{e}");
+}

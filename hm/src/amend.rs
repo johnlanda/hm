@@ -44,6 +44,8 @@ struct PlanFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    criteria_from: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     criteria: Option<&'a [Criterion]>,
     tasks: &'a [Task],
 }
@@ -196,6 +198,7 @@ pub fn answer(plan_bytes: &[u8], key: &str, text: &str, max_tasks: i64) -> Resul
         version: stored.version,
         planned_at: stored.planned_at.as_deref(),
         goal: stored.goal.as_deref(),
+        criteria_from: stored.criteria_from.as_deref(),
         criteria: stored.criteria.as_deref(),
         tasks: &stored.tasks,
     };
@@ -503,6 +506,19 @@ tasks:
             plan::task_hash(&after.tasks[0]).unwrap(),
             plan::task_hash(&before.tasks[0]).unwrap()
         );
+    }
+
+    #[test]
+    fn amendment_keeps_criteria_from() {
+        let stored = STORED.replace("goal: goal.md\n", "goal: goal.md\ncriteria_from: goal\n")
+            + "criteria:\n  - id: C1\n    text: One\n    tasks: [b]\n";
+        let Answer::Amended(bytes) = answer(stored.as_bytes(), "b", &new_task(), 8).unwrap() else {
+            panic!("expected an amended plan");
+        };
+        let after = plan::parse(&bytes, "p", 8).unwrap();
+        assert_eq!(after.criteria_from.as_deref(), Some("goal"));
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.contains("criteria_from: goal\n"), "{s}");
     }
 
     #[test]

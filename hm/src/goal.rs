@@ -16,6 +16,8 @@ pub struct Goal {
     pub text: String,
     /// The numbers of the `Backlog:` line, in order; none without such a line.
     pub backlog: Option<Vec<u32>>,
+    /// The items of the numbered `Requirements` section; none without one.
+    pub requirements: Option<Vec<String>>,
 }
 
 /// G1 and the refusals of G2 that need no database.
@@ -37,7 +39,12 @@ pub fn read(bytes: &[u8]) -> Result<Goal, String> {
         }
         (Some(line), None) => Some(numbers(line)?),
     };
-    Ok(Goal { text, backlog })
+    let requirements = crate::requirements::parse(&text)?;
+    Ok(Goal {
+        text,
+        backlog,
+        requirements,
+    })
 }
 
 /// The numbers of the goal's `Backlog:` line: Some only when exactly one line
@@ -127,6 +134,15 @@ mod tests {
         assert_eq!(backlog_line("Backlog: 1,2"), None);
         assert_eq!(backlog_line("Backlog: 3, 3"), None);
         assert_eq!(backlog_line("no line"), None);
+    }
+
+    #[test]
+    fn requirements_section() {
+        let g = read(b"Goal\nRequirements\n1. a\n2. b\n").unwrap();
+        assert_eq!(g.requirements, Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(read(b"Goal").unwrap().requirements, None);
+        let e = refused("Requirements\n1. a\n3. b");
+        assert!(e.starts_with("G2a:") && e.contains("3 follows"), "{e}");
     }
 
     #[test]

@@ -127,6 +127,9 @@ pub struct QueuedPlan {
     /// For a loading, unfinished plan that is not approved: the state of the
     /// review of the stored plan.
     pub review: Option<PlanReview>,
+    /// For a loading, unfinished, not withdrawn plan that is not approved: the
+    /// number of reviews it has had and `plan.review_limit`.
+    pub reviews: Option<(usize, i64)>,
     /// The stored plan's folder, absolute, when the plan is not finished and
     /// has a review running or a review record; the folder for
     /// `hm peek --run-dir`.
@@ -1721,6 +1724,21 @@ fn plans(
             .map(|g| g.lines().next().unwrap_or_default().to_string());
         let review = (!finished && !withdrawn && approval != Approval::Approved && loaded.is_ok())
             .then(|| review_state(repo, &id));
+        let reviews = (!finished
+            && !withdrawn
+            && approval == Approval::NotApproved
+            && loaded.is_ok())
+        .then(|| {
+            let count =
+                crate::plan_review::history_count(&common.join("hm").join("plans").join(&id))
+                    .unwrap_or(0);
+            let limit = config
+                .as_ref()
+                .map_or(crate::config::PlanConfig::default().review_limit, |c| {
+                    c.plan.review_limit
+                });
+            (count, limit)
+        });
         let review_dir = (!finished && !withdrawn && loaded.is_ok())
             .then(|| review_dir(repo, &id))
             .flatten();
@@ -1762,6 +1780,7 @@ fn plans(
             unrun,
             checking,
             review,
+            reviews,
             review_dir,
             actions: plan_actions,
             goal_first_line,
@@ -1856,6 +1875,7 @@ pub fn to_json(q: &Queue) -> Value {
                     json!({"state": "done", "findings": findings, "blocking": blocking})
                 }
             }),
+            "reviews": p.reviews.map(|(count, limit)| json!({"count": count, "limit": limit})),
             "tasks": p.tasks.iter().map(task_json).collect::<Vec<_>>(),
             "acceptance": acceptance_json(p.acceptance.as_ref()),
             "finish": p.finish.as_ref().map(|f| json!({
@@ -2093,8 +2113,11 @@ pub fn to_text(q: &Queue) -> String {
                         _ => format!("  review: {findings} findings, none blocking"),
                     },
                 };
+                let reviews = p.reviews.map_or(String::new(), |(n, limit)| {
+                    format!("  review {n} of {limit}")
+                });
                 let acceptance = acceptance_part(p);
-                out.push_str(&format!("{}  {fact}{review}{acceptance}\n", p.id))
+                out.push_str(&format!("{}  {fact}{review}{reviews}{acceptance}\n", p.id))
             }
         }
         for t in &p.tasks {

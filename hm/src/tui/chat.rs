@@ -229,8 +229,8 @@ pub fn start(
                 sink(ev);
             }
         }
+        let _ = err_closed.recv_timeout(Duration::from_secs(2));
         if !any {
-            let _ = err_closed.recv_timeout(Duration::from_secs(2));
             let bytes = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let err = String::from_utf8_lossy(&bytes);
             let err = err.trim();
@@ -372,8 +372,9 @@ mod tests {
         false
     }
 
-    const SPAWNER: &str = "sleep 300 &\necho $$ $! > \"${0%/*}/pids\"\n\
-        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\nsleep 300";
+    // PATH is the fake's directory only, so the utilities are absolute.
+    const SPAWNER: &str = "/bin/sleep 300 &\necho $$ $! > \"${0%/*}/pids\"\n\
+        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\n/bin/sleep 300";
 
     fn spawner(
         name: &str,
@@ -392,6 +393,10 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             ChatEvent::Session("s".into())
         );
+        let text = std::fs::read_to_string(dir.join("pids")).unwrap();
+        for pid in text.split_whitespace() {
+            assert!(crate::proc::is_running(pid.parse().unwrap()), "{text:?}");
+        }
         (dir, rx, turn)
     }
 
@@ -432,7 +437,9 @@ mod tests {
         let dir = fake(
             "err",
             "2.1.295",
-            "head -c 262144 /dev/zero | tr '\\0' x >&2\necho '{\"type\":\"result\",\"session_id\":\"s\"}'",
+            "/usr/bin/head -c 262144 /dev/zero | /usr/bin/tr '\\0' x >&2 || exit 4\n\
+             /bin/echo written > \"${0%/*}/written\"\n\
+             echo '{\"type\":\"result\",\"session_id\":\"s\"}'",
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = move |ev| {
@@ -440,12 +447,17 @@ mod tests {
         };
         let _turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), sink).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if rx.recv_timeout(left).expect("Done within 10s") == ChatEvent::Done {
-                break;
+            match rx.recv_timeout(left).expect("Done within 10s") {
+                ChatEvent::Done => break,
+                ev => events.push(ev),
             }
         }
+        // The script got past its 256 KiB stderr write and printed its result.
+        assert!(dir.join("written").exists());
+        assert_eq!(events, vec![ChatEvent::Session("s".into())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

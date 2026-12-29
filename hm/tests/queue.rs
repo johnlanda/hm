@@ -1146,6 +1146,34 @@ fn a_withdrawn_plan_shows_as_withdrawn_and_does_not_need_you() {
 }
 
 #[test]
+fn a_plans_base_branch_shows_in_json_and_text_only_when_it_has_one() {
+    let fx = Fx::new();
+    let with = fx.import(&plan_text(&[("a", &[])]).replace("tasks:", "base_branch: poc\ntasks:"));
+    let without = imported(&fx, &[("b", &[])]);
+    let v = queue_json(&fx);
+    let plan = |id: &str| {
+        v["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(plan(&with)["base_branch"], "poc");
+    assert!(plan(&without).get("base_branch").is_none());
+    let text = fx.ok(&["queue"]);
+    let line = |id: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{id}  ")))
+            .unwrap()
+            .to_string()
+    };
+    assert!(line(&with).ends_with("  on poc"), "{text}");
+    assert!(!line(&without).contains(" on "), "{text}");
+}
+
+#[test]
 fn an_approved_plan_has_no_review() {
     let fx = Fx::new();
     let id = imported(&fx, &[("a", &[])]);

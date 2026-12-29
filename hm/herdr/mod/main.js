@@ -418,8 +418,10 @@ export default class Hm extends View {
     const count = reviewCount(plan);
     const status = `${label}${review ? ` · ${review}` : ""}${count ? ` · ${count}` : ""}`;
     const statusColour = waiting ? t.accent : plan.halted != null ? t.blocked : t.muted;
+    const onBase = typeof plan.base_branch === "string";
     const head = h_flex().px(10).h(29).items_center().gap(8)
       .child(div().font_semibold().text_color(t.foreground).child(plan.id))
+      .when(onBase, (el) => el.child(div().text_size(12).text_color(t.dim).child(`on ${plan.base_branch}`)))
       .child(div().flex_1().text_size(12).text_color(statusColour)
         .child(status));
     if (plan.finished || withdrawn) {
@@ -431,6 +433,7 @@ export default class Hm extends View {
       const gaps = (this.data.needs_you ?? []).find((n) => n.kind === "acceptance_gaps" && n.plan === plan.id);
       return h_flex().id(`plan-${plan.id}`).px(10).h(27).items_center().gap(8).text_size(12).text_color(t.dim)
         .child(div().child(plan.id))
+        .when(onBase, (el) => el.child(div().child(`on ${plan.base_branch}`)))
         .child(div().text_color(plan.halted ? t.blocked : t.dim).child(status))
         .child(div().child(`${count("merged")} merged, ${count("cancelled")} cancelled`))
         .when(!!acc, (el) => el.child(div().child(acc)))

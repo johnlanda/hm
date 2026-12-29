@@ -64,6 +64,8 @@ use T::*;
 struct Form {
     parts: &'static [T],
     flag: Option<&'static str>,
+    /// Allowed in the window's chat, which only reads.
+    read_only: bool,
 }
 
 /// The 15 rows of G20's table, without the executable.
@@ -71,14 +73,17 @@ const FORMS: &[Form] = &[
     Form {
         parts: &[L("plan"), L("--goal-text"), V(Any), L("--repo"), V(Repo)],
         flag: None,
+        read_only: false,
     },
     Form {
         parts: &[L("plan"), L("check"), V(Any), L("--repo"), V(Repo)],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[L("plan"), L("import"), V(Any), L("--repo"), V(Repo)],
         flag: None,
+        read_only: false,
     },
     Form {
         parts: &[
@@ -90,42 +95,52 @@ const FORMS: &[Form] = &[
             V(Repo),
         ],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[L("plan"), L("preview"), V(PlanId), L("--repo"), V(Repo)],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[L("plan"), L("review"), V(PlanId), L("--repo"), V(Repo)],
         flag: None,
+        read_only: false,
     },
     Form {
         parts: &[L("queue"), L("--repo"), V(Repo)],
         flag: Some("--json"),
+        read_only: true,
     },
     Form {
         parts: &[L("work"), L("--repo"), V(Repo)],
         flag: Some("--watch"),
+        read_only: false,
     },
     Form {
         parts: &[L("status"), L("--run-dir"), V(Run)],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[L("peek"), L("--run-dir"), V(Run)],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[L("notice"), L("--run-dir"), V(Run)],
         flag: None,
+        read_only: false,
     },
     Form {
         parts: &[L("pr"), L("--run-dir"), V(Run), L("--dry-run")],
         flag: Some("--json"),
+        read_only: false,
     },
     Form {
         parts: &[L("backlog"), L("list"), L("--repo"), V(Repo)],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[
@@ -137,6 +152,7 @@ const FORMS: &[Form] = &[
             V(N),
         ],
         flag: None,
+        read_only: true,
     },
     Form {
         parts: &[
@@ -152,6 +168,7 @@ const FORMS: &[Form] = &[
             V(Any),
         ],
         flag: None,
+        read_only: false,
     },
 ];
 
@@ -163,7 +180,21 @@ pub fn pre_tool_decision(
     run_root: Option<&Path>,
     allow: &[Vec<String>],
 ) -> Value {
-    match check(input, dir, exe, run_root, allow) {
+    answer(check(input, dir, exe, run_root, allow, false))
+}
+
+/// The decision for the window's chat: only the read-only forms, no `session.allow`.
+pub fn chat_pre_tool_decision(
+    input: &[u8],
+    dir: &Path,
+    exe: &Path,
+    run_root: Option<&Path>,
+) -> Value {
+    answer(check(input, dir, exe, run_root, &[], true))
+}
+
+fn answer(result: Result<(), String>) -> Value {
+    match result {
         Ok(()) => hook_answer("allow", "A read, or a command on the session's list."),
         Err(why) => hook_answer("deny", &format!("Blocked by the pipeline: {why}.")),
     }
@@ -175,6 +206,7 @@ fn check(
     exe: &Path,
     run_root: Option<&Path>,
     allow: &[Vec<String>],
+    chat: bool,
 ) -> Result<(), String> {
     let call: Value =
         serde_json::from_slice(input).map_err(|_| "the tool call is not JSON".to_string())?;
@@ -197,7 +229,7 @@ fn check(
         .and_then(Value::as_str)
         .ok_or("the Bash call has no command")?;
     let words = split_words(command)?;
-    command_check(&words, dir, exe, run_root, allow)
+    command_check(&words, dir, exe, run_root, allow, chat)
 }
 
 /// Step 1: one simple command's words, or why it is refused.
@@ -271,6 +303,7 @@ fn command_check(
     exe: &Path,
     run_root: Option<&Path>,
     allow: &[Vec<String>],
+    chat: bool,
 ) -> Result<(), String> {
     let first = words[0].as_str();
     if RESERVED.contains(&first) {
@@ -278,7 +311,7 @@ fn command_check(
     }
     if FORMS
         .iter()
-        .any(|f| form_matches(f, words, dir, exe, run_root))
+        .any(|f| (f.read_only || !chat) && form_matches(f, words, dir, exe, run_root))
     {
         return Ok(());
     }
@@ -413,6 +446,50 @@ mod tests {
 
     fn ok(e: &Env, command: &str) -> bool {
         allowed(e, &bash(command), &[])
+    }
+
+    fn chat_allowed(e: &Env, input: &[u8]) -> bool {
+        let v = chat_pre_tool_decision(input, &e.repo, &e.exe, Some(&e.root));
+        v["hookSpecificOutput"]["permissionDecision"] == "allow"
+    }
+
+    #[test]
+    fn chat_mode_allows_only_the_read_only_forms() {
+        let e = env("chat");
+        let (x, r, u) = (e.exe.display(), e.repo.display(), e.run.display());
+        for c in [
+            format!("{x} plan check f.yaml --repo {r}"),
+            format!("{x} plan render p3 key --repo {r}"),
+            format!("{x} plan preview p3 --repo {r}"),
+            format!("{x} queue --repo {r}"),
+            format!("{x} queue --repo {r} --json"),
+            format!("{x} status --run-dir {u}"),
+            format!("{x} peek --run-dir {u}"),
+            format!("{x} backlog list --repo {r}"),
+            format!("{x} backlog show --repo {r} --id 12"),
+        ] {
+            assert!(chat_allowed(&e, &bash(&c)), "{c}");
+        }
+        for c in [
+            format!("{x} work --repo {r}"),
+            format!("{x} plan --goal-text 'a goal' --repo {r}"),
+            format!("{x} plan import f.yaml --repo {r}"),
+            format!("{x} plan review p3 --repo {r}"),
+            format!("{x} notice --run-dir {u}"),
+            format!("{x} pr --run-dir {u} --dry-run"),
+            format!("{x} backlog add --repo {r} --severity minor --title 't' --detail ''"),
+            "cargo test".to_string(),
+        ] {
+            assert!(!chat_allowed(&e, &bash(&c)), "{c}");
+        }
+        let allow = vec![vec!["cargo".to_string(), "test".to_string()]];
+        assert!(allowed(&e, &bash("cargo test"), &allow));
+        for tool in ["Read", "Grep", "Glob"] {
+            let i = json!({"tool_name": tool, "tool_input": {}}).to_string();
+            assert!(chat_allowed(&e, i.as_bytes()), "{tool}");
+        }
+        let w = json!({"tool_name": "Write", "tool_input": {}}).to_string();
+        assert!(!chat_allowed(&e, w.as_bytes()));
     }
 
     #[test]

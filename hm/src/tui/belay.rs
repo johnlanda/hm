@@ -2,6 +2,8 @@
 //! line when there is something to say and a row of shortcuts at the bottom.
 //! Only the terminal's palette colours are used.
 
+use std::path::PathBuf;
+
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -10,9 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
 use super::dispatch::{self, DispatchRow, Item, Mark, PlanRow};
-use super::view::WIDE;
-use super::{App, Effect};
-use crate::queue::Queue;
+use super::view::{self, WIDE};
+use super::{App, Dest, Effect, Mode, Pending, Screen};
+use crate::queue::{Queue, QueuedPlan};
 
 const KEYS: &str =
     "j/k move  enter open  esc back  h/l tabs  / find  i chat  ? keys  r refresh  q quit";
@@ -59,13 +61,302 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
         KeyCode::Char('k') | KeyCode::Up => move_by(app, -1),
         KeyCode::Char('g') => move_to(app, false),
         KeyCode::Char('G') => move_to(app, true),
+        KeyCode::Char('J') => scroll_by(app, true, false),
+        KeyCode::Char('K') => scroll_by(app, false, false),
+        KeyCode::PageDown => scroll_by(app, true, true),
+        KeyCode::PageUp => scroll_by(app, false, true),
+        KeyCode::Enter => enter(app),
+        KeyCode::Esc => {
+            back(app);
+            None
+        }
+        KeyCode::Char('A') => {
+            app.begin_approval();
+            None
+        }
         _ => None,
     }
 }
 
+/// Enter: open the selected plan or planner run of Dispatch; on a plan
+/// detail ask for the transcript or preview of the selected line.
+fn enter(app: &mut App) -> Option<Effect> {
+    let top = app.stack.last()?;
+    let (screen, selected) = (top.screen.clone(), top.selected.clone());
+    match screen {
+        Screen::Dispatch => {
+            let dest = match selected? {
+                Item::Plan(id) => {
+                    let first = app.queue.plans.iter().find(|p| p.id == id);
+                    let first = first.and_then(|p| p.tasks.first()).map(|t| Item::Task {
+                        plan: id.clone(),
+                        key: t.key.clone(),
+                    });
+                    Dest {
+                        screen: Screen::Plan(id),
+                        selected: first,
+                        scroll: 0,
+                    }
+                }
+                Item::Planning(id) => Dest {
+                    screen: Screen::Planning(id),
+                    selected: None,
+                    scroll: 0,
+                },
+                _ => return None,
+            };
+            app.stack.push(dest);
+            None
+        }
+        Screen::Planning(_) => None,
+        Screen::Plan(_) => {
+            if app.detail.is_some() || app.selected_plan().is_none() {
+                return None;
+            }
+            let plan = app.approvable();
+            if selected.is_none() && plan.is_none() {
+                return None;
+            }
+            app.read_seq += 1;
+            app.reading = Some(Pending {
+                seq: app.read_seq,
+                screen,
+                plan,
+            });
+            Some(Effect::LoadDetail)
+        }
+    }
+}
+
+/// Esc: drop the loaded text, else cancel the read being waited for, else
+/// leave the screen. The screen uncovered is left as it was.
+fn back(app: &mut App) {
+    if app.detail.is_some() {
+        app.detail = None;
+        app.evidence_scroll = 0;
+    } else if app.reading.is_some() {
+        app.reading = None;
+    } else if app.stack.len() > 1 {
+        app.stack.pop();
+    }
+}
+
+/// Scroll the loaded text, else the text of a detail, by a line or a page.
+fn scroll_by(app: &mut App, down: bool, page: bool) -> Option<Effect> {
+    let by = if page {
+        app.body_height.get().max(1)
+    } else {
+        1
+    };
+    let width = app.body_width.get();
+    let step = |at: usize, len: usize| {
+        if down {
+            (at + by).min(len.saturating_sub(1))
+        } else {
+            at.saturating_sub(by)
+        }
+    };
+    if app.detail.is_some() {
+        let len = if width > 0 {
+            loaded_lines(app, width).len()
+        } else {
+            usize::MAX
+        };
+        app.evidence_scroll = step(app.evidence_scroll as usize, len).min(u16::MAX as usize) as u16;
+        return None;
+    }
+    let screen = app.stack.last()?.screen.clone();
+    if screen != Screen::Dispatch {
+        let len = if width > 0 {
+            screen_body(&app.queue, &screen, width, None).0.len()
+        } else {
+            usize::MAX
+        };
+        let dest = app.stack.last_mut()?;
+        dest.scroll = step(dest.scroll, len);
+    }
+    None
+}
+
+/// The selectable items of `screen`, in the order drawn.
+fn items_of(q: &Queue, screen: &Screen) -> Vec<Item> {
+    match screen {
+        Screen::Dispatch => dispatch::items(q),
+        Screen::Plan(id) => dispatch::detail_items(q, id),
+        Screen::Planning(_) => Vec::new(),
+    }
+}
+
+/// The body line of `item` on the screen on top.
+fn line_of(app: &App, item: &Item) -> Option<usize> {
+    let screen = &app.stack.last()?.screen;
+    match screen {
+        Screen::Dispatch => dispatch::line_of(&app.queue, item),
+        Screen::Plan(_) => {
+            let width = app.body_width.get();
+            let (_, at) = screen_body(&app.queue, screen, width, None);
+            at.into_iter().find(|(i, _)| i == item).map(|(_, l)| l)
+        }
+        Screen::Planning(_) => None,
+    }
+    .filter(|_| app.body_width.get() > 0)
+}
+
+/// The plan the screen on top is about, or the one that is selected on Dispatch.
+pub(super) fn selected_plan(app: &App) -> Option<&QueuedPlan> {
+    let d = app.stack.last()?;
+    let id = match (&d.screen, &d.selected) {
+        (Screen::Plan(id), _) => id,
+        (
+            Screen::Dispatch,
+            Some(Item::Plan(id) | Item::Task { plan: id, .. } | Item::Need { plan: id, .. }),
+        ) => id,
+        _ => return None,
+    };
+    app.queue.plans.iter().find(|p| &p.id == id)
+}
+
+/// The folder `hm peek` reads for the selected line of a plan detail.
+pub(super) fn peek_dir(app: &App) -> Option<PathBuf> {
+    let d = app.stack.last()?;
+    let Screen::Plan(id) = &d.screen else {
+        return None;
+    };
+    let q = &app.queue;
+    let p = q.plans.iter().find(|p| &p.id == id)?;
+    match d.selected.as_ref()? {
+        Item::Task { key, .. } => {
+            let t = p.tasks.iter().find(|t| &t.key == key)?;
+            t.run_dir.clone().or_else(|| p.review_dir.clone())
+        }
+        Item::Plan(_) => p.review_dir.clone(),
+        Item::Need { id, .. } => {
+            let n = q.needs_you.iter().find(|n| &n.id == id)?;
+            n.run_dir.clone().or_else(|| {
+                let key = n.key.as_ref()?;
+                p.tasks.iter().find(|t| &t.key == key)?.run_dir.clone()
+            })
+        }
+        Item::Planning(_) => None,
+    }
+    .map(PathBuf::from)
+}
+
+/// The screen on top as plain text, for Claude.
+pub(super) fn context(app: &App) -> String {
+    let q = &app.queue;
+    let Some(d) = app.stack.last() else {
+        return "Nothing is selected.".into();
+    };
+    let screen = match (&d.screen, &d.selected) {
+        (Screen::Dispatch, Some(Item::Planning(id))) => Screen::Planning(id.clone()),
+        (Screen::Dispatch, _) => match selected_plan(app) {
+            Some(p) => Screen::Plan(p.id.clone()),
+            None => return "Nothing is selected.".into(),
+        },
+        (screen, _) => screen.clone(),
+    };
+    let mut out = String::new();
+    for line in screen_body(q, &screen, 100, None).0 {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        out.push_str(text.trim_end());
+        out.push('\n');
+    }
+    out.chars().take(6000).collect()
+}
+
+/// The lines of the plan or planner run `screen` shows, and the line each
+/// selectable item starts on. The item `selected` is marked with `> `.
+fn screen_body(
+    q: &Queue,
+    screen: &Screen,
+    width: usize,
+    selected: Option<&Item>,
+) -> (Vec<Line<'static>>, Vec<(Item, usize)>) {
+    match screen {
+        Screen::Plan(id) => plan_body(q, id, width, selected),
+        Screen::Planning(id) => {
+            let mut out = Vec::new();
+            match q.planning.iter().find(|r| &r.id == id) {
+                Some(r) => view::planning_lines(&mut out, r, width),
+                None => out.push(gone(id)),
+            }
+            (out, Vec::new())
+        }
+        Screen::Dispatch => (Vec::new(), Vec::new()),
+    }
+}
+
+fn gone(id: &str) -> Line<'static> {
+    Line::raw(format!("{id} is no longer in the queue."))
+}
+
+/// A selectable line, led by `> ` when it is the selected one.
+fn led(mut line: Line<'static>, on: bool) -> Line<'static> {
+    line.spans
+        .insert(0, Span::raw(if on { "> " } else { "  " }));
+    line
+}
+
+fn plan_body(
+    q: &Queue,
+    id: &str,
+    width: usize,
+    selected: Option<&Item>,
+) -> (Vec<Line<'static>>, Vec<(Item, usize)>) {
+    let Some(p) = q.plans.iter().find(|p| p.id == id) else {
+        return (vec![gone(id)], Vec::new());
+    };
+    // The terminal's own palette: no 24-bit colour here.
+    let mut out = Vec::new();
+    let task_lines = view::plan_lines(&mut out, false, p, width);
+    // The blank line that opens a plan's lines is not wanted at the top.
+    out.remove(0);
+    let mut at: Vec<(Item, usize)> = p
+        .tasks
+        .iter()
+        .zip(task_lines)
+        .map(|(t, line)| {
+            let item = Item::Task {
+                plan: id.to_string(),
+                key: t.key.clone(),
+            };
+            (item, line - 1)
+        })
+        .collect();
+    if p.review_dir.is_some() {
+        out.push(Line::default());
+        at.push((Item::Plan(id.to_string()), out.len()));
+        out.push(Line::raw("plan review"));
+    }
+    for n in q.needs_you.iter().filter(|n| n.plan == id) {
+        out.push(Line::default());
+        let item = Item::Need {
+            plan: id.to_string(),
+            id: n.id.clone(),
+        };
+        at.push((item, out.len()));
+        view::need_lines(&mut out, n, width);
+    }
+    for (item, line) in &at {
+        out[*line] = led(std::mem::take(&mut out[*line]), selected == Some(item));
+    }
+    (out, at)
+}
+
+/// The text loaded for the screen on top, led by what it is.
+fn loaded_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some((what, text)) = &app.detail else {
+        return Vec::new();
+    };
+    let mut out = vec![Line::styled(what.clone(), dim())];
+    out.extend(view::wrap(text, width).into_iter().map(Line::raw));
+    out
+}
+
 /// Select `item` on the current screen and keep its line in view.
 fn select(app: &mut App, item: Option<Item>) {
-    let line = item.as_ref().and_then(|i| dispatch::line_of(&app.queue, i));
+    let line = item.as_ref().and_then(|i| line_of(app, i));
     let height = app.body_height.get();
     let Some(dest) = app.stack.last_mut() else {
         return;
@@ -88,7 +379,10 @@ fn visible(scroll: usize, line: usize, height: usize) -> usize {
 }
 
 fn move_by(app: &mut App, by: isize) -> Option<Effect> {
-    let items = dispatch::items(&app.queue);
+    if app.detail.is_some() {
+        return None;
+    }
+    let items = items_of(&app.queue, &app.stack.last()?.screen);
     let at = app
         .stack
         .last()
@@ -105,7 +399,10 @@ fn move_by(app: &mut App, by: isize) -> Option<Effect> {
 }
 
 fn move_to(app: &mut App, last: bool) -> Option<Effect> {
-    let mut items = dispatch::items(&app.queue);
+    if app.detail.is_some() {
+        return None;
+    }
+    let mut items = items_of(&app.queue, &app.stack.last()?.screen);
     let item = if last {
         items.pop()
     } else {
@@ -115,24 +412,42 @@ fn move_to(app: &mut App, last: bool) -> Option<Effect> {
     None
 }
 
-/// Called with the queue about to replace the current one: keep the selected
-/// item when it is still listed, else take the surviving item nearest to it
-/// in the old order, the later one on a tie, and say so. The scroll is only
-/// clamped to the last line.
+/// Called with the queue about to replace the current one: on every screen,
+/// keep the selected item when it is still listed, else take the surviving
+/// item nearest to it in the old order, the later one on a tie. Only the
+/// screen on top says so. The scroll of Dispatch is only clamped to the last
+/// line.
 pub(super) fn reselect(app: &mut App, queue: &Queue) {
-    let old = dispatch::items(&app.queue);
-    let new = dispatch::items(queue);
-    let lines = dispatch::line_count(queue);
-    let Some(dest) = app.stack.last_mut() else {
-        return;
-    };
-    dest.scroll = dest.scroll.min(lines.saturating_sub(1));
+    let top = app.stack.len().saturating_sub(1);
+    for (i, dest) in app.stack.iter_mut().enumerate() {
+        let notice = reselect_dest(dest, &app.queue, queue);
+        if i == top && notice.is_some() {
+            app.notice = notice;
+        }
+    }
+}
+
+fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue) -> Option<String> {
+    let screen = dest.screen.clone();
+    match &screen {
+        Screen::Dispatch => {
+            let lines = dispatch::line_count(newq);
+            dest.scroll = dest.scroll.min(lines.saturating_sub(1));
+        }
+        // A plan that has left the queue is said so in the body; its
+        // selection waits in case it comes back.
+        Screen::Plan(id) if !newq.plans.iter().any(|p| &p.id == id) => return None,
+        Screen::Plan(_) => {}
+        Screen::Planning(_) => return None,
+    }
+    let old = items_of(oldq, &screen);
+    let new = items_of(newq, &screen);
     let Some(sel) = dest.selected.clone() else {
         dest.selected = new.first().cloned();
-        return;
+        return None;
     };
     if new.contains(&sel) {
-        return;
+        return None;
     }
     let at = old.iter().position(|i| *i == sel);
     let near = at.and_then(|p| {
@@ -143,7 +458,11 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
         })
     });
     dest.selected = near.or_else(|| new.first().cloned());
-    app.notice = Some(format!("{} is no longer on Dispatch", sel.label()));
+    Some(match (&screen, &sel) {
+        (Screen::Plan(id), Item::Task { key, .. }) => format!("{key} of {id} is no longer listed"),
+        (Screen::Plan(id), _) => format!("an entry of {id} is no longer listed"),
+        _ => format!("{} is no longer on Dispatch", sel.label()),
+    })
 }
 
 fn mark_span(m: Mark) -> Span<'static> {
@@ -162,6 +481,7 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
     let width = body.width as usize;
     let height = body.height as usize;
     app.body_height.set(height);
+    app.body_width.set(width);
     let groups = dispatch::groups(&app.queue);
     let selected = app.stack.last().and_then(|d| d.selected.as_ref());
     let mut lines: Vec<(Line, bool)> = Vec::new();
@@ -185,18 +505,57 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
         }
     }
     // The stored scroll is the first line drawn; only keys move it.
-    let scroll = app
-        .stack
-        .last()
-        .map_or(0, |d| d.scroll)
-        .min(lines.len().saturating_sub(1));
-    for (i, (line, is_sel)) in lines.into_iter().skip(scroll).take(height).enumerate() {
+    let scroll = app.stack.last().map_or(0, |d| d.scroll);
+    render_lines(f, body, lines, scroll);
+}
+
+/// `lines` from the line `scroll` on, the one flagged in reverse video.
+fn render_lines(f: &mut Frame, body: Rect, lines: Vec<(Line, bool)>, scroll: usize) {
+    let scroll = scroll.min(lines.len().saturating_sub(1));
+    for (i, (line, is_sel)) in lines
+        .into_iter()
+        .skip(scroll)
+        .take(body.height as usize)
+        .enumerate()
+    {
         let mut p = Paragraph::new(line);
         if is_sel {
             p = p.style(Style::new().add_modifier(Modifier::REVERSED));
         }
         f.render_widget(p, Rect::new(body.x, body.y + i as u16, body.width, 1));
     }
+}
+
+/// The body of a plan or planner run: its lines, or the text loaded for it, or
+/// a word while the text is being read.
+fn draw_detail(f: &mut Frame, app: &App, body: Rect) {
+    let width = body.width as usize;
+    app.body_height.set(body.height as usize);
+    app.body_width.set(width);
+    let Some(dest) = app.stack.last() else {
+        return;
+    };
+    let reading = app
+        .reading
+        .as_ref()
+        .is_some_and(|p| p.screen == dest.screen);
+    let (lines, selected, scroll) = if reading {
+        (vec![Line::styled("reading…", dim())], None, 0)
+    } else if app.detail.is_some() {
+        (loaded_lines(app, width), None, app.evidence_scroll as usize)
+    } else {
+        let (lines, at) = screen_body(&app.queue, &dest.screen, width, dest.selected.as_ref());
+        let line = dest
+            .selected
+            .as_ref()
+            .and_then(|s| at.iter().find(|(i, _)| i == s))
+            .map(|(_, l)| *l);
+        (lines, line, dest.scroll)
+    };
+    let lines = (lines.into_iter().enumerate())
+        .map(|(i, l)| (l, Some(i) == selected))
+        .collect();
+    render_lines(f, body, lines, scroll);
 }
 
 fn plan_line(sel: &'static str, p: &PlanRow, width: usize) -> Line<'static> {
@@ -235,6 +594,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     // The body height of this draw; draw_dispatch sets it when there is a body.
     app.body_height.set(0);
+    app.body_width.set(0);
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -248,14 +608,25 @@ pub fn draw(f: &mut Frame, app: &App) {
     let w = (state.width() as u16).min(inner_w);
     let crumb_w = inner_w.saturating_sub(w + 2);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    // The cells of "BELAY", two spaces, "›" and "Dispatch", and one space more.
-    const FIXED: usize = 5 + 2 + 1 + 8 + 1;
-    let repo = truncate(&app.repo_name, (crumb_w as usize).saturating_sub(FIXED));
-    let crumbs = Line::from(vec![
+    // The plan or planner run a detail is of.
+    let here = app.stack.last().and_then(|d| match &d.screen {
+        Screen::Dispatch => None,
+        Screen::Plan(id) | Screen::Planning(id) => Some(id.as_str()),
+    });
+    // The cells of "BELAY", two spaces, "›" and "Dispatch", and one space more,
+    // and of " › " and the id of a detail.
+    let fixed = 5 + 2 + 1 + 8 + 1 + here.map_or(0, |id| 3 + Span::raw(id).width());
+    let repo = truncate(&app.repo_name, (crumb_w as usize).saturating_sub(fixed));
+    let mut crumbs = vec![
         Span::styled("BELAY", bold),
         Span::raw(format!(" {repo} › ")),
         Span::styled("Dispatch", bold),
-    ]);
+    ];
+    if let Some(id) = here {
+        crumbs.push(Span::raw(" › "));
+        crumbs.push(Span::styled(id.to_string(), bold));
+    }
+    let crumbs = Line::from(crumbs);
     f.render_widget(
         Paragraph::new(crumbs),
         Rect::new(area.x + pad, area.y, crumb_w, 1),
@@ -265,10 +636,21 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     // The last row: the shortcuts, cut at the right edge.
     if area.height >= 2 {
-        f.render_widget(
-            Paragraph::new(Span::styled(KEYS, dim())),
-            row(area.height - 1),
-        );
+        // The terminal's own palette: no 24-bit colour here.
+        let keys = match &app.mode {
+            Mode::Confirm { plan, typed, .. } => Line::from(vec![
+                Span::raw(format!("Type {plan} to approve: {typed}  ")),
+                view::person_key(false, "enter"),
+                Span::raw(" approve  esc back, nothing changes"),
+            ]),
+            _ if app.approvable().is_some() => Line::from(vec![
+                view::person_key(false, "A"),
+                Span::raw(" approve  "),
+                Span::styled(KEYS, dim()),
+            ]),
+            _ => Line::styled(KEYS, dim()),
+        };
+        f.render_widget(Paragraph::new(keys), row(area.height - 1));
     }
 
     let notice = app.notice.as_ref().or(app.queue_error.as_ref());
@@ -294,7 +676,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             Rect::new(body.x, body.y, body.width, 1),
         );
     } else if body_h > 0 {
-        draw_dispatch(f, app, body);
+        match app.stack.last().map(|d| &d.screen) {
+            Some(Screen::Plan(_) | Screen::Planning(_)) => draw_detail(f, app, body),
+            _ => draw_dispatch(f, app, body),
+        }
     }
     if app.help {
         draw_keys(f, body);

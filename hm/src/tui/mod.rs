@@ -112,9 +112,25 @@ pub struct Shown {
 }
 
 /// Where Belay shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
     Dispatch,
+    /// The detail of the plan with this id.
+    Plan(String),
+    /// The detail of the planner run with this id.
+    Planning(String),
+}
+
+/// A read of a transcript or plan preview that has been asked for and not yet
+/// answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The number of the request; only the newest is answered.
+    pub seq: u64,
+    /// The screen that asked.
+    pub screen: Screen,
+    /// The plan whose preview this is, when it is one.
+    pub plan: Option<String>,
 }
 
 /// One screen of the stack, with what is selected on it and how far it is
@@ -131,6 +147,12 @@ pub struct App {
     pub stack: Vec<Dest>,
     /// The height of the body at the last draw; 0 before the first.
     pub body_height: std::cell::Cell<usize>,
+    /// The width of the body at the last draw; 0 before the first.
+    pub body_width: std::cell::Cell<usize>,
+    /// The number of the last read asked for in Belay.
+    pub read_seq: u64,
+    /// The read Belay waits for, if any.
+    pub reading: Option<Pending>,
     pub repo_name: String,
     pub queue: Queue,
     pub queue_error: Option<String>,
@@ -173,6 +195,9 @@ impl App {
                 scroll: 0,
             }],
             body_height: std::cell::Cell::new(0),
+            body_width: std::cell::Cell::new(0),
+            read_seq: 0,
+            reading: None,
             repo_name: repo_name.into(),
             queue: Queue::default(),
             queue_error: None,
@@ -228,6 +253,9 @@ impl App {
 
     /// The plan the selected row belongs to.
     pub fn selected_plan(&self) -> Option<&QueuedPlan> {
+        if !self.classic {
+            return belay::selected_plan(self);
+        }
         let q = &self.queue;
         match self.selected_row()? {
             Row::Need(i) => {
@@ -242,12 +270,19 @@ impl App {
     /// The id of the plan that `hm plan approve` would be offered for, when
     /// the selected row is one.
     pub fn approvable(&self) -> Option<String> {
+        let on_plan = matches!(self.stack.last(), Some(d) if matches!(d.screen, Screen::Plan(_)));
+        if !self.classic && !on_plan {
+            return None;
+        }
         let plan = self.selected_plan()?;
         plan.actions.contains(&"approve").then(|| plan.id.clone())
     }
 
     /// The folder `hm peek` reads for the selected row, when it has one.
     pub fn peek_dir(&self) -> Option<PathBuf> {
+        if !self.classic {
+            return belay::peek_dir(self);
+        }
         let q = &self.queue;
         match self.selected_row()? {
             Row::Task(pi, ti) => q.plans.get(pi)?.tasks.get(ti)?.run_dir.clone(),
@@ -270,6 +305,10 @@ impl App {
     pub fn set_queue(&mut self, queue: Queue) {
         if !self.classic {
             belay::reselect(self, &queue);
+            self.queue = queue;
+            self.queue_error = None;
+            self.loaded = true;
+            return;
         }
         let before = self.selected_row().map(|r| self.row_id(&r));
         self.queue = queue;
@@ -341,6 +380,9 @@ impl App {
 
     /// The selected entry as plain text, for Claude.
     pub fn context(&self) -> String {
+        if !self.classic {
+            return belay::context(self);
+        }
         let Some(row) = self.selected_row() else {
             return "Nothing is selected.".into();
         };
@@ -380,7 +422,8 @@ impl App {
                 _ => None,
             };
         }
-        if !self.classic {
+        // Typing the plan id is the same in both layouts.
+        if !self.classic && !matches!(self.mode, Mode::Confirm { .. }) {
             return belay::on_key(self, key);
         }
         match &mut self.mode {
@@ -454,26 +497,55 @@ impl App {
             KeyCode::Enter => return Some(Effect::LoadDetail),
             KeyCode::Char('r') => return Some(Effect::Refresh),
             KeyCode::Esc if self.chat_busy => return Some(Effect::Interrupt),
-            KeyCode::Char('A') => match self.approvable() {
-                Some(plan) => match self.shown.clone().filter(|s| s.plan == plan) {
-                    Some(shown) => {
-                        self.mode = Mode::Confirm {
-                            plan,
-                            typed: String::new(),
-                            shown,
-                        }
-                    }
-                    None => {
-                        self.notice = Some(format!(
-                            "Read what approving {plan} approves first: press enter, then A."
-                        ))
-                    }
-                },
-                None => self.notice = Some("The selected entry has no plan to approve.".into()),
-            },
+            KeyCode::Char('A') => self.begin_approval(),
             _ => {}
         }
         None
+    }
+
+    /// A: ask for the plan id, if the person read what approving the plan
+    /// approves; else say what to do first.
+    fn begin_approval(&mut self) {
+        match self.approvable() {
+            Some(plan) => match self.shown.clone().filter(|s| s.plan == plan) {
+                Some(shown) => {
+                    self.mode = Mode::Confirm {
+                        plan,
+                        typed: String::new(),
+                        shown,
+                    }
+                }
+                None => {
+                    self.notice = Some(format!(
+                        "Read what approving {plan} approves first: press enter, then A."
+                    ))
+                }
+            },
+            None => self.notice = Some("The selected entry has no plan to approve.".into()),
+        }
+    }
+
+    /// The answer to a read Belay asked for. It is shown only if it is the
+    /// newest request and the screen that asked is still on top.
+    pub fn on_read(&mut self, seq: u64, result: Result<(String, String), String>) {
+        let on_top =
+            |app: &App, p: &Pending| app.stack.last().is_some_and(|d| d.screen == p.screen);
+        let Some(pending) = self.reading.take_if(|p| p.seq == seq) else {
+            return;
+        };
+        if !on_top(self, &pending) {
+            return;
+        }
+        match result {
+            Ok((what, text)) => {
+                self.shown = pending.plan.and_then(|id| shown_in(&text, id));
+                self.detail = Some((what, text));
+                self.evidence_scroll = 0;
+            }
+            Err(e) => {
+                self.notice = Some(format!("Could not be read: {}", crate::notes::one_line(&e)));
+            }
+        }
     }
 
     /// Apply one event of Claude's turn.
@@ -508,6 +580,8 @@ pub fn planning_state(r: &plan_run::Listed) -> &'static str {
 enum Msg {
     Queue(Result<Queue, String>),
     Chat(chat::ChatEvent),
+    /// The answer to the read with this number.
+    Read(u64, Result<(String, String), String>),
 }
 
 fn poll_queue(repo: PathBuf, run_root: Option<PathBuf>, tx: Sender<Msg>, wake: Receiver<()>) {
@@ -524,20 +598,39 @@ fn poll_queue(repo: PathBuf, run_root: Option<PathBuf>, tx: Sender<Msg>, wake: R
     }
 }
 
-/// The transcript or plan preview of the selected entry, with what it is.
-fn load_detail(app: &App, repo: &Path) -> Result<(String, String)> {
+/// What enter reads for the selected entry.
+enum Load {
+    Preview(String),
+    Transcript(PathBuf),
+    Nothing,
+}
+
+fn load_for(app: &App) -> Load {
     if let Some(id) = app.approvable() {
-        let preview = crate::approval::preview(repo, &id)?;
-        let text = serde_json::to_string_pretty(&preview)?;
-        return Ok((format!("what approving {id} approves"), text));
+        return Load::Preview(id);
     }
-    match app.peek_dir() {
-        Some(dir) => Ok(("transcript".into(), crate::peek::transcript(&dir)?)),
-        None => Ok((
+    app.peek_dir().map_or(Load::Nothing, Load::Transcript)
+}
+
+/// The transcript or plan preview asked for, with what it is.
+fn read_load(load: &Load, repo: &Path) -> Result<(String, String)> {
+    match load {
+        Load::Preview(id) => {
+            let preview = crate::approval::preview(repo, id)?;
+            let text = serde_json::to_string_pretty(&preview)?;
+            Ok((format!("what approving {id} approves"), text))
+        }
+        Load::Transcript(dir) => Ok(("transcript".into(), crate::peek::transcript(dir)?)),
+        Load::Nothing => Ok((
             "detail".into(),
             "Nothing more is recorded for this entry.".into(),
         )),
     }
+}
+
+/// The transcript or plan preview of the selected entry, with what it is.
+fn load_detail(app: &App, repo: &Path) -> Result<(String, String)> {
+    read_load(&load_for(app), repo)
 }
 
 fn shown_in(text: &str, id: String) -> Option<Shown> {
@@ -601,6 +694,7 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                 match msg {
                     Msg::Queue(Ok(q)) => app.set_queue(q),
                     Msg::Queue(Err(e)) => app.queue_error = Some(e),
+                    Msg::Read(seq, result) => app.on_read(seq, result),
                     Msg::Chat(ev) => {
                         if ev == chat::ChatEvent::Done {
                             turn = None;
@@ -649,6 +743,15 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                     if let Some(t) = &mut turn {
                         t.interrupt();
                     }
+                }
+                Some(Effect::LoadDetail) if !app.classic => {
+                    // Belay reads on a worker, so keys keep working meanwhile.
+                    let (seq, load, tx, repo) =
+                        (app.read_seq, load_for(&app), tx.clone(), repo.clone());
+                    std::thread::spawn(move || {
+                        let result = read_load(&load, &repo).map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Msg::Read(seq, result));
+                    });
                 }
                 Some(Effect::LoadDetail) => {
                     let detail = load_detail(&app, &repo)

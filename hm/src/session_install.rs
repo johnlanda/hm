@@ -17,9 +17,12 @@ use crate::proc;
 /// The oldest Claude Code whose hooks take `args` and `onFailure`.
 const MIN_VERSION: (u64, u64, u64) = (2, 1, 295);
 
-fn check_claude(path: Option<&OsStr>) -> Result<()> {
+pub fn check_claude(path: Option<&OsStr>, dir: Option<&Path>) -> Result<()> {
     let mut cmd = Command::new("claude");
     cmd.arg("--version");
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
     if let Some(path) = path {
         cmd.env("PATH", path);
     }
@@ -175,7 +178,7 @@ fn our_args(dir: &str) -> [Value; 2] {
 /// `path` replaces `PATH` when looking up `claude`. Returns the settings file.
 pub fn install(dir: &Path, exe: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
     let dir = canonical_dir(dir)?;
-    check_claude(path)?;
+    check_claude(path, None)?;
     let exe = fs::canonicalize(exe).with_context(|| format!("{}", exe.display()))?;
     let (Some(exe_s), Some(dir_s)) = (exe.to_str(), dir.to_str()) else {
         bail!("the executable and the folder must be valid UTF-8: the settings file holds text");

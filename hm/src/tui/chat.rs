@@ -9,8 +9,11 @@
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -38,12 +41,14 @@ pub struct Turn {
 
 impl Turn {
     pub fn interrupt(&mut self) {
+        crate::proc::kill_group(self.child.id());
         let _ = self.child.kill();
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        crate::proc::kill_group(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -177,16 +182,34 @@ pub fn start(
 ) -> Result<Turn> {
     let exe = std::fs::canonicalize(std::env::current_exe().context("finding this executable")?)
         .context("resolving this executable")?;
+    crate::session_install::check_claude(path, Some(repo))?;
     let mut cmd = command(repo, session, &exe, context);
     if let Some(path) = path {
         cmd.env("PATH", path);
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = cmd.spawn().context("starting claude")?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let (err_done, err_closed) = mpsc::channel();
+    let shared = Arc::clone(&err_buf);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+        let _ = err_done.send(());
+    });
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let text = text.to_owned();
     std::thread::spawn(move || {
@@ -206,9 +229,10 @@ pub fn start(
                 sink(ev);
             }
         }
+        let _ = err_closed.recv_timeout(Duration::from_secs(2));
         if !any {
-            let mut err = String::new();
-            let _ = stderr.read_to_string(&mut err);
+            let bytes = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let err = String::from_utf8_lossy(&bytes);
             let err = err.trim();
             if !err.is_empty() {
                 sink(ChatEvent::Error(one_line(crate::proc::tail(err, 400))));
@@ -316,6 +340,127 @@ mod tests {
         );
     }
 
+    /// A directory holding a fake `claude` that answers `--version` with
+    /// `version` and otherwise runs `turn`.
+    fn fake(name: &str, version: &str, turn: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hm-chat-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version} (Claude Code)'; exit 0; }}\n{turn}\n"
+        );
+        let script = dir.join("claude");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn pids_gone(file: &Path) -> bool {
+        let text = std::fs::read_to_string(file).unwrap();
+        let pids: Vec<u32> = text
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 2, "{text:?}");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            if pids.iter().all(|p| !crate::proc::is_running(*p)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    // PATH is the fake's directory only, so the utilities are absolute.
+    const SPAWNER: &str = "/bin/sleep 300 &\necho $$ $! > \"${0%/*}/pids\"\n\
+        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\n/bin/sleep 300";
+
+    fn spawner(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::sync::mpsc::Receiver<ChatEvent>,
+        Turn,
+    ) {
+        let dir = fake(name, "2.1.295", SPAWNER);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = move |ev| {
+            let _ = tx.send(ev);
+        };
+        let turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), sink).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ChatEvent::Session("s".into())
+        );
+        let text = std::fs::read_to_string(dir.join("pids")).unwrap();
+        for pid in text.split_whitespace() {
+            assert!(crate::proc::is_running(pid.parse().unwrap()), "{text:?}");
+        }
+        (dir, rx, turn)
+    }
+
+    #[test]
+    fn an_old_claude_starts_nothing() {
+        let dir = fake("old", "2.1.294", "echo ran > \"${0%/*}/marker\"");
+        let err = start(&dir, "hi", None, "", Some(dir.as_os_str()), |_| {})
+            .err()
+            .expect("an old claude is refused");
+        assert!(err.to_string().contains("2.1.295"), "{err}");
+        assert!(!dir.join("marker").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupting_kills_the_whole_group() {
+        let (dir, rx, mut turn) = spawner("int");
+        turn.interrupt();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ChatEvent::Done
+        );
+        drop(turn);
+        assert!(pids_gone(&dir.join("pids")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_a_turn_kills_the_whole_group() {
+        let (dir, _rx, turn) = spawner("drop");
+        drop(turn);
+        assert!(pids_gone(&dir.join("pids")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_stderr_pipe_does_not_stall_the_turn() {
+        let dir = fake(
+            "err",
+            "2.1.295",
+            "/usr/bin/head -c 262144 /dev/zero | /usr/bin/tr '\\0' x >&2 || exit 4\n\
+             /bin/echo written > \"${0%/*}/written\"\n\
+             echo '{\"type\":\"result\",\"session_id\":\"s\"}'",
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = move |ev| {
+            let _ = tx.send(ev);
+        };
+        let _turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), sink).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left).expect("Done within 10s") {
+                ChatEvent::Done => break,
+                ev => events.push(ev),
+            }
+        }
+        // The script got past its 256 KiB stderr write and printed its result.
+        assert!(dir.join("written").exists());
+        assert_eq!(events, vec![ChatEvent::Session("s".into())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_message_is_delivered_on_stdin() {
         use std::os::unix::fs::PermissionsExt;
@@ -324,7 +469,8 @@ mod tests {
         let script = dir.join("claude");
         // Exits before writing anything if the message is in argv; otherwise
         // keeps all of stdin, byte for byte.
-        let body = "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = '--help me' ] && exit 3; done\n\
+        let body = "#!/bin/sh\n[ \"$1\" = --version ] && { echo '2.1.295 (Claude Code)'; exit 0; }\n\
+                    for a in \"$@\"; do [ \"$a\" = '--help me' ] && exit 3; done\n\
                     /bin/cat > \"${0%/*}/in.txt\"\n\
                     echo '{\"type\":\"result\",\"session_id\":\"s1\"}'\n";
         std::fs::write(&script, body).unwrap();

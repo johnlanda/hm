@@ -540,6 +540,7 @@ fn stale_evidence() {
     );
     let r = recorded(plan_snapshot::read(&repo, &id, None).unwrap());
     assert_eq!(r.stale, Some(true));
+    assert_eq!(r.criteria.len(), 7);
     assert!(r.criteria.iter().all(|c| c.parts.len() == 1));
 }
 
@@ -551,6 +552,25 @@ fn merged_tasks_do_not_imply_acceptance() {
     all_states(&repo, &id, "merged");
     let s = plan_snapshot::read(&repo, &id, None).unwrap();
     assert_eq!(s.acceptance, AcceptanceView::NotRun);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_record_link_is_unreadable() {
+    let (_t, repo) = live_repo("snap-acc-dangling", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere.json"), dir.join("acceptance.json")).unwrap();
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert!(matches!(s.acceptance, AcceptanceView::DidNotRun { .. }));
+    assert_eq!(s.diagnostics.len(), 1);
+    assert!(matches!(
+        s.diagnostics[0],
+        Diagnostic::AcceptanceUnreadable { .. }
+    ));
+    assert_eq!(s.tasks.len(), 5);
+    assert!(s.tasks.iter().all(|t| t.live.is_some()));
 }
 
 #[test]

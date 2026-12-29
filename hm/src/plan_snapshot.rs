@@ -239,7 +239,16 @@ fn acceptance_view(
     criteria: Option<&[PlannedCriterion]>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> AcceptanceView {
-    match acceptance::look(dir).0 {
+    let (status, unrun) = acceptance::look(dir);
+    match status {
+        // A record or lock entry is there but cannot be read.
+        Status::None if !unrun => {
+            let reason = "the acceptance record cannot be read".to_string();
+            diagnostics.push(Diagnostic::AcceptanceUnreadable {
+                reason: reason.clone(),
+            });
+            AcceptanceView::DidNotRun { reason }
+        }
         Status::None => AcceptanceView::NotRun,
         Status::Running => AcceptanceView::Running,
         Status::DidNotRun(reason) => {

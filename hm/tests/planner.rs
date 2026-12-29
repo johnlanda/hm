@@ -77,6 +77,7 @@ impl Setup {
             commit: COMMIT,
             max_tasks: 8,
             requirements: None,
+            base: None,
             limit,
             events: None,
             usage: None,
@@ -95,6 +96,7 @@ impl Setup {
             commit: COMMIT,
             max_tasks: 8,
             requirements: None,
+            base: None,
             limit: Duration::from_secs(30),
             events: None,
             usage: Some(planner::PlannerUsage {
@@ -119,6 +121,7 @@ impl Setup {
             commit: COMMIT,
             max_tasks: 8,
             requirements: None,
+            base: None,
             limit: Duration::from_secs(30),
             events: Some(events),
             usage: None,
@@ -1051,6 +1054,86 @@ mod command {
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         let ids = v["planning"].as_array().unwrap().iter();
         ids.map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Push the checkout's HEAD (not main's tip) to the remote as `poc`.
+    fn push_poc(env: &Env) -> String {
+        git(&env.repo, &["push", "-q", "origin", "HEAD:refs/heads/poc"]);
+        git(&env.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn any_plan_runs(env: &Env) -> bool {
+        std::fs::read_dir(env.root.0.join("home/.hm-runs"))
+            .into_iter()
+            .flatten()
+            .any(|r| r.unwrap().path().join("plan-runs").exists())
+    }
+
+    #[test]
+    fn base_plans_at_that_branchs_tip_and_records_it() {
+        let env = Env::new("cmd-base", true, &[tasks(&[task("a", "")])]);
+        let poc = push_poc(&env);
+        assert_ne!(poc, env.tip);
+        let o = env.plan(&["--goal-text", "Goal.", "--base", "poc"]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        let yaml = std::fs::read_to_string(env.plans().join("p1/plan.yaml")).unwrap();
+        assert!(yaml.contains(&format!("planned_at: {poc}\n")), "{yaml}");
+        assert!(yaml.contains("base_branch: poc\n"), "{yaml}");
+    }
+
+    #[test]
+    fn without_base_the_plan_has_no_base_branch() {
+        let env = Env::new("cmd-nobase", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal."]);
+        assert!(o.status.success(), "{o:?} {}", err(&o));
+        let yaml = std::fs::read_to_string(env.plans().join("p1/plan.yaml")).unwrap();
+        assert!(!yaml.contains("base_branch"), "{yaml}");
+        assert!(!any_base_file(&env));
+    }
+
+    fn any_base_file(env: &Env) -> bool {
+        let root = run_root(env).join("plan-runs");
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .any(|r| r.unwrap().path().join("base").exists())
+    }
+
+    #[test]
+    fn a_base_absent_on_the_remote_is_refused_before_anything_runs() {
+        let env = Env::new("cmd-base-nope", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal.", "--base", "nope"]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("nope"), "{}", err(&o));
+        assert_eq!(env.calls(), 0);
+        assert!(!any_plan_runs(&env));
+        assert!(env.stored().is_empty());
+    }
+
+    #[test]
+    fn a_base_of_head_is_refused() {
+        let env = Env::new("cmd-base-head", true, &[tasks(&[task("a", "")])]);
+        let o = env.plan(&["--goal-text", "Goal.", "--base", "HEAD"]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(err(&o).contains("--base"), "{}", err(&o));
+        assert!(err(&o).contains("HEAD"), "{}", err(&o));
+        assert_eq!(env.calls(), 0);
+        assert!(!any_plan_runs(&env));
+    }
+
+    #[test]
+    fn a_detached_run_keeps_its_base_in_the_run_folder() {
+        let env = Env::new("cmd-base-detach", true, &[tasks(&[task("a", "")])]);
+        let poc = push_poc(&env);
+        let o = env.plan_detached(&["--goal-text", "Goal.", "--base", "poc"]);
+        assert_eq!(o.status.code(), Some(0), "{o:?} {}", err(&o));
+        let id = out(&o).trim().to_string();
+        let base = std::fs::read_to_string(run_root(&env).join("plan-runs").join(&id).join("base"));
+        assert_eq!(base.unwrap(), "poc");
+        wait_for_end(&env);
+        let yaml = std::fs::read_to_string(env.plans().join("p1/plan.yaml")).unwrap();
+        assert!(yaml.contains(&format!("planned_at: {poc}\n")), "{yaml}");
+        assert!(yaml.contains("base_branch: poc\n"), "{yaml}");
     }
 
     #[test]

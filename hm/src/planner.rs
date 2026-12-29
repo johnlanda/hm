@@ -37,6 +37,8 @@ pub enum Outcome {
 struct PlanFile<'a> {
     version: u32,
     planned_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_branch: Option<&'a str>,
     goal: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     criteria_from: Option<&'a str>,
@@ -115,6 +117,18 @@ pub fn answer(
     max_tasks: i64,
     requirements: Option<&[String]>,
 ) -> Outcome {
+    answer_for(text, backlog, commit, max_tasks, requirements, None)
+}
+
+/// `answer` for a plan whose base branch is `base`, recorded as `base_branch`.
+pub fn answer_for(
+    text: &str,
+    backlog: &[u32],
+    commit: &str,
+    max_tasks: i64,
+    requirements: Option<&[String]>,
+    base: Option<&str>,
+) -> Outcome {
     let value: Value = match serde_json::from_str::<Strict>(text) {
         Ok(v) => v.0,
         Err(e) => return reject(format!("the answer is not JSON: {e}")),
@@ -139,7 +153,7 @@ pub fn answer(
         obj.remove("criteria"),
         obj.remove("questions"),
     ) {
-        (Some(t), Some(c), None) => tasks(t, c, backlog, commit, max_tasks, requirements),
+        (Some(t), Some(c), None) => tasks(t, c, backlog, commit, max_tasks, requirements, base),
         (None, None, Some(q)) => questions(q),
         (Some(_), None, None) => {
             reject("the answer has tasks but no criteria; every planned goal needs criteria")
@@ -239,6 +253,7 @@ fn tasks(
     commit: &str,
     max_tasks: i64,
     requirements: Option<&[String]>,
+    base: Option<&str>,
 ) -> Outcome {
     let Value::Array(items) = &value else {
         return reject("tasks must be a list");
@@ -294,6 +309,7 @@ fn tasks(
     let file = PlanFile {
         version: 1,
         planned_at: commit,
+        base_branch: base,
         goal: "goal.md",
         criteria_from: requirements.map(|_| "goal"),
         criteria: &criteria,
@@ -477,6 +493,8 @@ pub struct Run<'a> {
     pub max_tasks: i64,
     /// The items of the goal's requirements section, if it has one.
     pub requirements: Option<&'a [String]>,
+    /// The base branch the plan records, if one was asked for.
+    pub base: Option<&'a str>,
     /// One limit for every call, counted from the first.
     pub limit: Duration,
     /// Where claude's events are appended as they arrive, if anywhere.
@@ -512,12 +530,13 @@ pub fn run(run: &Run) -> Result<Outcome> {
         }),
     };
     let turn = converse(&session, &answer_schema(run.requirements), |text| {
-        let outcome = answer(
+        let outcome = answer_for(
             text,
             run.backlog,
             run.commit,
             run.max_tasks,
             run.requirements,
+            run.base,
         );
         Ok(match outcome {
             Outcome::Rejected(r) => Turn::Rejected(r),
@@ -735,6 +754,7 @@ pub fn plan_goal(
     path: Option<&OsStr>,
     events: Option<&Path>,
     run_id: Option<&str>,
+    base: Option<&str>,
     on_stored: impl FnOnce(&str),
 ) -> Result<Planned> {
     let goal = crate::goal::read(goal_bytes).map_err(|e| anyhow!(e))?;
@@ -764,7 +784,7 @@ pub fn plan_goal(
         .publish
         .as_ref()
         .ok_or_else(|| anyhow!("the configuration has no `publish`; `hm plan --goal` needs it"))?;
-    let destination = crate::approval::resolve(repo, publish)?;
+    let destination = crate::approval::resolve_for(repo, publish, base)?;
     let commit = crate::git::fetch_destination(repo, &destination.push_url, &destination.branch)?;
     let writing = writing_tasks(repo, &commit)?;
     let run_root = crate::supervisor::default_run_root(repo)?;
@@ -786,6 +806,7 @@ pub fn plan_goal(
         commit: &commit,
         max_tasks: config.work.max_tasks,
         requirements: goal.requirements.as_deref(),
+        base,
         limit: Duration::from_secs(u64::try_from(config.plan.minutes).unwrap_or(1) * 60),
         events,
         usage: db.as_deref().map(|db| PlannerUsage {

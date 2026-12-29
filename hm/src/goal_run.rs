@@ -23,6 +23,7 @@ pub fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
     path: Option<&OsStr>,
+    base: Option<&str>,
 ) -> u8 {
     let finish_errors = RefCell::new(Vec::new());
     let finish = |ended: Ended| {
@@ -36,6 +37,7 @@ pub fn execute(
         path,
         Some(&run.events_path()),
         Some(run.id()),
+        base,
         |id| {
             let _ = writeln!(out, "{id}");
             let _ = out.flush();

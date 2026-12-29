@@ -322,7 +322,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hm-chat-stdin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
-        let body = "#!/bin/sh\nIFS= read -r line\nprintf '%s' \"$line\" > \"${0%/*}/in.txt\"\n\
+        // Exits before writing anything if the message is in argv; otherwise
+        // keeps all of stdin, byte for byte.
+        let body = "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = '--help me' ] && exit 3; done\n\
+                    /bin/cat > \"${0%/*}/in.txt\"\n\
                     echo '{\"type\":\"result\",\"session_id\":\"s1\"}'\n";
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

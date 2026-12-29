@@ -1041,6 +1041,31 @@ fn ctrl_x_interrupts_only_while_claude_is_busy() {
 }
 
 #[test]
+fn a_long_wide_draft_shows_its_end() {
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        press(&mut app, KeyCode::Char('i'));
+        type_in(&mut app, &"字".repeat(100));
+        type_in(&mut app, "END");
+        assert!(shows(&app, w, h, "END"), "{w}x{h}");
+    });
+}
+
+#[test]
+fn page_down_works_after_the_window_grows() {
+    let mut app = belay_app();
+    for i in 0..80 {
+        let line = hm::tui::ChatLine::Tool(format!("tool {i:02}"));
+        app.chat.push(line);
+    }
+    press(&mut app, KeyCode::Char('i'));
+    rows(&app, 80, 24);
+    app.chat_scroll = 500;
+    press(&mut app, KeyCode::PageDown);
+    assert!(app.chat_scroll <= 80);
+}
+
+#[test]
 fn page_up_and_page_down_scroll_the_chat() {
     at_sizes(|w, h| {
         let mut app = belay_app();

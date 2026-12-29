@@ -141,11 +141,12 @@ fn scroll_chat(app: &mut App, down: bool) {
     } else {
         usize::MAX
     };
-    let at = app.chat_scroll as usize;
+    // A bigger window can leave the offset above the new maximum.
+    let at = (app.chat_scroll as usize).min(max);
     let to = if down {
         at.saturating_sub(by)
     } else {
-        (at + by).min(max.max(at))
+        (at + by).min(max)
     };
     app.chat_scroll = to.min(u16::MAX as usize) as u16;
 }
@@ -167,8 +168,16 @@ fn draw_chat(f: &mut Frame, app: &App, body: Rect) {
     f.render_widget(Paragraph::new(lines).scroll((top, 0)), log);
     // The end of a draft longer than the line.
     let room = text_w.saturating_sub(3);
-    let skip = app.input.chars().count().saturating_sub(room);
-    let shown: String = app.input.chars().skip(skip).collect();
+    let mut used = 0;
+    let mut tail: Vec<char> = Vec::new();
+    for c in app.input.chars().rev() {
+        used += Span::raw(c.to_string()).width();
+        if used > room {
+            break;
+        }
+        tail.push(c);
+    }
+    let shown: String = tail.into_iter().rev().collect();
     let input = Line::from(vec![
         Span::raw(format!("> {shown}")),
         Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),

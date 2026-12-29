@@ -544,6 +544,78 @@ fn stale_evidence() {
     assert!(r.criteria.iter().all(|c| c.parts.len() == 1));
 }
 
+/// Every file and directory under `dir`: relative path, length, modification
+/// time and bytes (a link's target text for a link), sorted by path.
+type Entry = (String, u64, Option<std::time::SystemTime>, Vec<u8>);
+
+fn full_listing(dir: &Path) -> Vec<Entry> {
+    let mut all = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            let bytes = if meta.is_dir() {
+                stack.push(p.clone());
+                Vec::new()
+            } else if meta.file_type().is_symlink() {
+                std::fs::read_link(&p)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .into_bytes()
+            } else {
+                std::fs::read(&p).unwrap()
+            };
+            let rel = p.strip_prefix(dir).unwrap().display().to_string();
+            all.push((rel, meta.len(), meta.modified().ok(), bytes));
+        }
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+#[test]
+fn read_leaves_repository_unchanged() {
+    let (_t, repo) = live_repo("snap-readonly", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    approval::approve(&repo, &id).unwrap();
+    all_states(&repo, &id, "merged");
+    approval::open(&repo)
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (plan_id, key, state) VALUES (?1, 'gone', 'cancelled')",
+            [&id],
+        )
+        .unwrap();
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    let rev = plan_snapshot::read(&repo, &id, None).unwrap().revision;
+    acceptance::write_record(&dir, &record(&id, Some(rev), all_parts(&[]))).unwrap();
+    // Every connection above was a temporary, closed before this listing.
+    let before = full_listing(&repo);
+    assert!(before.iter().any(|e| e.0.ends_with("work.db")));
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert_eq!(s.orphans.len(), 1);
+    assert!(matches!(s.acceptance, AcceptanceView::Recorded(_)));
+    let after = full_listing(&repo);
+    assert!(before == after, "the repository changed during the read");
+}
+
+#[test]
+fn read_without_work_db_creates_nothing() {
+    let (_t, repo) = live_repo("snap-nodb", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    let db = approval::db_path(&repo).unwrap();
+    let name = |s: &str| PathBuf::from(format!("{}{s}", db.display()));
+    assert!(!db.exists());
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert_eq!(s.tasks.len(), 5);
+    assert!(!db.exists());
+    assert!(!name("-wal").exists());
+    assert!(!name("-shm").exists());
+}
+
 #[test]
 fn merged_tasks_do_not_imply_acceptance() {
     let (_t, repo) = live_repo("snap-acc-none", true);

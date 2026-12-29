@@ -143,6 +143,8 @@ pub struct QueuedPlan {
     pub actions: Vec<&'static str>,
     /// The first line of the plan's `goal.md`; `None` when it cannot be read.
     pub goal_first_line: Option<String>,
+    /// The loaded plan's `base_branch`; `None` when it has none or does not load.
+    pub base_branch: Option<String>,
     /// The groups of pull requests ready to merge; none for a plan that does
     /// not load or is finished.
     pub ready: Vec<crate::ready::ReadyGroup>,
@@ -1783,7 +1785,9 @@ fn plans(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound
                 )
         };
+        let base_branch = loaded.as_ref().ok().and_then(|p| p.base_branch.clone());
         out.push(QueuedPlan {
+            base_branch,
             acceptance,
             finish,
             unrun,
@@ -1864,7 +1868,8 @@ pub fn to_json(q: &Queue) -> Value {
             v
         }).collect::<Vec<_>>(),
         "planning": q.planning.iter().map(planning_json).collect::<Vec<_>>(),
-        "plans": q.plans.iter().map(|p| json!({
+        "plans": q.plans.iter().map(|p| {
+            let mut v = json!({
             "id": p.id,
             "actions": p.actions,
             "approval": p.approval.name(),
@@ -1893,7 +1898,12 @@ pub fn to_json(q: &Queue) -> Value {
                 "unrun": p.unrun,
                 "checking": p.checking,
             })),
-        })).collect::<Vec<_>>(),
+            });
+            if let Some(b) = &p.base_branch {
+                v["base_branch"] = json!(b);
+            }
+            v
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -2097,10 +2107,14 @@ pub fn to_text(q: &Queue) -> String {
             Approval::Changed => "CHANGED since it was approved: it will not run",
             Approval::Withdrawn => "withdrawn",
         };
+        let on = p
+            .base_branch
+            .as_ref()
+            .map_or(String::new(), |b| format!("  on {b}"));
         // A plan that does not load says why, and nothing about approval.
         match &p.load_error {
             _ if p.approval == Approval::Withdrawn => {
-                out.push_str(&format!("{}  withdrawn\n", p.id))
+                out.push_str(&format!("{}  withdrawn{on}\n", p.id))
             }
             Some(e) => out.push_str(&format!(
                 "{}  {}the plan does not load: {}{}\n",
@@ -2126,7 +2140,10 @@ pub fn to_text(q: &Queue) -> String {
                     format!("  review {n} of {limit}")
                 });
                 let acceptance = acceptance_part(p);
-                out.push_str(&format!("{}  {fact}{review}{reviews}{acceptance}\n", p.id))
+                out.push_str(&format!(
+                    "{}  {fact}{review}{reviews}{acceptance}{on}\n",
+                    p.id
+                ))
             }
         }
         for t in &p.tasks {

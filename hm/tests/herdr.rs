@@ -324,6 +324,21 @@ fn panel_shows_the_review_count_of_a_plan() {
 }
 
 #[test]
+fn panel_shows_the_base_branch_of_a_plan_after_its_id() {
+    let start = MAIN_JS.find("  planBlock(t, plan) {").expect("planBlock");
+    let end = MAIN_JS[start..].find("\n  }\n").expect("end of planBlock") + start;
+    let block = &MAIN_JS[start..end];
+    assert!(block.contains("const onBase = typeof plan.base_branch === \"string\";"));
+    // Both the head row and the finished row show it, right after the id.
+    let shown = "el.child(div().text_size(12).text_color(t.dim).child(`on ${plan.base_branch}`))";
+    let finished = "el.child(div().child(`on ${plan.base_branch}`))";
+    let head = block.find(shown).expect("head row");
+    assert!(block.find("child(plan.id))").unwrap() < head);
+    let row = block.find(finished).expect("finished row");
+    assert!(block.find(".child(div().child(plan.id))").unwrap() < row);
+}
+
+#[test]
 fn panel_looks_at_the_queue_after_cancel_and_pr() {
     assert!(
         MAIN_JS.contains(

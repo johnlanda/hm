@@ -46,8 +46,12 @@ USAGE
       ~/.config/herdr-app/mods), then run `herdr-app check` on it. Refuses to
       replace a different panel unless --force is given.
 
-  hm plan --goal <file> [--repo <path>] [--wait]
-  hm plan --goal-text <text> [--repo <path>] [--wait]
+  hm plan --goal <file> [--base <branch>] [--repo <path>] [--wait]
+  hm plan --goal-text <text> [--base <branch>] [--repo <path>] [--wait]
+      With --base the planner reads the fetched tip of that branch of the
+      publish remote instead of the publish branch, and the stored plan
+      records it as base_branch. A branch that cannot be fetched is refused
+      before anything is started.
       The run is detached by default: the command starts it, prints the run
       id at once and exits 0. The outcome is recorded under plan-runs/ in
       the run root. With --wait the command waits and behaves as follows:
@@ -519,8 +523,10 @@ fn real_main() -> Result<ExitCode> {
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         let run_root = hm::supervisor::default_run_root(&repo)?;
         let run = hm::plan_run::begin(&run_root, &id)?;
-        let goal_path = run_root.join("plan-runs").join(&id).join("goal.md");
+        let run_dir = run_root.join("plan-runs").join(&id);
+        let goal_path = run_dir.join("goal.md");
         let bytes = fs::read(&goal_path).with_context(|| format!("cannot read {goal_path:?}"))?;
+        let base = hm::plan_run::read_base(&run_dir)?;
         let code = hm::goal_run::execute(
             &repo,
             &run,
@@ -528,6 +534,7 @@ fn real_main() -> Result<ExitCode> {
             &mut std::io::stdout(),
             &mut std::io::stderr(),
             None,
+            base.as_deref(),
         );
         return Ok(ExitCode::from(code));
     }
@@ -536,13 +543,13 @@ fn real_main() -> Result<ExitCode> {
             .peek()
             .is_some_and(|a| a.to_string_lossy().starts_with("--"))
     {
-        const GOAL_USAGE: &str = "usage: hm plan --goal <file> [--repo <path>] [--wait] or \
-             hm plan --goal-text <text> [--repo <path>] [--wait]";
+        const GOAL_USAGE: &str = "usage: hm plan --goal <file> [--base <branch>] [--repo <path>] [--wait] or \
+             hm plan --goal-text <text> [--base <branch>] [--repo <path>] [--wait]";
         let (opts, raw) = parse_os_options(args)?;
         require_utf8(&raw, &["repo", "goal"])?;
         if let Some(name) = opts
             .keys()
-            .find(|n| !matches!(n.as_str(), "goal" | "goal-text" | "repo" | "wait"))
+            .find(|n| !matches!(n.as_str(), "goal" | "goal-text" | "repo" | "wait" | "base"))
         {
             bail!("--{name} is not an option of `hm plan`; {GOAL_USAGE}");
         }
@@ -554,7 +561,23 @@ fn real_main() -> Result<ExitCode> {
         };
         hm::goal::read(&bytes).map_err(|e| anyhow!(e))?;
         let run_root = hm::supervisor::default_run_root(&repo)?;
-        let id = hm::plan_run::create(&run_root, &bytes)?;
+        let base = raw.get("base").and_then(|b| b.to_str());
+        if let Some(b) = base {
+            let check = || -> Result<()> {
+                hm::config::check_branch("--base", b)?;
+                let config = hm::config::load(&repo)?.ok_or_else(|| anyhow!("no configuration"))?;
+                let publish = config.publish.as_ref().ok_or_else(|| {
+                    anyhow!("the configuration has no `publish`; `hm plan --goal` needs it")
+                })?;
+                let d = hm::approval::resolve_for(&repo, publish, Some(b))?;
+                hm::git::fetch_destination(&repo, &d.push_url, &d.branch)?;
+                Ok(())
+            };
+            if let Err(e) = check() {
+                bail!("--base <branch>: {e:#}");
+            }
+        }
+        let id = hm::plan_run::create_with_base(&run_root, &bytes, base)?;
         if !opts.contains_key("wait") {
             return detach_plan_run(&repo, &run_root, &id);
         }
@@ -567,7 +590,7 @@ fn real_main() -> Result<ExitCode> {
         };
         let mut out = Tee(std::io::stdout(), log()?);
         let mut err = Tee(std::io::stderr(), log()?);
-        let code = hm::goal_run::execute(&repo, &run, &bytes, &mut out, &mut err, None);
+        let code = hm::goal_run::execute(&repo, &run, &bytes, &mut out, &mut err, None, base);
         return Ok(ExitCode::from(code));
     }
     if command == "plan" {

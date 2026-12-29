@@ -70,17 +70,34 @@ fn run_dir(run_root: &Path, id: &str) -> Result<PathBuf> {
 }
 
 pub fn create(run_root: &Path, goal: &[u8]) -> Result<String> {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    create_at(run_root, goal, secs)
+    create_with_base(run_root, goal, None)
 }
 
-fn create_at(run_root: &Path, goal: &[u8], secs: u64) -> Result<String> {
+/// `create`, also recording the base branch in a file `base` when given.
+pub fn create_with_base(run_root: &Path, goal: &[u8], base: Option<&str>) -> Result<String> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    create_at(run_root, goal, base, secs)
+}
+
+/// The base branch recorded in the run folder `dir`, if any.
+pub fn read_base(dir: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(dir.join("base")) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("cannot read base"),
+    }
+}
+
+fn create_at(run_root: &Path, goal: &[u8], base: Option<&str>, secs: u64) -> Result<String> {
     let id = format!("run-{secs}-{}", std::process::id());
     let runs = runs_dir(run_root);
     fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
     let dir = runs.join(&id);
     fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     fs::write(dir.join("goal.md"), goal).context("cannot write goal.md")?;
+    if let Some(b) = base {
+        fs::write(dir.join("base"), b).context("cannot write base")?;
+    }
     File::create_new(dir.join("log")).context("cannot create the log")?;
     Ok(id)
 }
@@ -374,8 +391,8 @@ mod tests {
     #[test]
     fn create_twice_in_a_second_is_refused() {
         let r = root("twice");
-        create_at(&r, b"a", 100).unwrap();
-        assert!(create_at(&r, b"b", 100).is_err());
+        create_at(&r, b"a", None, 100).unwrap();
+        assert!(create_at(&r, b"b", None, 100).is_err());
     }
 
     #[test]

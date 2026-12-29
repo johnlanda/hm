@@ -110,7 +110,14 @@ pub fn parse_line(line: &str) -> Vec<ChatEvent> {
         Some("assistant") => items().filter_map(assistant_item).collect(),
         Some("user") => items()
             .filter(|i| i["type"] == "tool_result" && i["is_error"] == true)
-            .map(|i| ChatEvent::Refused(one_line(&result_text(&i["content"]))))
+            .map(|i| {
+                let text = result_text(&i["content"]);
+                if text.contains("Blocked by the pipeline: ") {
+                    ChatEvent::Refused(one_line(&text))
+                } else {
+                    ChatEvent::Error(one_line(&text))
+                }
+            })
             .collect(),
         Some("result") => {
             let mut out: Vec<ChatEvent> = session(&ev).into_iter().collect();
@@ -227,13 +234,27 @@ mod tests {
     fn a_refused_tool_call_carries_its_reason() {
         let line = json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "is_error": true,
-             "content": [{"type": "text", "text": "hm plan approve is for a person"}]},
+             "content": [{"type": "text", "text": "Blocked by the pipeline: hm plan approve is for a person"}]},
             {"type": "tool_result", "content": "fine"},
         ]}})
         .to_string();
         assert_eq!(
             parse_line(&line),
-            vec![ChatEvent::Refused("hm plan approve is for a person".into())]
+            vec![ChatEvent::Refused(
+                "Blocked by the pipeline: hm plan approve is for a person".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_failing_tool_call_is_an_error_not_a_refusal() {
+        let line = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "is_error": true, "content": "exit code 1: no such file"},
+        ]}})
+        .to_string();
+        assert_eq!(
+            parse_line(&line),
+            vec![ChatEvent::Error("exit code 1: no such file".into())]
         );
     }
 

@@ -723,6 +723,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mode = match app.mode {
         Mode::Normal => " NORMAL ",
         Mode::Write => " WRITE ",
+        Mode::Find => " FIND ",
         Mode::Confirm { .. } => " CONFIRM ",
     };
     let mut spans = vec![
@@ -748,6 +749,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         Mode::Write => {
             spans.extend(view_key("enter", "send"));
             spans.extend(view_key("esc", "back to normal"));
+        }
+        // Only Belay enters it; the classic layout never shows it.
+        Mode::Find => {
+            spans.extend(view_key("enter", "keep"));
+            spans.extend(view_key("esc", "clear"));
         }
         Mode::Confirm { .. } => {
             spans.push(person_key(app.true_color, "enter"));

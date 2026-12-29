@@ -38,6 +38,8 @@ const FINISHED: &str = "SELECT plan_id FROM tasks GROUP BY plan_id \
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finish {
     pub kind: String,
+    /// When the finish was recorded (`finishes.at`).
+    pub at: Option<i64>,
     pub claimed_at: Option<i64>,
     pub started_at: Option<i64>,
 }
@@ -162,13 +164,14 @@ pub fn read(conn: &Connection, plan_id: &str) -> Result<Option<Finish>> {
     }
     Ok(conn
         .query_row(
-            "SELECT kind, claimed_at, started_at FROM finishes WHERE plan_id = ?1",
+            "SELECT kind, claimed_at, started_at, at FROM finishes WHERE plan_id = ?1",
             [plan_id],
             |r| {
                 Ok(Finish {
                     kind: r.get(0)?,
                     claimed_at: r.get(1)?,
                     started_at: r.get(2)?,
+                    at: r.get(3)?,
                 })
             },
         )

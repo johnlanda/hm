@@ -8,6 +8,7 @@
 pub mod belay;
 pub mod chat;
 pub mod dispatch;
+pub mod history;
 pub mod launch;
 pub mod view;
 
@@ -28,6 +29,8 @@ pub enum Mode {
     Normal,
     /// Keys go to the chat input.
     Write,
+    /// Keys go to the find text of the tab: Belay only.
+    Find,
     /// Typing the plan id approves that plan; every other key is off.
     Confirm {
         plan: String,
@@ -115,6 +118,8 @@ pub struct Shown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
     Dispatch,
+    /// The finished plans.
+    History,
     /// The detail of the plan with this id.
     Plan(String),
     /// The detail of the planner run with this id.
@@ -143,8 +148,19 @@ pub struct Dest {
 }
 
 pub struct App {
-    /// The screens of Belay; Dispatch is at the bottom.
+    /// The screens of Belay; a tab, Dispatch or History, is at the bottom.
     pub stack: Vec<Dest>,
+    /// The other tab as it was left, with its selection and scroll.
+    pub parked: Option<Dest>,
+    /// The find text of Dispatch and of History.
+    pub find_dispatch: String,
+    pub find_history: String,
+    /// The planned paths of finished plans, by plan id, as far as loaded.
+    pub paths: std::collections::HashMap<String, Vec<String>>,
+    /// Whether the thread that loads planned paths is running.
+    pub paths_loading: bool,
+    /// History was shown since the paths were last asked for.
+    paths_wanted: bool,
     /// The height of the body at the last draw; 0 before the first.
     pub body_height: std::cell::Cell<usize>,
     /// The width of the body at the last draw; 0 before the first.
@@ -194,6 +210,12 @@ impl App {
                 selected: None,
                 scroll: 0,
             }],
+            parked: None,
+            find_dispatch: String::new(),
+            find_history: String::new(),
+            paths: Default::default(),
+            paths_loading: false,
+            paths_wanted: false,
             body_height: std::cell::Cell::new(0),
             body_width: std::cell::Cell::new(0),
             read_seq: 0,
@@ -461,8 +483,32 @@ impl App {
                 }
                 None
             }
+            // Only Belay enters it.
+            Mode::Find => None,
             Mode::Normal => self.on_normal_key(key.code),
         }
+    }
+
+    /// The ids of finished plans whose paths `run` should load now, when
+    /// History was shown since the last ask and no load is running; marks the
+    /// load as running.
+    pub fn take_paths_request(&mut self) -> Vec<String> {
+        if !self.loaded || self.paths_loading || !std::mem::take(&mut self.paths_wanted) {
+            return Vec::new();
+        }
+        let ids = history::unloaded(&self.queue, &self.paths);
+        self.paths_loading = !ids.is_empty();
+        ids
+    }
+
+    /// The paths of plan `id` were read.
+    pub fn on_paths(&mut self, id: String, paths: Vec<String>) {
+        self.paths.insert(id, paths);
+    }
+
+    /// The thread that loads paths has ended.
+    pub fn on_paths_done(&mut self) {
+        self.paths_loading = false;
     }
 
     fn on_normal_key(&mut self, code: KeyCode) -> Option<Effect> {
@@ -582,6 +628,23 @@ enum Msg {
     Chat(chat::ChatEvent),
     /// The answer to the read with this number.
     Read(u64, Result<(String, String), String>),
+    /// The planned paths of a finished plan.
+    Paths(String, Vec<String>),
+    /// The thread that loads planned paths has read every plan it was given.
+    PathsDone,
+}
+
+/// Read the planned paths of each plan one after another. A read that fails
+/// sends nothing, so the plan is tried again when History is next shown.
+fn load_paths(repo: PathBuf, run_root: Option<PathBuf>, ids: Vec<String>, tx: Sender<Msg>) {
+    for id in ids {
+        if let Ok(s) = crate::plan_snapshot::read(&repo, &id, run_root.as_deref())
+            && tx.send(Msg::Paths(id, history::planned_paths(&s))).is_err()
+        {
+            return;
+        }
+    }
+    let _ = tx.send(Msg::PathsDone);
 }
 
 fn poll_queue(repo: PathBuf, run_root: Option<PathBuf>, tx: Sender<Msg>, wake: Receiver<()>) {
@@ -700,6 +763,8 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                     Msg::Queue(Ok(q)) => app.set_queue(q),
                     Msg::Queue(Err(e)) => app.queue_error = Some(e),
                     Msg::Read(seq, result) => app.on_read(seq, result),
+                    Msg::Paths(id, paths) => app.on_paths(id, paths),
+                    Msg::PathsDone => app.on_paths_done(),
                     Msg::Chat(ev) => {
                         if ev == chat::ChatEvent::Done {
                             turn = None;
@@ -707,6 +772,13 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                         app.on_chat(ev)
                     }
                 }
+            }
+            // One thread at a time reads the paths History can find by.
+            let ids = app.take_paths_request();
+            if !ids.is_empty() {
+                let (repo, run_root, tx) =
+                    (repo.clone(), run_root.map(Path::to_path_buf), tx.clone());
+                std::thread::spawn(move || load_paths(repo, run_root, ids, tx));
             }
             // The launch screen is redrawn often enough to move smoothly.
             let wait = if app.launch.is_some() { 33 } else { 100 };

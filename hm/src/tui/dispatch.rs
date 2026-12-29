@@ -88,7 +88,7 @@ impl DispatchRow {
 
 /// One line of text: runs of white space become one space. A `…` in it stays
 /// until the text has to be cut; `truncate` then replaces it.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -147,9 +147,23 @@ fn plan_row(q: &Queue, p: &QueuedPlan) -> (Group, PlanRow) {
     (group, row)
 }
 
-/// The groups of Dispatch in the order they are drawn. The first three are
-/// always there; `Planning` only when there are planner runs.
-pub fn groups(q: &Queue) -> Vec<(Group, Vec<DispatchRow>)> {
+/// Whether `text` is in `hay`, ignoring case. An empty `text` is in all.
+pub(super) fn has(hay: &str, text: &str) -> bool {
+    text.is_empty() || hay.to_lowercase().contains(&text.to_lowercase())
+}
+
+/// Whether plan `p` matches the find text: its id, the first line of its
+/// goal or one of its task keys holds the text.
+pub(super) fn plan_matches(p: &QueuedPlan, find: &str) -> bool {
+    has(&p.id, find)
+        || p.goal_first_line.as_deref().is_some_and(|g| has(g, find))
+        || p.tasks.iter().any(|t| has(&t.key, find))
+}
+
+/// The groups of Dispatch in the order they are drawn, with the rows that
+/// match `find`. The first three are always there; `Planning` only when there
+/// are planner runs that match.
+pub fn groups(q: &Queue, find: &str) -> Vec<(Group, Vec<DispatchRow>)> {
     let mut needs: Vec<(usize, DispatchRow)> = Vec::new();
     let mut progress = Vec::new();
     let mut waiting = Vec::new();
@@ -158,7 +172,7 @@ pub fn groups(q: &Queue) -> Vec<(Group, Vec<DispatchRow>)> {
             || q.needs_you
                 .iter()
                 .any(|n| n.plan == p.id && GATE_NEEDS.contains(&n.kind));
-        if !shown {
+        if !shown || !plan_matches(p, find) {
             continue;
         }
         let (group, row) = plan_row(q, p);
@@ -179,19 +193,21 @@ pub fn groups(q: &Queue) -> Vec<(Group, Vec<DispatchRow>)> {
         (Group::Waiting, waiting),
     ];
     if !q.planning.is_empty() {
-        let runs = q.planning.iter().map(|r| DispatchRow::Planning {
-            id: r.id.clone(),
-            state: planning_state(r),
-            goal: clean(&r.goal_first_line),
-        });
+        let runs = (q.planning.iter())
+            .filter(|r| has(&r.id, find) || has(&r.goal_first_line, find))
+            .map(|r| DispatchRow::Planning {
+                id: r.id.clone(),
+                state: planning_state(r),
+                goal: clean(&r.goal_first_line),
+            });
         out.push((Group::Planning, runs.collect()));
     }
     out
 }
 
 /// Every selectable item, in the order drawn.
-pub fn items(q: &Queue) -> Vec<Item> {
-    groups(q)
+pub fn items(q: &Queue, find: &str) -> Vec<Item> {
+    groups(q, find)
         .iter()
         .flat_map(|(_, rows)| rows.iter().map(DispatchRow::item))
         .collect()
@@ -220,9 +236,9 @@ pub fn detail_items(q: &Queue, id: &str) -> Vec<Item> {
 }
 
 /// The body line of `item`, counting one heading line a group.
-pub fn line_of(q: &Queue, item: &Item) -> Option<usize> {
+pub fn line_of(q: &Queue, find: &str, item: &Item) -> Option<usize> {
     let mut line = 0;
-    for (_, rows) in groups(q) {
+    for (_, rows) in groups(q, find) {
         line += 1;
         for r in rows {
             if &r.item() == item {
@@ -235,8 +251,8 @@ pub fn line_of(q: &Queue, item: &Item) -> Option<usize> {
 }
 
 /// The number of body lines.
-pub fn line_count(q: &Queue) -> usize {
-    groups(q).iter().map(|(_, rows)| 1 + rows.len()).sum()
+pub fn line_count(q: &Queue, find: &str) -> usize {
+    groups(q, find).iter().map(|(_, rows)| 1 + rows.len()).sum()
 }
 
 /// A plan row fitted to a body: what is drawn of it.

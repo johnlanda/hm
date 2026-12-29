@@ -86,13 +86,10 @@ impl DispatchRow {
     }
 }
 
-/// One line of text: runs of white space become one space, and `…` is
-/// replaced so that a row's own cut is its only one.
+/// One line of text: runs of white space become one space. A `…` in it stays
+/// until the text has to be cut; `truncate` then replaces it.
 fn clean(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('…', ".")
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn mark(state: &str) -> Mark {

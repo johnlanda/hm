@@ -233,6 +233,8 @@ fn state(app: &App) -> Span<'static> {
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
+    // The body height of this draw; draw_dispatch sets it when there is a body.
+    app.body_height.set(0);
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -299,11 +301,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
-/// `text` cut to at most `max` terminal cells, ending in `…` when cut.
+/// `text` cut to at most `max` terminal cells, ending in `…` when cut. A `…`
+/// already in a text that is cut becomes `.`, so the cut is the only one.
 pub(super) fn truncate(text: &str, max: usize) -> String {
     if Span::raw(text).width() <= max {
         return text.to_string();
     }
+    let text = text.replace('…', ".");
+    let text = text.as_str();
     let mut out = String::new();
     for c in text.chars() {
         out.push(c);

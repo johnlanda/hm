@@ -69,13 +69,12 @@ fn belay_draws_none_of_the_classic_panes() {
 
 #[test]
 fn the_body_says_so_until_the_queue_is_read() {
-    let all = rows(&App::new("r"), 80, 24).join("\n");
-    assert!(all.contains("Reading the queue"));
-    assert!(
-        !rows(&belay_app(), 80, 24)
-            .join("\n")
-            .contains("Reading the queue")
-    );
+    at_sizes(|w, h| {
+        let all = rows(&App::new("r"), w, h).join("\n");
+        assert!(all.contains("Reading the queue"), "{w}x{h}");
+        let read = rows(&belay_app(), w, h).join("\n");
+        assert!(!read.contains("Reading the queue"), "{w}x{h}");
+    });
 }
 
 #[test]
@@ -91,9 +90,17 @@ fn a_notice_takes_the_row_above_the_shortcuts() {
 
 #[test]
 fn the_shortcut_row_is_cut_at_the_right_edge() {
-    let rows = rows(&belay_app(), 40, 10);
-    assert_eq!(rows[9].chars().count(), 40);
-    assert!(!rows[9].contains("q quit"));
+    let narrow = rows(&belay_app(), 40, 10);
+    assert_eq!(narrow[9].chars().count(), 40);
+    assert!(!narrow[9].contains("q quit"));
+    at_sizes(|w, h| {
+        let rows = rows(&belay_app(), w, h);
+        let last = &rows[h as usize - 1];
+        assert_eq!(last.chars().count(), w as usize, "{w}x{h}");
+        // The whole row fits inside the padding at 110 and 140, not at 80.
+        assert_eq!(last.contains("q quit"), w >= 110, "{w}x{h}");
+        assert!(last.contains("j/k move"), "{w}x{h}");
+    });
 }
 
 #[test]
@@ -101,10 +108,15 @@ fn q_r_and_question_mark_are_the_keys_so_far() {
     let mut app = belay_app();
     assert_eq!(press(&mut app, KeyCode::Char('r')), Some(Effect::Refresh));
     assert_eq!(press(&mut app, KeyCode::Char('?')), None);
-    let all = rows(&app, 100, 30).join("\n");
-    assert!(all.contains("ctrl-x"));
-    assert!(all.contains("interrupt claude"));
-    assert!(all.contains("approve the shown plan, by typing its id"));
+    at_sizes(|w, h| {
+        let all = rows(&app, w, h).join("\n");
+        assert!(all.contains("ctrl-x"), "{w}x{h}");
+        assert!(all.contains("interrupt claude"), "{w}x{h}");
+        assert!(
+            all.contains("approve the shown plan, by typing its id"),
+            "{w}x{h}"
+        );
+    });
     // Any key closes the overlay, and it is not also acted on.
     assert_eq!(press(&mut app, KeyCode::Char('q')), None);
     assert!(!app.help);
@@ -331,6 +343,32 @@ fn a_long_row_keeps_its_reason_and_ends_in_one_ellipsis() {
         assert!(row.contains(&format!("p3  {key} running  0/1 ▶  a very long")));
         assert_eq!(row.matches('…').count(), 1);
         assert!(row.trim_end().chars().count() <= w as usize - pad);
+    });
+}
+
+#[test]
+fn a_goal_that_fits_keeps_its_own_ellipsis() {
+    at_sizes(|w, h| {
+        let mut q = Queue::default();
+        let mut p = plan("p3", vec![task("a", "running")]);
+        p.goal_first_line = Some("Add a More… menu".into());
+        q.plans = vec![p];
+        let rows = rows(&app_with(q), w, h);
+        let row = rows.iter().find(|r| r.contains("p3")).unwrap();
+        assert!(row.contains("Add a More… menu"), "{w}x{h}");
+    });
+}
+
+#[test]
+fn a_goal_that_is_cut_has_only_the_cuts_ellipsis() {
+    at_sizes(|w, h| {
+        let mut q = Queue::default();
+        let mut p = plan("p3", vec![task("a", "running")]);
+        p.goal_first_line = Some("More… ".repeat(30));
+        q.plans = vec![p];
+        let rows = rows(&app_with(q), w, h);
+        let row = rows.iter().find(|r| r.contains("p3")).unwrap();
+        assert_eq!(row.matches('…').count(), 1, "{w}x{h}");
     });
 }
 

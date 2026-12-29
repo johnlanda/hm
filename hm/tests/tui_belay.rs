@@ -1248,12 +1248,21 @@ fn history_with_no_plans_says_so() {
 fn find_filters_by_id_goal_task_key_and_path() {
     at_sizes(|w, h| {
         let mut q = sixty();
+        // No goal holds an id: "P3" can only match the plan id.
+        for p in &mut q.plans {
+            p.goal_first_line = Some("The goal of work".into());
+        }
         q.plans[3].goal_first_line = Some("Rework the Zebra crossing".into());
         q.plans[4].tasks.push(task("lonely-key", "merged"));
         let mut app = history_app(q, w, h);
         type_find(&mut app, "P3");
         // p30 to p39.
         assert_eq!(paging(&app, w, h), "rows 1-10 of 10");
+        let want: Vec<String> = (0..60)
+            .map(by_finish)
+            .filter(|id| id.starts_with("p3"))
+            .collect();
+        assert_eq!(ids_shown(&app, w, h), want);
         assert!(rows(&app, w, h).iter().any(|r| r.contains("find: P3")));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.mode, Mode::Normal);
@@ -1465,6 +1474,50 @@ fn the_paths_are_asked_for_once_per_show_and_the_paging_line_says_so() {
         let again = app.take_paths_request();
         assert_eq!(again.len(), 59);
         assert!(!again.contains(&"p00".to_string()));
+    });
+}
+
+#[test]
+fn a_show_during_a_load_does_not_restart_it_when_it_ends() {
+    let mut app = app_with(sixty());
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.take_paths_request().len(), 60);
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Char('l'));
+    // The loop asks on every turn: this show is spent while the load runs.
+    assert!(app.take_paths_request().is_empty());
+    press(&mut app, KeyCode::Char('h'));
+    app.on_paths_done();
+    assert!(app.take_paths_request().is_empty());
+    // The next visit tries the plans that were not loaded.
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.take_paths_request().len(), 60);
+}
+
+#[test]
+fn a_dispatch_notice_does_not_move_the_saved_history_page() {
+    at_sizes(|w, h| {
+        let mut q = waiting_plans(&["w00", "w01"]);
+        q.plans.extend(sixty().plans);
+        let mut app = history_app(q.clone(), w, h);
+        let k = page_size(&app);
+        for _ in 0..k - 1 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let sel = top_selected(&app);
+        press(&mut app, KeyCode::Char('h'));
+        let _ = rows(&app, w, h);
+        // Dispatch loses its selected plan: its notice shortens the body.
+        let mut q1 = q.clone();
+        q1.plans.retain(|p| p.id != "w00");
+        app.set_queue(q1.clone());
+        assert!(app.notice.is_some());
+        let _ = rows(&app, w, h);
+        // An automatic refresh with nothing changed.
+        app.set_queue(q1);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(top_selected(&app), sel);
+        assert_eq!(paging(&app, w, h), format!("rows 1-{k} of 60"), "{w}x{h}");
     });
 }
 

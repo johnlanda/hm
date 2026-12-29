@@ -165,6 +165,9 @@ pub struct App {
     paths_wanted: bool,
     /// The height of the body at the last draw; 0 before the first.
     pub body_height: std::cell::Cell<usize>,
+    /// The height the body has when no notice takes a row; 0 before the
+    /// first draw.
+    pub body_full: std::cell::Cell<usize>,
     /// The width of the body at the last draw; 0 before the first.
     pub body_width: std::cell::Cell<usize>,
     /// The number of the last read asked for in Belay.
@@ -220,6 +223,7 @@ impl App {
             paths_loading: false,
             paths_wanted: false,
             body_height: std::cell::Cell::new(0),
+            body_full: std::cell::Cell::new(0),
             body_width: std::cell::Cell::new(0),
             read_seq: 0,
             reading: None,
@@ -496,7 +500,9 @@ impl App {
     /// History was shown since the last ask and no load is running; marks the
     /// load as running.
     pub fn take_paths_request(&mut self) -> Vec<String> {
-        if !self.loaded || self.paths_loading || !std::mem::take(&mut self.paths_wanted) {
+        if !self.loaded || !std::mem::take(&mut self.paths_wanted) || self.paths_loading {
+            // A show while a load runs is spent; failed reads wait for the
+            // next show.
             return Vec::new();
         }
         let ids = history::unloaded(&self.queue, &self.paths);

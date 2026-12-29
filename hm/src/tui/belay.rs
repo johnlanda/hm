@@ -131,7 +131,7 @@ fn switch_tab(app: &mut App) {
     // What the tab could not say while it was away; the row it takes from
     // the body must not hide the selection.
     app.notice = app.parked_notice.take();
-    let height = app.body_height.get();
+    let height = app.body_full.get();
     if let (true, true, Some(sel)) = (
         app.notice.is_some(),
         height > 0,
@@ -727,11 +727,18 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
     let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
     for (i, dest) in dests.enumerate() {
         let find = find_in(&app.find_dispatch, &app.find_history, &dest.screen);
+        // The tab not shown is paged as if no notice took a row, whatever the
+        // tab shown says.
+        let parked = i > top;
         let lens = Lens {
             find,
             paths: &app.paths,
-            body_height: app.body_height.get(),
-            notice_shown: app.notice.is_some() || app.queue_error.is_some(),
+            body_height: if parked {
+                app.body_full.get()
+            } else {
+                app.body_height.get()
+            },
+            notice_shown: !parked && (app.notice.is_some() || app.queue_error.is_some()),
         };
         let notice = reselect_dest(dest, &app.queue, queue, &lens);
         if i == top && notice.is_some() {
@@ -992,9 +999,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     // The body height of this draw; draw_dispatch sets it when there is a body.
     app.body_height.set(0);
     app.body_width.set(0);
+    app.body_full.set(0);
     if area.width == 0 || area.height == 0 {
         return;
     }
+    app.body_full.set(area.height.saturating_sub(2) as usize);
     let pad = padding(area.width);
     let inner_w = area.width.saturating_sub(2 * pad);
     let row = |y: u16| Rect::new(area.x + pad, area.y + y, inner_w, 1);

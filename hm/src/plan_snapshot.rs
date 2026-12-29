@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::acceptance::{self, ReviewResult, Status};
 use crate::queue::{self, QueuedTask};
 use crate::{approval, plan, plan_review};
 
@@ -25,6 +26,8 @@ pub struct PlanSnapshot {
     /// Queue entries the stored plan does not list.
     pub orphans: Vec<LiveTask>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The recorded acceptance of the stored folder, never the task states.
+    pub acceptance: AcceptanceView,
 }
 
 /// The plan-level facts of `queue::QueuedPlan`, copied unchanged.
@@ -73,6 +76,7 @@ pub struct CurrentWait {
 pub enum Diagnostic {
     OrphanRow { key: String, state: String },
     LiveUnreadable { reason: String },
+    AcceptanceUnreadable { reason: String },
 }
 
 fn live_of(t: &QueuedTask) -> LiveTask {
@@ -214,6 +218,7 @@ pub fn read(repo: &Path, id: &str, run_root: Option<&Path>) -> Result<PlanSnapsh
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
+    let acceptance = acceptance_view(&dir, &revision, criteria.as_deref(), &mut diagnostics);
     Ok(PlanSnapshot {
         id: id.to_string(),
         revision,
@@ -223,5 +228,96 @@ pub fn read(repo: &Path, id: &str, run_root: Option<&Path>) -> Result<PlanSnapsh
         status,
         orphans,
         diagnostics,
+        acceptance,
     })
+}
+
+/// The acceptance as stored in the plan folder; never from task states.
+fn acceptance_view(
+    dir: &Path,
+    revision: &str,
+    criteria: Option<&[PlannedCriterion]>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> AcceptanceView {
+    match acceptance::look(dir).0 {
+        Status::None => AcceptanceView::NotRun,
+        Status::Running => AcceptanceView::Running,
+        Status::DidNotRun(reason) => {
+            if reason == "the acceptance record cannot be read"
+                || reason == "the acceptance lock cannot be read"
+            {
+                diagnostics.push(Diagnostic::AcceptanceUnreadable {
+                    reason: reason.clone(),
+                });
+            }
+            AcceptanceView::DidNotRun { reason }
+        }
+        Status::Done(r) => {
+            let (review_did_not_run, parts) = match r.review {
+                ReviewResult::Done { parts, .. } => (None, parts),
+                ReviewResult::DidNotRun { reason } => (Some(reason), Vec::new()),
+            };
+            let planned = criteria.unwrap_or_default();
+            let results = if review_did_not_run.is_some() {
+                Vec::new()
+            } else {
+                planned
+                    .iter()
+                    .map(|c| CriterionResult {
+                        id: c.id.clone(),
+                        parts: parts
+                            .iter()
+                            .filter(|p| p.id.as_deref() == Some(c.id.as_str()))
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect()
+            };
+            let unmatched = parts
+                .into_iter()
+                .filter(|p| {
+                    !planned
+                        .iter()
+                        .any(|c| p.id.as_deref() == Some(c.id.as_str()))
+                })
+                .collect();
+            AcceptanceView::Recorded(RecordedAcceptance {
+                stale: r.plan_key.as_deref().map(|k| k != revision),
+                plan_key: r.plan_key,
+                gate: r.gate,
+                review_did_not_run,
+                criteria: results,
+                unmatched,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcceptanceView {
+    NotRun,
+    Running,
+    DidNotRun { reason: String },
+    Recorded(RecordedAcceptance),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAcceptance {
+    pub plan_key: Option<String>,
+    /// None when the record has no plan_key.
+    pub stale: Option<bool>,
+    pub gate: crate::acceptance::GateResult,
+    /// Some(reason) when the review did not run.
+    pub review_did_not_run: Option<String>,
+    /// One per criterion of the plan, in plan order.
+    pub criteria: Vec<CriterionResult>,
+    /// Parts with no id, or an id the plan does not have.
+    pub unmatched: Vec<crate::acceptance::Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriterionResult {
+    pub id: String,
+    /// The record's parts with this id, in record order; empty = missing.
+    pub parts: Vec<crate::acceptance::Part>,
 }

@@ -424,3 +424,154 @@ fn cross_plan_wait() {
     assert_eq!(w.until, "merged");
     assert!(a.needs.is_empty());
 }
+
+// ---- recorded acceptance ----
+
+use hm::acceptance::{self, GateResult, Part, Record, ReviewResult, Verdict};
+use hm::plan_snapshot::{AcceptanceView, Diagnostic};
+
+fn part(id: Option<&str>, verdict: Verdict) -> Part {
+    Part {
+        id: id.map(str::to_string),
+        part: format!("part {id:?}"),
+        verdict,
+        evidence: "seen".into(),
+    }
+}
+
+fn record(plan: &str, key: Option<String>, parts: Vec<Part>) -> Record {
+    Record {
+        version: 1,
+        plan: plan.into(),
+        commit: None,
+        branch: None,
+        started_at: 1,
+        finished_at: 2,
+        gate: GateResult::Passed { duration_ms: 1 },
+        review: ReviewResult::Done {
+            summary: "s".into(),
+            parts,
+            observations: Vec::new(),
+        },
+        filed: None,
+        plan_key: key,
+    }
+}
+
+fn all_parts(except: &[&str]) -> Vec<Part> {
+    (1..=7)
+        .map(|i| format!("C{i}"))
+        .filter(|id| !except.contains(&id.as_str()))
+        .map(|id| {
+            let v = if id == "C7" {
+                Verdict::Partly
+            } else {
+                Verdict::Met
+            };
+            part(Some(&id), v)
+        })
+        .collect()
+}
+
+fn recorded(s: plan_snapshot::PlanSnapshot) -> plan_snapshot::RecordedAcceptance {
+    match s.acceptance {
+        AcceptanceView::Recorded(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn finished_plan_partial_acceptance() {
+    let (_t, repo) = live_repo("snap-acc-partial", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    all_states(&repo, &id, "merged");
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    let rev = plan_snapshot::read(&repo, &id, None).unwrap().revision;
+    acceptance::write_record(&dir, &record(&id, Some(rev), all_parts(&[]))).unwrap();
+    let r = recorded(plan_snapshot::read(&repo, &id, None).unwrap());
+    assert_eq!(r.stale, Some(false));
+    assert_eq!(r.criteria.len(), 7);
+    for (i, c) in r.criteria.iter().enumerate() {
+        assert_eq!(c.id, format!("C{}", i + 1));
+        assert_eq!(c.parts.len(), 1);
+        let want = if i == 6 {
+            Verdict::Partly
+        } else {
+            Verdict::Met
+        };
+        assert_eq!(c.parts[0].verdict, want, "{}", c.id);
+    }
+    assert!(r.unmatched.is_empty());
+}
+
+#[test]
+fn missing_evidence() {
+    let (_t, repo) = live_repo("snap-acc-missing", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    let mut parts = all_parts(&["C3"]);
+    parts.push(part(Some("C99"), Verdict::Met));
+    parts.push(part(None, Verdict::Missing));
+    acceptance::write_record(&dir, &record(&id, None, parts)).unwrap();
+    let r = recorded(plan_snapshot::read(&repo, &id, None).unwrap());
+    assert_eq!(r.stale, None);
+    assert!(r.criteria[2].parts.is_empty());
+    assert!(
+        r.criteria
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 2 || c.parts.len() == 1)
+    );
+    let ids: Vec<Option<&str>> = r.unmatched.iter().map(|p| p.id.as_deref()).collect();
+    assert_eq!(ids, [Some("C99"), None]);
+}
+
+#[test]
+fn stale_evidence() {
+    let (_t, repo) = repo("snap-acc-stale");
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    let rev = plan_snapshot::read(&repo, &id, None).unwrap().revision;
+    acceptance::write_record(&dir, &record(&id, Some(rev), all_parts(&[]))).unwrap();
+    write_editable(
+        dir.join("goal.md"),
+        GOAL.replace("Some prose.", "Other prose."),
+    );
+    let r = recorded(plan_snapshot::read(&repo, &id, None).unwrap());
+    assert_eq!(r.stale, Some(true));
+    assert!(r.criteria.iter().all(|c| c.parts.len() == 1));
+}
+
+#[test]
+fn merged_tasks_do_not_imply_acceptance() {
+    let (_t, repo) = live_repo("snap-acc-none", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    all_states(&repo, &id, "merged");
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert_eq!(s.acceptance, AcceptanceView::NotRun);
+}
+
+#[test]
+fn unreadable_record_keeps_the_plan() {
+    let (_t, repo) = live_repo("snap-acc-broken", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    all_states(&repo, &id, "merged");
+    let dir = plan::stored_dir(&repo, &id).unwrap();
+    std::fs::write(dir.join("acceptance.json"), "{").unwrap();
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert!(matches!(s.acceptance, AcceptanceView::DidNotRun { .. }));
+    assert_eq!(s.diagnostics.len(), 1);
+    assert!(matches!(
+        s.diagnostics[0],
+        Diagnostic::AcceptanceUnreadable { .. }
+    ));
+    assert_eq!(s.tasks.len(), 5);
+    assert!(
+        s.tasks
+            .iter()
+            .all(|t| t.live.as_ref().unwrap().state == "merged")
+    );
+}

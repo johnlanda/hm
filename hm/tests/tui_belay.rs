@@ -1053,16 +1053,22 @@ fn a_long_wide_draft_shows_its_end() {
 
 #[test]
 fn page_down_works_after_the_window_grows() {
-    let mut app = belay_app();
-    for i in 0..80 {
-        let line = hm::tui::ChatLine::Tool(format!("tool {i:02}"));
-        app.chat.push(line);
-    }
-    press(&mut app, KeyCode::Char('i'));
-    rows(&app, 80, 24);
-    app.chat_scroll = 500;
-    press(&mut app, KeyCode::PageDown);
-    assert!(app.chat_scroll <= 80);
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        for i in 0..80 {
+            let line = hm::tui::ChatLine::Tool(format!("tool {i:02}"));
+            app.chat.push(line);
+        }
+        press(&mut app, KeyCode::Char('i'));
+        // An offset left over from a smaller window is above the maximum.
+        app.chat_scroll = 500;
+        assert!(shows(&app, w, h, "tool 00"), "{w}x{h}");
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.chat_scroll < 80, "{w}x{h}");
+        assert!(!shows(&app, w, h, "tool 00"), "{w}x{h}");
+        // One page on from the first line: neither end is in view.
+        assert!(!shows(&app, w, h, "tool 79"), "{w}x{h}");
+    });
 }
 
 #[test]

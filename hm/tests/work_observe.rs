@@ -54,6 +54,8 @@ struct Setup {
     repo: PathBuf,
     path: String,
     id: String,
+    /// The branch the plan publishes to, checked out in `repo`.
+    base: String,
 }
 
 struct Done {
@@ -85,6 +87,13 @@ impl Setup {
 
     /// As `with_config`; the first task also names the backlog entries `backlog`.
     fn build(tasks: &[(&str, &str)], config: &str, backlog: &str) -> Setup {
+        Setup::build_on(tasks, config, backlog, "main")
+    }
+
+    /// As `build`, for a plan whose `base_branch` is `base`; when that is not
+    /// `main`, it is a branch of the remote one commit ahead of `main`, and
+    /// the repository stays on it.
+    fn build_on(tasks: &[(&str, &str)], config: &str, backlog: &str, base: &str) -> Setup {
         let root = TempDir::new("observe");
         let repo = root.0.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -99,6 +108,13 @@ impl Setup {
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
         git(&repo, &["push", "-q", "origin", "main"]);
+        if base != "main" {
+            git(&repo, &["checkout", "-q", "-b", base]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            git(&repo, &["add", "base.txt"]);
+            git(&repo, &["commit", "-q", "-m", "base"]);
+            git(&repo, &["push", "-q", "origin", base]);
+        }
         std::fs::create_dir_all(repo.join(".hm")).unwrap();
         std::fs::write(repo.join(".hm/config.yaml"), config).unwrap();
         let bin = root.0.join("bin");
@@ -153,8 +169,16 @@ impl Setup {
             repo,
             path,
             id: String::new(),
+            base: base.to_string(),
         };
         let mut text = plan_text(tasks);
+        if base != "main" {
+            text = text.replacen(
+                "version: 1\n",
+                &format!("version: 1\nbase_branch: {base}\n"),
+                1,
+            );
+        }
         if !backlog.is_empty() {
             text = text.replacen(
                 "    needs: []\n",
@@ -371,7 +395,7 @@ impl Setup {
                 &format!("hm/{}", self.thread("a")),
             ],
         );
-        git(&self.repo, &["push", "-q", "origin", "main"]);
+        git(&self.repo, &["push", "-q", "origin", &self.base]);
         git(&self.repo, &["rev-parse", "HEAD"])
     }
 }
@@ -1323,11 +1347,15 @@ fn attempts_of(s: &Setup, key: &str) -> Vec<(String, Option<String>)> {
 
 /// `a` is `pr_open`-to-be with its pull request recorded; `b` needs it.
 fn stacked(stack: bool) -> Setup {
+    stacked_on(stack, "main")
+}
+
+fn stacked_on(stack: bool, base: &str) -> Setup {
     let config = CONFIG.replace(
         "max_parallel: 2\n",
         &format!("max_parallel: 2\n  stack: {stack}\n"),
     );
-    let s = Setup::with_config(&[("a", ""), ("b", "a")], &config);
+    let s = Setup::build_on(&[("a", ""), ("b", "a")], &config, "", base);
     s.until_pr_is_opened();
     s
 }
@@ -1385,7 +1413,7 @@ fn two_pull_requests(tasks: &[(&str, &str)], second: &str) -> Setup {
 }
 
 fn view_file(s: &Setup, file: &str, state: &str, head: &str, merge: Option<&str>) {
-    s.view(state, "main", head, merge);
+    s.view(state, &s.base, head, merge);
     std::fs::rename(s.p("view"), s.p(file)).unwrap();
 }
 
@@ -1402,7 +1430,7 @@ fn merge(s: &Setup, key: &str) -> String {
             &format!("hm/{}", s.thread(key)),
         ],
     );
-    git(&s.repo, &["push", "-q", "origin", "main"]);
+    git(&s.repo, &["push", "-q", "origin", &s.base]);
     git(&s.repo, &["rev-parse", "HEAD"])
 }
 
@@ -1478,8 +1506,12 @@ fn without_stacking_an_open_pull_request_starts_nothing() {
 
 /// `b` needs `a`; both have an open pull request (`pull/1`, `pull/2`).
 fn both_open() -> Setup {
-    let s = stacked(true);
-    s.view("OPEN", "main", &s.approved_commit("a"), None);
+    both_open_on("main")
+}
+
+fn both_open_on(base: &str) -> Setup {
+    let s = stacked_on(true, base);
+    s.view("OPEN", base, &s.approved_commit("a"), None);
     let w = s.work();
     assert!(w.ok, "{}", w.err);
     script(
@@ -1636,6 +1668,35 @@ fn a_parent_merged_with_a_merge_commit_has_the_open_pull_request_retargeted() {
     assert!(
         w.out
             .contains(&format!("hm work: b of {} now targets main", s.id))
+    );
+}
+
+#[test]
+fn a_merge_into_the_plans_base_branch_is_recorded_and_retargets_the_child_to_it() {
+    let s = both_open_on("poc");
+    let head_a = s.approved_commit("a");
+    merge(&s, "a");
+    view_file(&s, "view1", "MERGED", &head_a, Some(&head_a));
+    let lower = format!("hm/{}", s.thread("a"));
+    s.view("OPEN", &lower, &s.approved_commit("b"), None);
+    s.editing_gh();
+    let w = s.work();
+    assert!(w.ok, "{}", w.err);
+    assert_eq!(s.task("a").0, "merged", "{:?}", s.task("a"));
+    assert_eq!(s.state("b"), "pr_open");
+    let url = "https://github.com/org/repo/pull/2";
+    let calls = s.edit_calls();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .iter()
+            .all(|c| *c == format!("pr edit {url} --base poc"))
+    );
+    assert!(
+        w.out
+            .contains(&format!("hm work: b of {} now targets poc", s.id)),
+        "{}",
+        w.out
     );
 }
 

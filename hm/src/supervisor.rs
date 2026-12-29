@@ -665,7 +665,9 @@ impl Supervisor {
                 .arg("--config")
                 .arg(&config)
                 .arg("--push-url")
-                .arg(&dest.push_url);
+                .arg(&dest.push_url)
+                .arg("--publish-branch")
+                .arg(&dest.branch);
             if let Some(from) = &a.from_commit {
                 cmd.arg("--from").arg(from);
             }

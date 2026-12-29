@@ -248,7 +248,7 @@ pub fn row_text(app: &App, row: &Row) -> (String, String) {
     }
 }
 
-fn need_label(n: &Need) -> &'static str {
+pub(super) fn need_label(n: &Need) -> &'static str {
     match n.kind {
         "needs_person" => "needs you",
         "publish" => "ready to publish",
@@ -265,7 +265,7 @@ fn need_label(n: &Need) -> &'static str {
     }
 }
 
-fn plan_fact(p: &QueuedPlan) -> &'static str {
+pub(super) fn plan_fact(p: &QueuedPlan) -> &'static str {
     match p.approval {
         _ if p.finished => "finished",
         _ if p.load_error.is_some() => "does not load",

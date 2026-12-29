@@ -160,3 +160,301 @@ fn a_long_repository_name_gives_way_to_the_supervisor_state() {
         assert!(row.contains('…') && row.contains("› Dispatch"));
     });
 }
+
+// ---- Dispatch ----
+
+use hm::queue::{Approval, Need, QueuedPlan, QueuedTask};
+use hm::tui::dispatch::Item;
+use ratatui::style::Modifier;
+
+fn task(key: &str, state: &str) -> QueuedTask {
+    QueuedTask {
+        key: key.into(),
+        title: None,
+        state: state.into(),
+        has_row: true,
+        waits_on: None,
+        waits_for: None,
+        forecast: None,
+        conflicts_with: None,
+        pr_url: None,
+        thread: None,
+        run_dir: None,
+        blocking_per_round: None,
+        cleaned: None,
+        reason: None,
+        parent: None,
+        attempt: None,
+        starts_used: 0,
+        starts_allowed: None,
+        cleanup: Vec::new(),
+        actions: Vec::new(),
+        proposal: None,
+    }
+}
+
+fn plan(id: &str, tasks: Vec<QueuedTask>) -> QueuedPlan {
+    QueuedPlan {
+        id: id.into(),
+        approval: Approval::Approved,
+        load_error: None,
+        halted: None,
+        finished: false,
+        approved_at: None,
+        approval_id: None,
+        review: None,
+        reviews: None,
+        review_dir: None,
+        base_branch: None,
+        tasks,
+        actions: Vec::new(),
+        goal_first_line: Some(format!("The goal of {id}")),
+        ready: Vec::new(),
+        open_attempt: false,
+        acceptance: None,
+        finish: None,
+        unrun: false,
+        checking: false,
+    }
+}
+
+fn need(kind: &'static str, plan: &str, key: Option<&str>) -> Need {
+    Need {
+        id: format!("{kind}:{plan}"),
+        kind,
+        text: String::new(),
+        plan: plan.into(),
+        key: key.map(Into::into),
+        thread: None,
+        actions: Vec::new(),
+        run_dir: None,
+        abandon: None,
+        proposal: None,
+        halted: None,
+        pr_url: None,
+    }
+}
+
+fn run(id: &str) -> hm::plan_run::Listed {
+    hm::plan_run::Listed {
+        id: id.into(),
+        goal_first_line: format!("planning goal {id}"),
+        goal: String::new(),
+        started_at: 0,
+        state: hm::plan_run::State::Running,
+        dismissed: false,
+        dir: Default::default(),
+    }
+}
+
+fn finished(id: &str) -> QueuedPlan {
+    let mut p = plan(id, vec![task("a", "merged")]);
+    p.finished = true;
+    p
+}
+
+fn synthetic() -> Queue {
+    Queue {
+        plans: vec![
+            plan("p1", vec![task("a", "needs_person")]),
+            finished("p2"),
+            plan("p3", vec![task("b", "running"), task("c", "planned")]),
+            plan("p4", vec![task("d", "planned")]),
+            finished("p5"),
+        ],
+        needs_you: vec![
+            need("needs_person", "p1", Some("a")),
+            need("acceptance_gaps", "p2", None),
+        ],
+        planning: vec![run("run-1-1")],
+        ..Queue::default()
+    }
+}
+
+fn app_with(q: Queue) -> App {
+    let mut app = App::new("r");
+    app.set_queue(q);
+    app
+}
+
+fn selected(app: &App) -> Option<Item> {
+    app.stack[0].selected.clone()
+}
+
+fn plan_item(id: &str) -> Option<Item> {
+    Some(Item::Plan(id.into()))
+}
+
+fn waiting_plans(ids: &[&str]) -> Queue {
+    Queue {
+        plans: ids
+            .iter()
+            .map(|id| plan(id, vec![task("a", "planned")]))
+            .collect(),
+        ..Queue::default()
+    }
+}
+
+#[test]
+fn dispatch_groups_the_plans_in_order() {
+    at_sizes(|w, h| {
+        let all = rows(&app_with(synthetic()), w, h).join("\n");
+        let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s} at {w}x{h}"));
+        assert!(
+            at("Needs you · 2") < at("In progress · 1")
+                && at("In progress · 1") < at("Waiting · 1")
+                && at("Waiting · 1") < at("Planning · 1")
+        );
+        assert!(!all.contains("p5"));
+        for m in ["✓", "▶", "·"] {
+            assert!(all.contains(m), "{m} at {w}x{h}");
+        }
+        assert!(all.contains("p1  a needs you") && all.contains("p2  acceptance gaps"));
+        assert!(all.contains("p3  b running  0/2") && all.contains("p4  approved"));
+        assert!(all.contains("planner running  planning goal run-1-1"));
+    });
+}
+
+#[test]
+fn a_long_row_keeps_its_reason_and_ends_in_one_ellipsis() {
+    at_sizes(|w, h| {
+        let key = "k".repeat(32);
+        let mut q = Queue::default();
+        let mut p = plan("p3", vec![task(&key, "running")]);
+        p.goal_first_line = Some("a very long goal ".repeat(12));
+        q.plans = vec![p];
+        let rows = rows(&app_with(q), w, h);
+        let row = rows.iter().find(|r| r.contains("p3")).unwrap();
+        let pad = if w >= 110 { 2 } else { 1 };
+        assert!(row.contains(&format!("p3  {key} running  0/1 ▶  a very long")));
+        assert_eq!(row.matches('…').count(), 1);
+        assert!(row.trim_end().chars().count() <= w as usize - pad);
+    });
+}
+
+#[test]
+fn a_narrow_body_cuts_the_marks_whole_then_the_goal_then_the_reason() {
+    use hm::tui::dispatch::{Mark, PlanRow, fit};
+    let row = |reason: &str| PlanRow {
+        id: "p1".into(),
+        goal: "goal of the plan, quite long".into(),
+        marks: vec![Mark::Merged; 5],
+        merged: 5,
+        total: 5,
+        reason: reason.into(),
+    };
+    let f = fit(&row("a running"), 38);
+    assert!(!f.marks && f.goal.is_some());
+    assert!(fit(&row("a running"), 60).marks);
+    // Id, reason and count take 2 + 2 + 2 + 9 + 2 + 3 = 20 cells of 22.
+    let f = fit(&row("a running"), 22);
+    assert!(f.goal.is_none() && f.reason == "a running");
+    let f = fit(&row("a running"), 12);
+    assert!(f.reason.ends_with('…') && f.goal.is_none() && f.reason.chars().count() < 9);
+}
+
+#[test]
+fn thirty_tasks_show_thirty_marks() {
+    let tasks = (0..30)
+        .map(|i| task(&format!("t{i}"), if i < 10 { "merged" } else { "planned" }))
+        .collect();
+    let q = Queue {
+        plans: vec![plan("p1", tasks)],
+        ..Queue::default()
+    };
+    let rows = rows(&app_with(q), 140, 40);
+    let row = rows.iter().find(|r| r.contains("p1")).unwrap();
+    assert_eq!(row.chars().filter(|c| "✓·".contains(*c)).count(), 30);
+}
+
+#[test]
+fn g_and_capital_g_select_the_first_and_last_item() {
+    let mut app = app_with(synthetic());
+    assert_eq!(selected(&app), plan_item("p1"));
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(selected(&app), Some(Item::Planning("run-1-1".into())));
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(selected(&app), plan_item("p4"));
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(selected(&app), plan_item("p1"));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), plan_item("p2"));
+}
+
+#[test]
+fn the_selected_row_is_in_reverse_video() {
+    at_sizes(|w, h| {
+        let app = app_with(synthetic());
+        let b = buffer(&app, w, h);
+        let pad = if w >= 110 { 2 } else { 1 };
+        let y = rows(&app, w, h)
+            .iter()
+            .position(|r| r.contains("> p1"))
+            .unwrap() as u16;
+        assert!(b[(pad, y)].modifier.contains(Modifier::REVERSED));
+        assert!(b[(w - pad - 1, y)].modifier.contains(Modifier::REVERSED));
+        assert!(!b[(pad, y + 1)].modifier.contains(Modifier::REVERSED));
+    });
+}
+
+#[test]
+fn a_refresh_removing_the_selection_and_two_after_it_selects_the_one_before() {
+    let mut q = waiting_plans(&["p1", "p2", "p3", "p4", "p5"]);
+    let mut app = app_with(q.clone());
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(selected(&app), plan_item("p2"));
+    q.plans.drain(1..4);
+    app.set_queue(q);
+    assert_eq!(selected(&app), plan_item("p1"));
+    assert_eq!(app.notice.as_deref(), Some("p2 is no longer on Dispatch"));
+}
+
+#[test]
+fn a_refresh_removing_the_selected_plan_selects_the_next_one() {
+    at_sizes(|w, h| {
+        let mut q = waiting_plans(&["p1", "p2", "p3"]);
+        let mut app = app_with(q.clone());
+        press(&mut app, KeyCode::Char('j'));
+        q.plans.remove(1);
+        app.set_queue(q);
+        assert_eq!(selected(&app), plan_item("p3"));
+        let all = rows(&app, w, h).join("\n");
+        assert!(all.contains("p2 is no longer on Dispatch"));
+    });
+}
+
+#[test]
+fn a_refresh_moving_the_selection_between_groups_keeps_it_and_the_draft() {
+    use hm::tui::Mode;
+    let mut q = waiting_plans(&["p1", "p2"]);
+    let mut app = app_with(q.clone());
+    press(&mut app, KeyCode::Char('j'));
+    app.stack[0].scroll = 3;
+    app.input = "a draft".into();
+    app.mode = Mode::Write;
+    q.plans[1].tasks[0].state = "running".into();
+    app.set_queue(q);
+    assert_eq!(selected(&app), plan_item("p2"));
+    assert_eq!(app.stack[0].scroll, 3);
+    assert_eq!((app.input.as_str(), &app.mode), ("a draft", &Mode::Write));
+    assert_eq!(app.notice, None);
+}
+
+#[test]
+fn the_scroll_follows_the_selection_only_as_far_as_needed() {
+    let ids: Vec<String> = (0..40).map(|i| format!("p{i:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut app = app_with(waiting_plans(&ids));
+    let _ = rows(&app, 80, 24); // the first draw learns the body height
+    for _ in 0..30 {
+        press(&mut app, KeyCode::Char('j'));
+    }
+    let h = app.body_height.get();
+    let scroll = app.stack[0].scroll;
+    // Three headings come first, then the rows: row 30 is on line 33.
+    assert_eq!(scroll, 33 + 1 - h);
+    assert!(rows(&app, 80, 24).join("\n").contains("> p30"));
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(app.stack[0].scroll, scroll);
+}

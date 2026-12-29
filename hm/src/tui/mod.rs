@@ -129,7 +129,6 @@ pub struct App {
     pub chat_scroll: u16,
     /// The result of the last action, shown above the footer.
     pub notice: Option<String>,
-    /// The approvable plan preview on screen, when that is what is shown.
     pub shown: Option<Shown>,
     pub help: bool,
     /// Whether the terminal takes 24-bit colour; without it the accent is
@@ -490,29 +489,30 @@ fn poll_queue(repo: PathBuf, run_root: Option<PathBuf>, tx: Sender<Msg>, wake: R
 }
 
 /// The transcript or plan preview of the selected entry, with what it is.
-fn load_detail(app: &App, repo: &Path) -> Result<(String, String, Option<Shown>)> {
+fn load_detail(app: &App, repo: &Path) -> Result<(String, String)> {
     if let Some(id) = app.approvable() {
         let preview = crate::approval::preview(repo, &id)?;
         let text = serde_json::to_string_pretty(&preview)?;
-        let field = |name: &str| preview[name].as_str().map(str::to_owned);
-        let shown = (|| {
-            Some(Shown {
-                plan: id.clone(),
-                plan_hash: field("plan_hash")?,
-                config_hash: field("config_hash")?,
-                destination_hash: field("destination_hash")?,
-            })
-        })();
-        return Ok((format!("what approving {id} approves"), text, shown));
+        return Ok((format!("what approving {id} approves"), text));
     }
     match app.peek_dir() {
-        Some(dir) => Ok(("transcript".into(), crate::peek::transcript(&dir)?, None)),
+        Some(dir) => Ok(("transcript".into(), crate::peek::transcript(&dir)?)),
         None => Ok((
             "detail".into(),
             "Nothing more is recorded for this entry.".into(),
-            None,
         )),
     }
+}
+
+fn shown_in(text: &str, id: String) -> Option<Shown> {
+    let preview: serde_json::Value = serde_json::from_str(text).ok()?;
+    let hash = |name: &str| preview[name].as_str().map(str::to_owned);
+    Some(Shown {
+        plan: id,
+        plan_hash: hash("plan_hash")?,
+        config_hash: hash("config_hash")?,
+        destination_hash: hash("destination_hash")?,
+    })
 }
 
 /// Approve the plan as the person read it: the approval is refused if the
@@ -523,9 +523,11 @@ fn approve(repo: &Path, shown: &Shown) -> Result<String> {
         config: Some(shown.config_hash.clone()),
         destination: Some(shown.destination_hash.clone()),
     };
-    let id = &shown.plan;
-    let done = crate::approval::approve_expecting(repo, id, &expected)?;
-    Ok(format!("Approved plan {id}: {} task(s).", done.tasks))
+    let done = crate::approval::approve_expecting(repo, &shown.plan, &expected)?;
+    Ok(format!(
+        "Approved plan {}: {} task(s).",
+        shown.plan, done.tasks
+    ))
 }
 
 /// Run the window until the person quits.
@@ -605,10 +607,10 @@ pub fn run(repo: &Path, run_root: Option<&Path>) -> Result<()> {
                     }
                 }
                 Some(Effect::LoadDetail) => {
-                    let (head, text, shown) = load_detail(&app, &repo)
-                        .unwrap_or_else(|e| ("could not be read".into(), format!("{e:#}"), None));
-                    app.detail = Some((head, text));
-                    app.shown = shown;
+                    let detail = load_detail(&app, &repo)
+                        .unwrap_or_else(|e| ("could not be read".into(), format!("{e:#}")));
+                    app.shown = app.approvable().and_then(|id| shown_in(&detail.1, id));
+                    app.detail = Some(detail);
                     app.evidence_scroll = 0;
                     app.focus = Focus::Evidence;
                 }

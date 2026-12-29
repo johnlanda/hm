@@ -25,6 +25,8 @@ pub struct Plan {
     pub criteria_from: Option<String>,
     #[serde(default, deserialize_with = "opt_text")]
     pub planned_at: Option<String>,
+    #[serde(default, deserialize_with = "opt_text")]
+    pub base_branch: Option<String>,
     #[serde(deserialize_with = "seq")]
     pub tasks: Vec<Task>,
     #[serde(default, deserialize_with = "opt_seq")]
@@ -172,6 +174,9 @@ fn validate(plan: &Plan, max_tasks: i64) -> Result<()> {
         if plan.goal.is_none() || plan.criteria.is_none() {
             bail!("criteria_from needs goal: goal.md and criteria");
         }
+    }
+    if let Some(b) = &plan.base_branch {
+        crate::config::check_branch("base_branch", b)?;
     }
     if plan.tasks.is_empty() {
         bail!("tasks must not be empty");
@@ -883,6 +888,23 @@ tasks:
             "  - id: C1\n    text: T\n    already: ' '\n  - id: C2\n    text: T\n    tasks: []\n";
         let e = err(&with_criteria(tasks));
         assert!(e.contains("criterion C2") && e.contains("tasks"), "{e}");
+    }
+
+    #[test]
+    fn base_branch_is_read_and_checked() {
+        let with_base = |v: &str| format!("base_branch: {v}\n{EXAMPLE}");
+        let p = parse(with_base("main").as_bytes(), "p.yaml", 8).unwrap();
+        assert_eq!(p.base_branch.as_deref(), Some("main"));
+        assert!(
+            parse(EXAMPLE.as_bytes(), "p.yaml", 8)
+                .unwrap()
+                .base_branch
+                .is_none()
+        );
+        for bad in ["HEAD", "~", "\"a..b\""] {
+            let e = err(&with_base(bad));
+            assert!(e.contains("base_branch"), "{bad}: {e}");
+        }
     }
 
     #[test]

@@ -55,6 +55,19 @@ pub fn resolve(repo: &Path, publish: &Publish) -> Result<Destination> {
     at_push_url(publish, git::push_url(repo, &publish.remote)?)
 }
 
+/// `resolve`, with the branch replaced by `base_branch` when given.
+pub fn resolve_for(
+    repo: &Path,
+    publish: &Publish,
+    base_branch: Option<&str>,
+) -> Result<Destination> {
+    let mut d = resolve(repo, publish)?;
+    if let Some(b) = base_branch {
+        d.branch = b.to_string();
+    }
+    Ok(d)
+}
+
 /// The destination of `publish` with `push_url` as given, not resolved from
 /// the remote's name.
 pub fn at_push_url(publish: &Publish, push_url: String) -> Result<Destination> {
@@ -230,11 +243,15 @@ struct Current {
 /// `plan_bytes` are the bytes of `plan.yaml`, read once by the caller.
 fn current(repo: &Path, plan_bytes: &[u8]) -> Result<Current> {
     let (cfg, publish) = publishing_config(repo)?;
+    // A plan that does not parse is reported by `verify` itself.
+    let base = plan::parse(plan_bytes, "plan.yaml", i64::MAX)
+        .ok()
+        .and_then(|p| p.base_branch);
     Ok(Current {
         acceptance: cfg.work.acceptance,
         plan_hash: git::hash_bytes(repo, plan_bytes)?,
         config_hash: git::hash_bytes(repo, cfg.render()?.as_bytes())?,
-        destination: resolve(repo, &publish)?,
+        destination: resolve_for(repo, &publish, base.as_deref())?,
     })
 }
 
@@ -267,7 +284,7 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     let (loaded, bytes) = plan::load_stored_bytes(id, repo)?;
     let (cfg, publish) = publishing_config(repo)?;
     let rendered = cfg.render()?;
-    let destination = resolve(repo, &publish)?;
+    let destination = resolve_for(repo, &publish, loaded.base_branch.as_deref())?;
     if let Some(conn) = &conn {
         if work::has_table(conn, "approvals")? {
             check_criteria(conn, id, plan::criteria_json(&loaded).as_deref())?;
@@ -297,6 +314,7 @@ pub fn preview(repo: &Path, id: &str) -> Result<serde_json::Value> {
     let mut out = serde_json::json!({
         "version": 1,
         "plan": id,
+        "base_branch": loaded.base_branch,
         "plan_hash": git::hash_bytes(repo, &bytes)?,
         "config_hash": git::hash_bytes(repo, rendered.as_bytes())?,
         "destination_hash": destination_hash(repo, &destination)?,
@@ -638,6 +656,29 @@ mod push_url_tests {
             auto: false,
             scan: None,
         }
+    }
+
+    #[test]
+    fn resolve_for_replaces_only_the_branch() {
+        let dir = std::env::temp_dir().join(format!("hm-resolve-for-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let s = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://example.com/o/r.git"]);
+        let with = resolve_for(&dir, &publish(), Some("poc")).unwrap();
+        let without = resolve_for(&dir, &publish(), None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(with.branch, "poc");
+        assert_eq!(without.branch, "main");
+        assert_eq!(with.push_url, without.push_url);
     }
 
     #[test]

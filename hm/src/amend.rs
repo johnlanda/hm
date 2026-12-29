@@ -42,6 +42,8 @@ struct PlanFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     planned_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    base_branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     criteria_from: Option<&'a str>,
@@ -118,8 +120,8 @@ fn reject(reason: impl AsRef<str>) -> Answer {
 /// is parsed; in the task with `key` the title, why, change, limits,
 /// done_when and paths are replaced with the answer's, and key, needs and
 /// backlog are kept. The plan is then written anew with
-/// `serde_yaml_ng::to_string`: `version`, `planned_at`, `goal` and `criteria`
-/// (each of the last three only when the stored plan has it) and all tasks in their
+/// `serde_yaml_ng::to_string`: `version`, `planned_at`, `base_branch`, `goal`
+/// and `criteria` (each of the last four only when the stored plan has it) and all tasks in their
 /// stored order. Comments, quoting and layout of the stored file are not
 /// kept; every value is, so `plan::task_hash` of every other task is
 /// unchanged. `plan::parse` then checks the new bytes.
@@ -197,6 +199,7 @@ pub fn answer(plan_bytes: &[u8], key: &str, text: &str, max_tasks: i64) -> Resul
     let file = PlanFile {
         version: stored.version,
         planned_at: stored.planned_at.as_deref(),
+        base_branch: stored.base_branch.as_deref(),
         goal: stored.goal.as_deref(),
         criteria_from: stored.criteria_from.as_deref(),
         criteria: stored.criteria.as_deref(),
@@ -531,6 +534,20 @@ tasks:
         assert!(after.goal.is_none() && after.planned_at.is_none());
         let s = String::from_utf8(bytes).unwrap();
         assert!(!s.contains("goal") && !s.contains("planned_at"), "{s}");
+        assert!(
+            after.base_branch.is_none() && !s.contains("base_branch"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn amendment_keeps_base_branch() {
+        let stored = STORED.replace("goal: goal.md\n", "goal: goal.md\nbase_branch: poc\n");
+        let Answer::Amended(bytes) = answer(stored.as_bytes(), "b", &new_task(), 8).unwrap() else {
+            panic!("expected an amended plan");
+        };
+        let after = plan::parse(&bytes, "p", 8).unwrap();
+        assert_eq!(after.base_branch.as_deref(), Some("poc"));
     }
 
     #[test]

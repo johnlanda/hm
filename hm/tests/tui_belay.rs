@@ -306,9 +306,11 @@ fn dispatch_groups_the_plans_in_order() {
                 && at("Waiting · 1") < at("Planning · 1")
         );
         assert!(!all.contains("p5"));
-        for m in ["✓", "▶", "·"] {
-            assert!(all.contains(m), "{m} at {w}x{h}");
-        }
+        let rows = rows(&app_with(synthetic()), w, h);
+        let row = |id: &str| rows.iter().find(|r| r.contains(id)).unwrap().clone();
+        assert!(row("p2  ").contains('✓'), "{w}x{h}");
+        assert!(row("p3  ").contains('▶'), "{w}x{h}");
+        assert!(row("p4  ").contains('·'), "{w}x{h}");
         assert!(all.contains("p1  a needs you") && all.contains("p2  acceptance gaps"));
         assert!(all.contains("p3  b running  0/2") && all.contains("p4  approved"));
         assert!(all.contains("planner running  planning goal run-1-1"));
@@ -362,9 +364,17 @@ fn thirty_tasks_show_thirty_marks() {
         plans: vec![plan("p1", tasks)],
         ..Queue::default()
     };
-    let rows = rows(&app_with(q), 140, 40);
-    let row = rows.iter().find(|r| r.contains("p1")).unwrap();
-    assert_eq!(row.chars().filter(|c| "✓·".contains(*c)).count(), 30);
+    let app = app_with(q);
+    at_sizes(|w, h| {
+        let rows = rows(&app, w, h);
+        let row = rows.iter().find(|r| r.contains("p1")).unwrap();
+        let marks = row.chars().filter(|c| "✓·".contains(*c)).count();
+        // Where the marks do not all fit, none is drawn.
+        assert!(marks == 30 || marks == 0, "{marks} marks at {w}x{h}");
+        if w == 140 {
+            assert_eq!(marks, 30);
+        }
+    });
 }
 
 #[test]
@@ -437,24 +447,29 @@ fn a_refresh_moving_the_selection_between_groups_keeps_it_and_the_draft() {
     app.set_queue(q);
     assert_eq!(selected(&app), plan_item("p2"));
     assert_eq!(app.stack[0].scroll, 3);
+    // The viewport is the stored one: line 3 is the first body line drawn.
+    assert!(rows(&app, 80, 24)[1].contains("Waiting · 1"));
     assert_eq!((app.input.as_str(), &app.mode), ("a draft", &Mode::Write));
     assert_eq!(app.notice, None);
 }
 
 #[test]
 fn the_scroll_follows_the_selection_only_as_far_as_needed() {
-    let ids: Vec<String> = (0..40).map(|i| format!("p{i:02}")).collect();
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let mut app = app_with(waiting_plans(&ids));
-    let _ = rows(&app, 80, 24); // the first draw learns the body height
-    for _ in 0..30 {
-        press(&mut app, KeyCode::Char('j'));
-    }
-    let h = app.body_height.get();
-    let scroll = app.stack[0].scroll;
-    // Three headings come first, then the rows: row 30 is on line 33.
-    assert_eq!(scroll, 33 + 1 - h);
-    assert!(rows(&app, 80, 24).join("\n").contains("> p30"));
-    press(&mut app, KeyCode::Char('k'));
-    assert_eq!(app.stack[0].scroll, scroll);
+    at_sizes(|w, h| {
+        let ids: Vec<String> = (0..60).map(|i| format!("p{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut app = app_with(waiting_plans(&ids));
+        let _ = rows(&app, w, h); // the first draw learns the body height
+        for _ in 0..50 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let body = app.body_height.get();
+        assert!(body > 0 && body < 53, "{w}x{h}");
+        let scroll = app.stack[0].scroll;
+        // Three headings come first, then the rows: row 50 is on line 53.
+        assert_eq!(scroll, 53 + 1 - body);
+        assert!(rows(&app, w, h).join("\n").contains("> p50"));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.stack[0].scroll, scroll);
+    });
 }

@@ -165,7 +165,6 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
     let groups = dispatch::groups(&app.queue);
     let selected = app.stack.last().and_then(|d| d.selected.as_ref());
     let mut lines: Vec<(Line, bool)> = Vec::new();
-    let mut selected_line = None;
     for (group, rows) in &groups {
         let title = format!("{} · {}", group.title(), rows.len());
         lines.push((
@@ -174,9 +173,6 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
         ));
         for row in rows {
             let is_sel = selected == Some(&row.item());
-            if is_sel {
-                selected_line = Some(lines.len());
-            }
             let sel = if is_sel { "> " } else { "  " };
             let line = match row {
                 DispatchRow::Plan(p) => plan_line(sel, p, width),
@@ -188,11 +184,12 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
             lines.push((line, is_sel));
         }
     }
-    let mut scroll = app.stack.last().map_or(0, |d| d.scroll);
-    scroll = scroll.min(lines.len().saturating_sub(1));
-    if let (Some(line), true) = (selected_line, height > 0) {
-        scroll = visible(scroll, line, height);
-    }
+    // The stored scroll is the first line drawn; only keys move it.
+    let scroll = app
+        .stack
+        .last()
+        .map_or(0, |d| d.scroll)
+        .min(lines.len().saturating_sub(1));
     for (i, (line, is_sel)) in lines.into_iter().skip(scroll).take(height).enumerate() {
         let mut p = Paragraph::new(line);
         if is_sel {

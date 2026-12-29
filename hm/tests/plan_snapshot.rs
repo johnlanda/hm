@@ -186,3 +186,241 @@ fn unknown_ids_are_refused() {
     }
     assert_eq!(listing(&repo), before);
 }
+
+// ---- the live join ----
+
+use hm::approval;
+use hm::queue::Approval;
+use hm::work;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A repository that can approve plans; `stack` is `work.stack`.
+fn live_repo(label: &str, stack: bool) -> (TempDir, PathBuf) {
+    let (t, repo) = self::repo(label);
+    std::fs::create_dir_all(repo.join(".hm")).unwrap();
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    git(&repo, &["remote", "add", "origin", "/nowhere/remote.git"]);
+    let config = format!(
+        "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 12\n  stack: {stack}\n{}",
+        "publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n"
+    );
+    std::fs::write(repo.join(".hm/config.yaml"), config).unwrap();
+    (t, repo)
+}
+
+fn rows(repo: &Path, id: &str) {
+    let plan = plan::load_stored(id, repo).unwrap();
+    work::ensure_tasks(&mut approval::open(repo).unwrap(), id, &plan).unwrap();
+}
+
+fn set(repo: &Path, id: &str, key: &str, state: &str, url: Option<&str>) {
+    approval::open(repo)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state = ?3, pr_url = ?4 WHERE plan_id = ?1 AND key = ?2",
+            rusqlite::params![id, key, state, url],
+        )
+        .unwrap();
+}
+
+fn all_states(repo: &Path, id: &str, state: &str) {
+    for k in [
+        "requirements-section",
+        "plan-mark",
+        "planner-from-goal",
+        "review-prompt",
+        "docs",
+    ] {
+        set(repo, id, k, state, None);
+    }
+}
+
+const PR: &str = "https://github.com/org/repo/pull/1";
+
+fn chain(keys: &[(&str, &[&str])]) -> String {
+    let mut y = String::from("version: 1\ntasks:\n");
+    for (k, n) in keys {
+        y += &task(k, n);
+    }
+    y
+}
+
+#[test]
+fn diamond_live() {
+    let (_t, repo) = live_repo("snap-diamond-live", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    all_states(&repo, &id, "merged");
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    for t in &s.tasks {
+        assert_eq!(t.live.as_ref().unwrap().state, "merged", "{}", t.key);
+        assert_eq!(t.wait, None, "{}", t.key);
+    }
+    assert_eq!(s.tasks[4].needs, ["planner-from-goal", "review-prompt"]);
+    assert!(s.orphans.is_empty() && s.diagnostics.is_empty());
+}
+
+#[test]
+fn missing_row_is_not_invented() {
+    let (_t, repo) = live_repo("snap-norow", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert_eq!(s.tasks.len(), 5);
+    for t in &s.tasks {
+        assert_eq!((&t.live, &t.wait), (&None, &None), "{}", t.key);
+    }
+}
+
+#[test]
+fn orphan_row_is_reported() {
+    let (_t, repo) = live_repo("snap-orphan", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    approval::open(&repo)
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (plan_id, key, state) VALUES (?1, 'gone', 'cancelled')",
+            [&id],
+        )
+        .unwrap();
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert_eq!(s.orphans.len(), 1);
+    assert_eq!(s.orphans[0].key, "gone");
+    assert_eq!(
+        s.diagnostics,
+        [plan_snapshot::Diagnostic::OrphanRow {
+            key: "gone".into(),
+            state: "cancelled".into()
+        }]
+    );
+    assert!(s.tasks.iter().all(|t| t.key != "gone"));
+}
+
+#[test]
+fn waits_are_kept_apart_from_needs() {
+    for stack in [true, false] {
+        let (_t, repo) = live_repo("snap-waits", stack);
+        let text = chain(&[("a", &[]), ("b", &["a"])]);
+        let id = plan::store_in(&repo, text.as_bytes(), None).unwrap();
+        approval::approve(&repo, &id).unwrap();
+        rows(&repo, &id);
+        let child = |repo: &Path| {
+            plan_snapshot::read(repo, &id, None)
+                .unwrap()
+                .tasks
+                .remove(1)
+        };
+        set(&repo, &id, "a", "pr_open", Some(PR));
+        let b = child(&repo);
+        assert_eq!(b.needs, ["a"]);
+        if stack {
+            assert_eq!(b.wait, None);
+        } else {
+            assert_eq!(b.wait.unwrap().waits_for.unwrap().until, "merged");
+        }
+        if stack {
+            set(&repo, &id, "a", "running", None);
+            let b = child(&repo);
+            assert_eq!(b.needs, ["a"]);
+            assert_eq!(b.wait.unwrap().waits_for.unwrap().until, "pull_request");
+        }
+    }
+}
+
+#[test]
+fn closed_work_db_gets_no_sidecar_files() {
+    let (_t, repo) = live_repo("snap-sidecar", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    rows(&repo, &id);
+    let db = approval::db_path(&repo).unwrap();
+    let sidecar = |s: &str| PathBuf::from(format!("{}{s}", db.display()));
+    assert!(!sidecar("-wal").exists());
+    let s = plan_snapshot::read(&repo, &id, None).unwrap();
+    assert!(s.tasks[0].live.is_some());
+    assert!(!sidecar("-wal").exists() && !sidecar("-shm").exists());
+}
+
+#[test]
+fn plan_status_is_copied() {
+    let (_t, repo) = live_repo("snap-status", true);
+    let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+    let st = plan_snapshot::read(&repo, &id, None)
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st.approval, Approval::NotApproved);
+    assert!(!st.finished);
+    approval::approve(&repo, &id).unwrap();
+    rows(&repo, &id);
+    all_states(&repo, &id, "merged");
+    let st = plan_snapshot::read(&repo, &id, None)
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st.approval, Approval::Approved);
+    assert!(st.finished);
+    assert!(st.approval_id.is_some() && st.approved_at.is_some());
+}
+
+#[test]
+fn wal_without_shm_is_not_read() {
+    for name in ["work.db", "backlog.db"] {
+        let (_t, repo) = live_repo("snap-wal", true);
+        let id = plan::store_in(&repo, diamond().as_bytes(), Some(GOAL.as_bytes())).unwrap();
+        rows(&repo, &id);
+        let dir = approval::db_path(&repo)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        if name == "backlog.db" {
+            std::fs::write(dir.join("backlog.db"), b"").unwrap();
+        }
+        std::fs::write(dir.join(format!("{name}-wal")), b"").unwrap();
+        let before = listing(&dir);
+        let s = plan_snapshot::read(&repo, &id, None).unwrap();
+        assert_eq!(s.tasks.len(), 5);
+        assert!(s.tasks.iter().all(|t| t.live.is_none() && t.wait.is_none()));
+        assert_eq!(s.status, None);
+        assert_eq!(s.diagnostics.len(), 1, "{name}");
+        assert!(matches!(
+            s.diagnostics[0],
+            plan_snapshot::Diagnostic::LiveUnreadable { .. }
+        ));
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+}
+
+#[test]
+fn cross_plan_wait() {
+    let (_t, repo) = live_repo("snap-cross", true);
+    let p1 = plan::store_in(&repo, chain(&[("a", &[])]).as_bytes(), None).unwrap();
+    let p2 = plan::store_in(&repo, chain(&[("a", &[]), ("b", &[])]).as_bytes(), None).unwrap();
+    for id in [&p1, &p2] {
+        approval::approve(&repo, id).unwrap();
+        rows(&repo, id);
+    }
+    set(&repo, &p1, "a", "pr_open", Some(PR));
+    let s = plan_snapshot::read(&repo, &p2, None).unwrap();
+    let a = &s.tasks[0];
+    let w = a.wait.as_ref().unwrap().waits_for.as_ref().unwrap();
+    assert_eq!(w.plan, p1);
+    assert_eq!(w.until, "merged");
+    assert!(a.needs.is_empty());
+}

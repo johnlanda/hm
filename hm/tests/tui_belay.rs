@@ -140,3 +140,23 @@ fn the_launch_screen_is_the_same_in_both_layouts() {
         assert_eq!(buffer(&belay, w, h), buffer(&classic, w, h));
     });
 }
+
+#[test]
+fn a_long_repository_name_gives_way_to_the_supervisor_state() {
+    at_sizes(|w, h| {
+        let name = format!("{}日本語", "a-repository-name-".repeat(8));
+        let mut app = App::new(name);
+        let mut queue = Queue::default();
+        queue.supervisor = Some(hm::queue::SupervisorInfo {
+            scope: "repository",
+            plan: None,
+            watch: false,
+            pid: 1,
+            stale: true,
+        });
+        app.set_queue(queue);
+        let row = rows(&app, w, h).remove(0);
+        assert!(row.trim_end().ends_with("! supervisor runs an older build"));
+        assert!(row.contains('…') && row.contains("› Dispatch"));
+    });
+}

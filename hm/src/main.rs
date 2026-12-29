@@ -140,10 +140,10 @@ USAGE
       prints one JSON object instead.
   hm tui [--repo <path>] [--run-root <path>] [--classic]
       --classic shows the earlier layout of queue, chat and evidence.
-      A prototype of Belay. Open one terminal window with the queue, a chat with
-      Claude and the evidence for the selected entry. The chat runs under
-      the session hook, so it reads and changes nothing. A plan is approved
-      there by typing its id.
+      A prototype of Belay in one terminal window. With --classic the window
+      shows the queue, a chat with Claude and the evidence for the selected
+      entry; the chat runs under the session hook, so it reads and changes
+      nothing, and a plan is approved there by typing its id.
   hm stats [--repo <path>] [--plan <id>] [--json]
       Show outcome figures per plan and task from the work database and the
       run databases of its attempts: tasks by state, attempts, first-round

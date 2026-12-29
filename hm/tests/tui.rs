@@ -387,9 +387,9 @@ fn a_new_queue_keeps_the_selection_on_the_same_entry() {
     assert_eq!(app.selected_row(), Some(Row::Plan(2)));
     assert_eq!(app.selected, 2);
 
-    let mut app = App::new("r");
-    app.classic = true;
-    assert!(screen(&app, 130, 32).contains("Reading the queue"));
+    let mut unread = App::new("r");
+    unread.classic = true;
+    assert!(screen(&unread, 130, 32).contains("Reading the queue"));
     app.set_queue(Queue::default());
     assert_eq!(app.selected_row(), None);
     assert!(screen(&app, 130, 32).contains("No plans."));

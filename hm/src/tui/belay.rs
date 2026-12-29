@@ -83,20 +83,25 @@ pub fn draw(f: &mut Frame, app: &App) {
     let row = |y: u16| Rect::new(area.x + pad, area.y + y, inner_w, 1);
 
     // Row 0: the breadcrumb, with the supervisor state at the right padding.
-    let crumbs = Line::from(vec![
-        Span::styled("BELAY", Style::new().add_modifier(Modifier::BOLD)),
-        Span::raw(format!(" {} › ", app.repo_name)),
-        Span::styled("Dispatch", Style::new().add_modifier(Modifier::BOLD)),
-    ]);
-    f.render_widget(Paragraph::new(crumbs), row(0));
+    // The state keeps its place; the repository name gives way to it.
     let state = state(app);
-    let w = state.width() as u16;
-    let left = crumbs_width(app);
-    // The state yields to the breadcrumb when the two do not fit.
-    if w + 2 + left <= inner_w {
-        let r = Rect::new(area.x + pad + inner_w - w, area.y, w, 1);
-        f.render_widget(Paragraph::new(Line::from(state)), r);
-    }
+    let w = (state.width() as u16).min(inner_w);
+    let crumb_w = inner_w.saturating_sub(w + 2);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    // The cells of "BELAY", two spaces, "›" and "Dispatch", and one space more.
+    const FIXED: usize = 5 + 2 + 1 + 8 + 1;
+    let repo = truncate(&app.repo_name, (crumb_w as usize).saturating_sub(FIXED));
+    let crumbs = Line::from(vec![
+        Span::styled("BELAY", bold),
+        Span::raw(format!(" {repo} › ")),
+        Span::styled("Dispatch", bold),
+    ]);
+    f.render_widget(
+        Paragraph::new(crumbs),
+        Rect::new(area.x + pad, area.y, crumb_w, 1),
+    );
+    let r = Rect::new(area.x + pad + inner_w - w, area.y, w, 1);
+    f.render_widget(Paragraph::new(Line::from(state)), r);
 
     // The last row: the shortcuts, cut at the right edge.
     if area.height >= 2 {
@@ -134,10 +139,23 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
-fn crumbs_width(app: &App) -> u16 {
-    format!("BELAY {} › Dispatch", app.repo_name)
-        .chars()
-        .count() as u16
+/// `text` cut to at most `max` terminal cells, ending in `…` when cut.
+fn truncate(text: &str, max: usize) -> String {
+    if Span::raw(text).width() <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        out.push(c);
+        if Span::raw(out.as_str()).width() + 1 > max {
+            out.pop();
+            break;
+        }
+    }
+    if max > 0 {
+        out.push('…');
+    }
+    out
 }
 
 fn draw_keys(f: &mut Frame, body: Rect) {

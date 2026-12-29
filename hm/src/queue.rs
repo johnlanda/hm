@@ -5,7 +5,7 @@
 //! other source is the stored plan. It runs no `gh` command. A plan's approval
 //! is whatever `approval::verify` says.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, TryLockError};
 use std::os::unix::ffi::OsStringExt;
@@ -55,6 +55,9 @@ pub struct QueuedTask {
     /// The plan's title; `None` for a task the plan does not list.
     pub title: Option<String>,
     pub state: String,
+    /// True when the entry came from a row of the `tasks` table; false for the
+    /// `planned` placeholder of a listed task with no row.
+    pub has_row: bool,
     pub waits_on: Option<String>,
     /// The one task whose change ends the wait, when there is one.
     pub waits_for: Option<WaitsFor>,
@@ -613,11 +616,15 @@ fn snapshot(conn: Option<&Connection>) -> Result<Snapshot> {
 /// Whether starts are held for the repository. Reads only; a repository with
 /// no work database is not held.
 pub fn held(repo: &Path) -> Result<bool> {
+    held_with(repo, open_read_only)
+}
+
+fn held_with(repo: &Path, open: fn(&Path) -> Result<Connection>) -> Result<bool> {
     let db = git::common_dir(repo)?.join("hm").join("work.db");
     if !db.is_file() {
         return Ok(false);
     }
-    work::is_held(&open_read_only(&db)?)
+    work::is_held(&open(&db)?)
 }
 
 /// The ids of every plan that is stored or has rows or an approval in the work
@@ -689,7 +696,7 @@ fn supervisor_of(dir: &Path) -> Result<Option<SupervisorInfo>> {
     if !lock_held(&dir.join("work.lock")) || !db.is_file() {
         return Ok(None);
     }
-    let Some(r) = work::read_supervisor(&open_read_only(&db)?)? else {
+    let Some(r) = work::read_supervisor(&open_run_db(&db)?)? else {
         return Ok(None);
     };
     // A record left by a killed supervisor names a process that is gone.
@@ -715,7 +722,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     // The plans and the list of what waits on the person are read in one
     // transaction, so a task that moves meanwhile is in one place only.
     let conn = if db.is_file() {
-        let c = open_read_only(&db)?;
+        let c = open_run_db(&db)?;
         c.execute_batch("BEGIN")?;
         Some(c)
     } else {
@@ -734,7 +741,7 @@ pub fn gather(repo: &Path, run_root: Option<&Path>) -> Result<Queue> {
     let remains = !covered && db.is_file() && work_remains(repo, &db, &plans)?;
     Ok(Queue {
         needs_you,
-        held: held(repo)?,
+        held: held_with(repo, open_run_db)?,
         supervisor_needed: remains,
         supervisor,
         supervisor_waiting,
@@ -1311,7 +1318,7 @@ fn clean_refusal(
 /// verifies, with the work database `db` opened read-only. A database from
 /// before the task tables existed has none; any other failure is an error.
 fn work_remains(repo: &Path, db: &Path, plans: &[QueuedPlan]) -> Result<bool> {
-    let mut conn = open_read_only(db)?;
+    let mut conn = open_run_db(db)?;
     let has_tasks: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
         [],
@@ -1478,6 +1485,7 @@ fn plans(
             _ => None,
         };
         let mut db_rows = snap.rows.get(&id).cloned().unwrap_or_default();
+        let row_keys: HashSet<String> = db_rows.iter().map(|(r, _)| r.key.clone()).collect();
         // The plan's tasks in its order (one with no row yet is `planned`, as
         // the supervisor will make it), then the rows it does not list.
         let mut listed: Vec<(Option<String>, TaskRecord)> = Vec::new();
@@ -1666,6 +1674,7 @@ fn plans(
                         .map(|t| t.text.clone()),
                     actions,
                     proposal,
+                    has_row: row_keys.contains(&row.key),
                     key: row.key,
                     title,
                     state: row.state,

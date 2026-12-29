@@ -7,7 +7,8 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::{plan, plan_review};
+use crate::queue::{self, QueuedTask};
+use crate::{approval, plan, plan_review};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanSnapshot {
@@ -18,6 +19,22 @@ pub struct PlanSnapshot {
     pub tasks: Vec<PlannedTask>,
     /// None: the plan has no `criteria`.
     pub criteria: Option<Vec<PlannedCriterion>>,
+    /// The plan as `queue::gather` reports it; `None` when that call failed
+    /// or lists no such plan.
+    pub status: Option<PlanStatus>,
+    /// Queue entries the stored plan does not list.
+    pub orphans: Vec<LiveTask>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The plan-level facts of `queue::QueuedPlan`, copied unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStatus {
+    pub approval: crate::queue::Approval,
+    pub finished: bool,
+    pub halted: Option<String>,
+    pub approval_id: Option<i64>,
+    pub approved_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +44,75 @@ pub struct PlannedTask {
     pub paths: Vec<String>,
     /// The task's `needs` exactly as stored, in stored order.
     pub needs: Vec<String>,
+    /// `None` when the task has no row in the work database.
+    pub live: Option<LiveTask>,
+    /// `None` when the task has no row or the queue reports no wait.
+    pub wait: Option<CurrentWait>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTask {
+    pub key: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub attempt: Option<i64>,
+    pub blocking_per_round: Option<Vec<u32>>,
+    pub pr_url: Option<String>,
+    pub parent: Option<String>,
+    /// QueuedTask.conflicts_with, copied.
+    pub conflicts_with: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentWait {
+    pub text: String,
+    pub waits_for: Option<crate::waits::WaitsFor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Diagnostic {
+    OrphanRow { key: String, state: String },
+    LiveUnreadable { reason: String },
+}
+
+fn live_of(t: &QueuedTask) -> LiveTask {
+    LiveTask {
+        key: t.key.clone(),
+        state: t.state.clone(),
+        reason: t.reason.clone(),
+        attempt: t.attempt,
+        blocking_per_round: t.blocking_per_round.clone(),
+        pr_url: t.pr_url.clone(),
+        parent: t.parent.clone(),
+        conflicts_with: t.conflicts_with.clone(),
+    }
+}
+
+/// Why reading the work or backlog database could create a file beside it,
+/// when it could.
+fn sidecar_risk(repo: &Path) -> Option<String> {
+    let work = match approval::db_path(repo) {
+        Ok(p) => p,
+        Err(_) => return None, // `gather` reports it
+    };
+    let dir = work.parent()?;
+    for name in ["work.db", "backlog.db"] {
+        let db = dir.join(name);
+        if !db.exists() {
+            continue;
+        }
+        if db.to_str().is_none() {
+            return Some(format!("the path of {name} is not UTF-8"));
+        }
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut shm = db.as_os_str().to_owned();
+        shm.push("-shm");
+        if Path::new(&wal).exists() && !Path::new(&shm).exists() {
+            return Some(format!("{name}-wal exists without {name}-shm"));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +128,10 @@ pub enum Mapping {
     Already(String),
 }
 
-/// The structure of the stored plan `id` of `repo`. `run_root` is kept for
-/// the live join a later change adds.
-pub fn read(repo: &Path, id: &str, _run_root: Option<&Path>) -> Result<PlanSnapshot> {
+/// The stored plan `id` of `repo`: its structure, joined with the facts and
+/// waits one `queue::gather` call reports. A task with no row has no live
+/// state and no wait.
+pub fn read(repo: &Path, id: &str, run_root: Option<&Path>) -> Result<PlanSnapshot> {
     let dir = plan::stored_dir(repo, id)?;
     if !dir.join("plan.yaml").is_file() {
         bail!("{id} is not a stored plan");
@@ -55,16 +142,58 @@ pub fn read(repo: &Path, id: &str, _run_root: Option<&Path>) -> Result<PlanSnaps
     let goal_first_line = fs::read_to_string(dir.join("goal.md"))
         .ok()
         .map(|g| g.lines().next().unwrap_or_default().to_string());
+    let mut diagnostics = Vec::new();
+    let queued = match sidecar_risk(repo) {
+        Some(reason) => Err(anyhow!("not read, it could create files: {reason}")),
+        None => queue::gather(repo, run_root),
+    };
+    let queued = match queued {
+        Ok(q) => q.plans.into_iter().find(|p| p.id == id),
+        Err(e) => {
+            let reason = format!("{e:#}").lines().collect::<Vec<_>>().join(" ");
+            diagnostics.push(Diagnostic::LiveUnreadable { reason });
+            None
+        }
+    };
+    let status = queued.as_ref().map(|p| PlanStatus {
+        approval: p.approval,
+        finished: p.finished,
+        halted: p.halted.map(str::to_string),
+        approval_id: p.approval_id,
+        approved_at: p.approved_at,
+    });
+    let entries: &[QueuedTask] = queued.as_ref().map_or(&[], |p| &p.tasks);
     let tasks = plan
         .tasks
         .iter()
-        .map(|t| PlannedTask {
-            key: t.key.clone(),
-            title: t.title.clone(),
-            paths: t.paths.clone(),
-            needs: t.needs.clone(),
+        .map(|t| {
+            let entry = entries
+                .iter()
+                .find(|e| e.key == t.key && e.title.is_some() && e.has_row);
+            PlannedTask {
+                key: t.key.clone(),
+                title: t.title.clone(),
+                paths: t.paths.clone(),
+                needs: t.needs.clone(),
+                live: entry.map(live_of),
+                wait: entry.and_then(|e| {
+                    Some(CurrentWait {
+                        text: e.waits_on.clone()?,
+                        waits_for: e.waits_for.clone(),
+                    })
+                }),
+            }
         })
         .collect();
+    let orphans: Vec<LiveTask> = entries
+        .iter()
+        .filter(|e| e.title.is_none())
+        .map(live_of)
+        .collect();
+    diagnostics.extend(orphans.iter().map(|o| Diagnostic::OrphanRow {
+        key: o.key.clone(),
+        state: o.state.clone(),
+    }));
     let criteria = plan
         .criteria
         .as_ref()
@@ -91,5 +220,8 @@ pub fn read(repo: &Path, id: &str, _run_root: Option<&Path>) -> Result<PlanSnaps
         goal_first_line,
         tasks,
         criteria,
+        status,
+        orphans,
+        diagnostics,
     })
 }

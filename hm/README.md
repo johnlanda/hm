@@ -438,3 +438,5 @@ A thread records findings in `run.db` from two sources, and copies them into the
 - A turn is cut off at `--turn-mins`; a cut-off turn counts as a failed claim.
 - When a child exits or is killed at its time limit, a process it started that still holds its output pipes is not killed (no process groups or signals to other processes are used); `hm` waits 2 seconds for the output, then returns with what it has and leaves the readers behind. Output such a process writes later is lost.
 - One thread per run folder, and one engine per thread. `hm run` and `hm resume` take an exclusive lock on `run.lock` in the run folder and hold it until the process exits; a second one retries for up to 1 second, then fails, naming the folder. It is an OS advisory lock, so a crash or `kill -9` releases it with no cleanup. `status`, `notice`, `log` and `check` do not take it (so they work while an engine runs), which also means `notice --ack` is not excluded. Advisory locks may not work on some network filesystems.
+
+The contract of the read-only plan snapshot (`plan_snapshot::read`) is in [docs/plan-snapshot.md](docs/plan-snapshot.md).

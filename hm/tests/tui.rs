@@ -31,6 +31,7 @@ fn task(key: &str, state: &str) -> QueuedTask {
         cleanup: Vec::new(),
         actions: Vec::new(),
         proposal: None,
+        has_row: true,
     }
 }
 
@@ -46,6 +47,7 @@ fn plan(id: &str, approval: Approval, tasks: Vec<QueuedTask>) -> QueuedPlan {
         review: None,
         reviews: None,
         review_dir: None,
+        base_branch: None,
         tasks,
         actions: Vec::new(),
         goal_first_line: Some(format!("The goal of {id}")),

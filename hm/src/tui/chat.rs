@@ -1,11 +1,14 @@
 //! One turn of the chat: `claude -p` with the session hook, read as it runs.
 //!
 //! Each turn is its own process that resumes the session of the turn before.
-//! The hook is the one `hm session install` writes, passed on the command
-//! line, so the chat can read the repository and the queue and can change
-//! nothing: approving, publishing and merging stay keys of the window.
+//! The hook is `hm hook pre-tool --chat`, passed on the command line, and
+//! no settings files or MCP servers are loaded, so the chat can read the
+//! repository and the queue and can change nothing: approving, publishing and
+//! merging stay keys of the window. The message goes in on stdin, so a
+//! leading `-` is never read as an option.
 
-use std::io::{BufRead, BufReader, Read};
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -48,7 +51,9 @@ impl Drop for Turn {
 
 /// What Claude is told on every turn: what the hook lets through, written
 /// out exactly, so that it does not find the limits by being refused; and
-/// the entry the person has selected.
+/// the entry the person has selected. Known limit: the hm and repository
+/// paths are written unquoted, so a path with a space or a character that
+/// session's `split_words` refuses is still rejected by the hook.
 pub fn system_prompt(repo: &Path, exe: &Path, context: &str) -> String {
     let (hm, repo) = (exe.display(), repo.display());
     format!(
@@ -64,10 +69,8 @@ command per call, with no pipe, redirection, `&&`, `;` or subshell:\n\
   {hm} plan check <plan file> --repo {repo}\n\
   {hm} status --run-dir <run folder>\n\
   {hm} peek --run-dir <run folder>\n\
-  {hm} pr --run-dir <run folder> --dry-run\n\
   {hm} backlog list --repo {repo}\n\
   {hm} backlog show --repo {repo} --id <number>\n\
-and the commands under `session.allow` in {repo}/.hm/config.yaml, word for word.\n\
 Approving, publishing, cleaning up, cancelling and merging are the person's, done with keys \
 in this window. When one is needed, say which; do not attempt it.\n\
 Answer in plain text without Markdown markup: the pane shows your text as written. Be brief.\n\n\
@@ -76,20 +79,15 @@ The person has this entry selected in the queue:\n{context}"
 }
 
 /// The command for one turn. `exe` is the `hm` that the hook runs.
-pub fn command(
-    repo: &Path,
-    text: &str,
-    session: Option<&str>,
-    exe: &Path,
-    context: &str,
-) -> Command {
+pub fn command(repo: &Path, session: Option<&str>, exe: &Path, context: &str) -> Command {
     let settings = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
-        "type": "command", "command": exe, "args": ["hook", "pre-tool", "--repo", repo],
+        "type": "command", "command": exe,
+        "args": ["hook", "pre-tool", "--repo", repo, "--chat"],
         "timeout": 30, "onFailure": "block"}]}]}});
     let mut cmd = Command::new("claude");
     cmd.arg("-p")
-        .arg(text)
         .args(["--output-format", "stream-json", "--verbose"])
+        .args(["--strict-mcp-config", "--setting-sources", ""])
         .args(["--settings", &settings.to_string()])
         .args(["--append-system-prompt", &system_prompt(repo, exe, context)])
         .current_dir(repo);
@@ -168,21 +166,32 @@ fn result_text(content: &Value) -> String {
 }
 
 /// Start a turn. `sink` gets each event from another thread, `Done` last.
+/// `path` is the PATH for claude; None leaves it as it is.
 pub fn start(
     repo: &Path,
     text: &str,
     session: Option<&str>,
     context: &str,
+    path: Option<&OsStr>,
     sink: impl Fn(ChatEvent) + Send + 'static,
 ) -> Result<Turn> {
-    let exe = std::env::current_exe().context("finding this executable")?;
-    let mut cmd = command(repo, text, session, &exe, context);
-    cmd.stdin(Stdio::null())
+    let exe = std::fs::canonicalize(std::env::current_exe().context("finding this executable")?)
+        .context("resolving this executable")?;
+    let mut cmd = command(repo, session, &exe, context);
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("starting claude")?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let text = text.to_owned();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(text.as_bytes());
+    });
     let program = exe.display().to_string();
     std::thread::spawn(move || {
         let mut any = false;
@@ -270,7 +279,6 @@ mod tests {
     fn the_command_carries_the_hook_and_resumes_the_session() {
         let cmd = command(
             Path::new("/r"),
-            "hello",
             Some("4f2a"),
             Path::new("/bin/hm"),
             "p42 acceptance gaps",
@@ -279,13 +287,20 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(&args[..2], ["-p", "hello"]);
+        assert_eq!(&args[..2], ["-p", "--output-format"]);
+        assert!(args.contains(&"--strict-mcp-config".to_owned()));
+        let at = args.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(args[at + 1], "");
+        assert!(!args.iter().any(|a| a == "hello"));
         assert_eq!(&args[args.len() - 2..], ["--resume", "4f2a"]);
         let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
         let settings: Value = serde_json::from_str(settings).unwrap();
         let hook = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
         assert_eq!(hook["command"], "/bin/hm");
-        assert_eq!(hook["args"], json!(["hook", "pre-tool", "--repo", "/r"]));
+        assert_eq!(
+            hook["args"],
+            json!(["hook", "pre-tool", "--repo", "/r", "--chat"])
+        );
         assert_eq!(hook["onFailure"], "block");
         let prompt = &args[args
             .iter()
@@ -293,9 +308,33 @@ mod tests {
             .unwrap()
             + 1];
         assert!(prompt.contains("\n/bin/hm queue --repo /r\n"), "{prompt}");
+        assert!(!prompt.contains("session.allow"), "{prompt}");
+        assert!(!prompt.contains("pr --run-dir"), "{prompt}");
         assert!(
             prompt.ends_with("selected in the queue:\np42 acceptance gaps"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_message_is_delivered_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hm-chat-stdin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        let body = "#!/bin/sh\nIFS= read -r line\nprintf '%s' \"$line\" > \"${0%/*}/in.txt\"\n\
+                    echo '{\"type\":\"result\",\"session_id\":\"s1\"}'\n";
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = move |ev| {
+            let _ = tx.send(ev);
+        };
+        let _turn = start(&dir, "--help me", None, "", Some(dir.as_os_str()), sink).unwrap();
+        let events: Vec<_> = rx.iter().take_while(|e| *e != ChatEvent::Done).collect();
+        assert_eq!(events, vec![ChatEvent::Session("s1".into())]);
+        let got = std::fs::read_to_string(dir.join("in.txt")).unwrap();
+        assert_eq!(got, "--help me");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

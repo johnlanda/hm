@@ -593,7 +593,14 @@ pub fn run(repo: &Path, run_root: Option<&Path>) -> Result<()> {
                     let sink = move |ev| {
                         let _ = tx.send(Msg::Chat(ev));
                     };
-                    match chat::start(&repo, &text, app.session.as_deref(), &app.context(), sink) {
+                    match chat::start(
+                        &repo,
+                        &text,
+                        app.session.as_deref(),
+                        &app.context(),
+                        None,
+                        sink,
+                    ) {
                         Ok(t) => turn = Some(t),
                         Err(e) => {
                             app.on_chat(chat::ChatEvent::Error(format!("{e:#}")));

@@ -132,8 +132,7 @@ fn run_inner_to(
         if started.elapsed() >= limit {
             timed_out = true;
             if group {
-                let pgid = format!("-{}", child.id());
-                let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+                kill_group(child.id());
             }
             let _ = child.kill();
             break child.wait()?;
@@ -219,6 +218,12 @@ impl Reader {
             .unwrap_or_default();
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+/// SIGKILL the process group whose leader is `pid`, as `kill -KILL -- -pid`.
+pub fn kill_group(pid: u32) {
+    let pgid = format!("-{pid}");
+    let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
 }
 
 /// Whether process `pid` exists, as `kill -0` says. Output is discarded.

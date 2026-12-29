@@ -18,11 +18,17 @@ pub fn read(repo: &Path, id: &str, run_root: Option<&Path>) -> Result<PlanSnapsh
 
 ## The id
 
-`id` must name a folder `hm/plans/<id>` of the repository's common Git
-directory that holds a `plan.yaml`. Anything else (`p99` with no such plan, an
-empty id, `../p1`, `/tmp`) is refused with `<id> is not a stored plan`, or with
-the id check's own error for a text that cannot be an id. A plan that exists but
-does not load is an error too; no snapshot is returned.
+An id is a lowercase `p` followed by one or more ASCII digits (`p1`, `p75`).
+Two refusals, with different texts:
+
+- a text that is not of that form (empty, `P1`, `p`, `x1`, `../p1`, `/tmp`) is
+  refused with `"<id>" is not a plan id`, the id shown in quotes as Rust debug
+  text, before any file is looked at;
+- a well-formed id whose folder `hm/plans/<id>` of the repository's common Git
+  directory has no `plan.yaml` is refused with `<id> is not a stored plan`
+  (for example `p99`).
+
+A plan that exists but does not load is an error too; no snapshot is returned.
 
 ## `revision`
 

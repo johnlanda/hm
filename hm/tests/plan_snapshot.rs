@@ -590,7 +590,13 @@ fn read_leaves_repository_unchanged() {
         )
         .unwrap();
     let dir = plan::stored_dir(&repo, &id).unwrap();
-    let rev = plan_snapshot::read(&repo, &id, None).unwrap().revision;
+    // The revision is computed directly, so no read comes before the listing.
+    let stored = plan::read_stored(&id, &repo).unwrap();
+    let rev = hm::plan_review::key(
+        &stored.bytes,
+        &plan::goal_state(&stored.plan.unwrap(), &dir),
+    )
+    .unwrap();
     acceptance::write_record(&dir, &record(&id, Some(rev), all_parts(&[]))).unwrap();
     // Every connection above was a temporary, closed before this listing.
     let before = full_listing(&repo);

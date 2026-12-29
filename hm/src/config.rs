@@ -262,6 +262,18 @@ fn describe(v: &Value) -> &'static str {
     }
 }
 
+/// Refuse `value` as the branch named by `key`: not a valid Git name, or
+/// `HEAD`, which `git check-ref-format --branch` refuses.
+pub fn check_branch(key: &str, value: &str) -> Result<()> {
+    if !valid_ref_name(value) {
+        bail!("{key}: {value:?} is not a valid Git name");
+    }
+    if value == "HEAD" {
+        bail!("{key}: \"HEAD\" is not a branch name; name the branch");
+    }
+    Ok(())
+}
+
 /// Whether `name` is a plausible Git ref name (`git check-ref-format`), so a
 /// typo is caught here and not by a later push. No Git is run.
 fn valid_ref_name(name: &str) -> bool {
@@ -382,15 +394,10 @@ impl Config {
                     p.repo
                 );
             }
-            for (key, value) in [("publish.remote", &p.remote), ("publish.branch", &p.branch)] {
-                if !valid_ref_name(value) {
-                    bail!("{key}: {value:?} is not a valid Git name");
-                }
+            if !valid_ref_name(&p.remote) {
+                bail!("publish.remote: {:?} is not a valid Git name", p.remote);
             }
-            // `git check-ref-format --branch` refuses this one name.
-            if p.branch == "HEAD" {
-                bail!("publish.branch: \"HEAD\" is not a branch name; name the branch");
-            }
+            check_branch("publish.branch", &p.branch)?;
         }
         Ok(())
     }

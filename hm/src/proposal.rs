@@ -439,7 +439,8 @@ pub fn preview(repo: &Path, plan_id: &str, task: &str) -> Result<serde_json::Val
         Ok(plan::render(t))
     };
     let (cfg, publish) = approval::publishing_config(repo)?;
-    let destination = approval::resolve(repo, &publish)?;
+    let base = plan::parse(amended.as_bytes(), "plan.yaml", i64::MAX)?.base_branch;
+    let destination = approval::resolve_for(repo, &publish, base.as_deref())?;
     Ok(serde_json::json!({
         "version": 1,
         "plan": plan_id,

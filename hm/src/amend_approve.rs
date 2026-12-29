@@ -42,7 +42,10 @@ pub fn approve_resolved(repo: &Path, stall: &proposal::Stall, e: &Expected) -> R
     let (plan_id, task) = (stall.plan_id.as_str(), stall.task.as_str());
     let amended = proposal::reworded(repo, stall)?;
     let (cfg, publish) = approval::publishing_config(repo)?;
-    let destination = approval::resolve(repo, &publish)?;
+    let base = plan::parse(amended.as_bytes(), "plan.yaml", i64::MAX)
+        .ok()
+        .and_then(|p| p.base_branch);
+    let destination = approval::resolve_for(repo, &publish, base.as_deref())?;
     let plan_hash = git::hash_bytes(repo, amended.as_bytes())?;
     let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
     let destination_hash = approval::destination_hash(repo, &destination)?;
@@ -140,7 +143,10 @@ fn repair(
         return Err(already());
     }
     let (cfg, publish) = approval::publishing_config(repo)?;
-    let destination = approval::resolve(repo, &publish)?;
+    let base = plan::parse(&row.amended, "plan.yaml", i64::MAX)
+        .ok()
+        .and_then(|p| p.base_branch);
+    let destination = approval::resolve_for(repo, &publish, base.as_deref())?;
     let config_hash = git::hash_bytes(repo, cfg.render()?.as_bytes())?;
     let destination_hash = approval::destination_hash(repo, &destination)?;
     let (prop, after) = (&row.proposal, &row.plan_after);

@@ -252,6 +252,31 @@ fn preview_lists_the_criteria_in_plan_order_and_only_when_there_are_some() {
     assert!(v.get("criteria").is_none());
 }
 
+#[test]
+fn base_branch_sets_the_destination_branch_and_the_approval_verifies() {
+    let dir = TempDir::new("plan-base-branch");
+    let repo = repo(&dir);
+    let plan = format!(
+        "version: 1\ngoal: goal.md\nbase_branch: poc-terminal\ntasks:\n{}",
+        task("a")
+    );
+    let v = preview_json(&dir, &repo, &plan);
+    assert_eq!(v["base_branch"], "poc-terminal");
+    assert_eq!(v["destination"]["branch"], "poc-terminal");
+    let o = hm(&["plan", "approve", "p1"], &repo);
+    assert!(o.status.success(), "{o:?}");
+    let approved = hm::approval::verify(&repo, "p1").unwrap();
+    assert_eq!(approved.destination.branch, "poc-terminal");
+
+    let dir = TempDir::new("plan-no-base-branch");
+    let repo = self::repo(&dir);
+    let plain = format!("version: 1\ngoal: goal.md\ntasks:\n{}", task("a"));
+    let v = preview_json(&dir, &repo, &plain);
+    assert!(v["base_branch"].is_null());
+    let publish = hm::config::load(&repo).unwrap().unwrap().publish.unwrap();
+    assert_eq!(v["destination"]["branch"], publish.branch);
+}
+
 fn stored(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let repo = repo(dir);
     let text = format!("version: 1\ngoal: goal.md\ntasks:\n{}", task("a"));

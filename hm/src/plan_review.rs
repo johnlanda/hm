@@ -251,7 +251,7 @@ pub fn review_within(
                     .publish
                     .as_ref()
                     .ok_or_else(|| anyhow!("the configuration has no `publish`"))?;
-                let d = crate::approval::resolve(repo, publish)?;
+                let d = crate::approval::resolve_for(repo, publish, plan.base_branch.as_deref())?;
                 git::fetch_destination(repo, &d.push_url, &d.branch)
             })();
             match fetched {

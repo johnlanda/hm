@@ -1237,10 +1237,34 @@ fn the_second_of_two_stacked_tasks_links_both_after_pr_create() {
     let calls = f.calls();
     let create = calls.find("pr\ncreate").unwrap();
     let link = calls
-        .find(&format!("stack\nlink\n{PARENT_URL}\n{URL}\n---"))
+        .find(&format!(
+            "stack\nlink\n--base\nmain\n{PARENT_URL}\n{URL}\n---"
+        ))
         .unwrap_or_else(|| panic!("{calls}"));
     assert!(create < link, "{calls}");
     assert_eq!(task_state(&f, "k"), "pr_open");
+}
+
+#[test]
+fn a_stack_link_passes_a_destination_other_than_main_as_base() {
+    let f = fixture(true);
+    stacked(&f, "pr_open", &f.later, "approved", Some("approved"));
+    parent_has_url(&f);
+    let path = f.run_dir.join("run.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["publish"]["branch"] = serde_json::json!("poc");
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let o = f.hm_no_repo(&[]);
+    assert!(o.status.success(), "{o:?}");
+    let calls = f.calls();
+    assert!(
+        calls.contains(&format!(
+            "stack\nlink\n--base\npoc\n{PARENT_URL}\n{URL}\n---"
+        )),
+        "{calls}"
+    );
+    assert!(!calls.contains("stack\nlink\n--base\nmain"), "{calls}");
 }
 
 #[test]
@@ -1257,7 +1281,7 @@ fn a_third_stacked_task_links_all_three_in_order() {
     );
     assert!(
         f.calls().contains(&format!(
-            "stack\nlink\n{PARENT_URL}\n{MIDDLE_URL}\n{URL}\n---"
+            "stack\nlink\n--base\nmain\n{PARENT_URL}\n{MIDDLE_URL}\n{URL}\n---"
         )),
         "{}",
         f.calls()

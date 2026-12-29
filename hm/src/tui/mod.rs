@@ -152,6 +152,8 @@ pub struct App {
     pub stack: Vec<Dest>,
     /// The other tab as it was left, with its selection and scroll.
     pub parked: Option<Dest>,
+    /// What a refresh found of the other tab, to say when it is shown.
+    pub parked_notice: Option<String>,
     /// The find text of Dispatch and of History.
     pub find_dispatch: String,
     pub find_history: String,
@@ -211,6 +213,7 @@ impl App {
                 scroll: 0,
             }],
             parked: None,
+            parked_notice: None,
             find_dispatch: String::new(),
             find_history: String::new(),
             paths: Default::default(),
@@ -504,6 +507,7 @@ impl App {
     /// The paths of plan `id` were read.
     pub fn on_paths(&mut self, id: String, paths: Vec<String>) {
         self.paths.insert(id, paths);
+        belay::paths_changed(self);
     }
 
     /// The thread that loads paths has ended.

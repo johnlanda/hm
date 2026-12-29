@@ -1213,10 +1213,12 @@ fn history_orders_by_finish_then_approval_then_id() {
         ],
         ..Queue::default()
     };
-    let mut app = history_app(q, 80, 24);
-    assert_eq!(ids_shown(&app, 80, 24), ["e", "b", "d", "c", "a"]);
-    press(&mut app, KeyCode::Char('G'));
-    assert_eq!(top_selected(&app), plan_item("a"));
+    at_sizes(|w, h| {
+        let mut app = history_app(q.clone(), w, h);
+        assert_eq!(ids_shown(&app, w, h), ["e", "b", "d", "c", "a"]);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(top_selected(&app), plan_item("a"));
+    });
 }
 
 #[test]
@@ -1279,19 +1281,21 @@ fn find_filters_by_id_goal_task_key_and_path() {
 
 #[test]
 fn enter_keeps_the_filter_and_backspace_edits_it() {
-    let mut app = history_app(sixty(), 80, 24);
-    type_find(&mut app, "p5x");
-    press(&mut app, KeyCode::Backspace);
-    assert_eq!(app.find_history, "p5");
-    assert_eq!(paging(&app, 80, 24), "rows 1-10 of 10");
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.mode, Mode::Normal);
-    assert_eq!(app.find_history, "p5");
-    // Typed keys are text only while the input is open.
-    press(&mut app, KeyCode::Char('j'));
-    assert_eq!(app.find_history, "p5");
-    let second = ids_shown(&app, 80, 24)[1].clone();
-    assert_eq!(top_selected(&app), Some(Item::Plan(second)));
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        type_find(&mut app, "p5x");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.find_history, "p5");
+        assert_eq!(paging(&app, w, h), "rows 1-10 of 10");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.find_history, "p5");
+        // Typed keys are text only while the input is open.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.find_history, "p5");
+        let second = ids_shown(&app, w, h)[1].clone();
+        assert_eq!(top_selected(&app), Some(Item::Plan(second)));
+    });
 }
 
 #[test]
@@ -1420,42 +1424,112 @@ fn a_refresh_removing_the_selected_plan_selects_its_neighbour_and_says_so() {
 
 #[test]
 fn a_refresh_reaches_the_tab_that_is_not_shown() {
-    let mut app = history_app(sixty(), 80, 24);
-    press(&mut app, KeyCode::Char('j'));
-    let sel = top_selected(&app);
-    press(&mut app, KeyCode::Char('h'));
-    let mut q = sixty();
-    q.plans.push(done("new", Some(99_999), None));
-    app.set_queue(q);
-    press(&mut app, KeyCode::Char('l'));
-    assert_eq!(top_selected(&app), sel);
-    // The page keeps its rows; the new plan is above it.
-    assert_eq!(ids_shown(&app, 80, 24)[0], by_finish(0));
-    assert!(paging(&app, 80, 24).starts_with("rows 2-"));
-    assert!(paging(&app, 80, 24).ends_with("of 61"));
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        press(&mut app, KeyCode::Char('j'));
+        let sel = top_selected(&app);
+        press(&mut app, KeyCode::Char('h'));
+        let mut q = sixty();
+        q.plans.push(done("new", Some(99_999), None));
+        app.set_queue(q);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(top_selected(&app), sel);
+        // The page keeps its rows; the new plan is above it.
+        assert_eq!(ids_shown(&app, w, h)[0], by_finish(0));
+        assert!(paging(&app, w, h).starts_with("rows 2-"));
+        assert!(paging(&app, w, h).ends_with("of 61"));
+    });
 }
 
 #[test]
 fn the_paths_are_asked_for_once_per_show_and_the_paging_line_says_so() {
-    let mut app = app_with(sixty());
-    assert!(app.take_paths_request().is_empty());
-    press(&mut app, KeyCode::Char('l'));
-    let ids = app.take_paths_request();
-    assert_eq!(ids.len(), 60);
-    assert!(app.paths_loading);
-    let _ = rows(&app, 140, 40);
-    assert!(paging(&app, 140, 40).ends_with("of 60  · paths loading"));
-    // Shown again while it runs: no second loader.
-    press(&mut app, KeyCode::Char('h'));
-    press(&mut app, KeyCode::Char('l'));
-    assert!(app.take_paths_request().is_empty());
-    app.on_paths("p00".into(), vec!["a".into()]);
-    app.on_paths_done();
-    assert!(!paging(&app, 140, 40).contains("loading"));
-    // A plan whose read failed is asked for again; the one loaded is not.
-    press(&mut app, KeyCode::Char('h'));
-    press(&mut app, KeyCode::Char('l'));
-    let again = app.take_paths_request();
-    assert_eq!(again.len(), 59);
-    assert!(!again.contains(&"p00".to_string()));
+    at_sizes(|w, h| {
+        let mut app = app_with(sixty());
+        assert!(app.take_paths_request().is_empty());
+        press(&mut app, KeyCode::Char('l'));
+        let ids = app.take_paths_request();
+        assert_eq!(ids.len(), 60);
+        assert!(app.paths_loading);
+        let _ = rows(&app, w, h);
+        assert!(paging(&app, w, h).ends_with("of 60  · paths loading"));
+        // Shown again while it runs: no second loader.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.take_paths_request().is_empty());
+        app.on_paths("p00".into(), vec!["a".into()]);
+        app.on_paths_done();
+        assert!(!paging(&app, w, h).contains("loading"));
+        // A plan whose read failed is asked for again; the one loaded is not.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('l'));
+        let again = app.take_paths_request();
+        assert_eq!(again.len(), 59);
+        assert!(!again.contains(&"p00".to_string()));
+    });
+}
+
+#[test]
+fn a_path_arriving_selects_the_row_it_makes_match() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        type_find(&mut app, "src/deep");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(top_selected(&app), None);
+        app.on_paths("p07".into(), vec!["hm/src/deep.rs".into()]);
+        assert_eq!(top_selected(&app), plan_item("p07"));
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert_eq!(app.stack.len(), 2, "{w}x{h}");
+    });
+}
+
+#[test]
+fn a_removal_on_the_tab_not_shown_is_said_when_it_is_shown() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        press(&mut app, KeyCode::Char('j'));
+        let gone = by_finish(1);
+        press(&mut app, KeyCode::Char('h'));
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != gone);
+        app.set_queue(q);
+        press(&mut app, KeyCode::Char('l'));
+        let said = format!("{gone} is no longer in History");
+        assert_eq!(app.notice, Some(said.clone()));
+        assert_eq!(top_selected(&app), plan_item(&by_finish(2)));
+        assert!(rows(&app, w, h).join("\n").contains(&said), "{w}x{h}");
+    });
+}
+
+#[test]
+fn the_notice_row_does_not_hide_the_selection_at_the_page_end() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        let k = page_size(&app);
+        for _ in 0..k - 1 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let gone = by_finish(k - 1);
+        assert_eq!(top_selected(&app), plan_item(&gone));
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != gone);
+        app.set_queue(q);
+        let next = by_finish(k);
+        assert_eq!(top_selected(&app), plan_item(&next));
+        let on = rows(&app, w, h)
+            .into_iter()
+            .find(|r| r.contains(&format!("> {next}")));
+        assert!(on.is_some(), "{w}x{h}");
+        // The same on the tab not shown: the notice comes with the switch.
+        press(&mut app, KeyCode::Char('h'));
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != gone && p.id != next);
+        app.set_queue(q);
+        press(&mut app, KeyCode::Char('l'));
+        let after = by_finish(k + 1);
+        assert_eq!(top_selected(&app), plan_item(&after));
+        let on = rows(&app, w, h)
+            .into_iter()
+            .find(|r| r.contains(&format!("> {after}")));
+        assert!(on.is_some(), "{w}x{h}");
+    });
 }

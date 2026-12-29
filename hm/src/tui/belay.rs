@@ -128,6 +128,34 @@ fn switch_tab(app: &mut App) {
     if to == Screen::History {
         app.paths_wanted = true;
     }
+    // What the tab could not say while it was away; the row it takes from
+    // the body must not hide the selection.
+    app.notice = app.parked_notice.take();
+    let height = app.body_height.get();
+    if let (true, true, Some(sel)) = (
+        app.notice.is_some(),
+        height > 0,
+        app.stack[0].selected.clone(),
+    ) {
+        let at = line_of_in(app, &to, &sel);
+        let find = find_in(&app.find_dispatch, &app.find_history, &to);
+        let h = match to {
+            Screen::History => history::page_size(height - 1, find),
+            _ => height - 1,
+        };
+        if let Some(at) = at {
+            let d = &mut app.stack[0];
+            d.scroll = visible(d.scroll, at, h.max(1));
+        }
+    }
+}
+
+/// The body line of `item` on tab `screen`; on History, its row.
+fn line_of_in(app: &App, screen: &Screen, item: &Item) -> Option<usize> {
+    match screen {
+        Screen::Dispatch => dispatch::line_of(&app.queue, &app.find_dispatch, item),
+        _ => items_of(app, screen).iter().position(|i| i == item),
+    }
 }
 
 /// A key press while the find text is typed.
@@ -703,10 +731,14 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
             find,
             paths: &app.paths,
             body_height: app.body_height.get(),
+            notice_shown: app.notice.is_some() || app.queue_error.is_some(),
         };
         let notice = reselect_dest(dest, &app.queue, queue, &lens);
         if i == top && notice.is_some() {
             app.notice = notice;
+        } else if i > top && notice.is_some() {
+            // Said when the tab is shown again.
+            app.parked_notice = notice;
         }
     }
     // A plan that has left the queue says so; no read of it is kept or awaited.
@@ -724,6 +756,8 @@ struct Lens<'a> {
     find: &'a str,
     paths: &'a HashMap<String, Vec<String>>,
     body_height: usize,
+    /// Whether a notice or a queue error takes a row of the body now.
+    notice_shown: bool,
 }
 
 /// The item of `new` nearest to `sel` in the order of `old`, the later one on
@@ -766,10 +800,35 @@ fn reselect_history(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) ->
         .as_ref()
         .and_then(|s| new.iter().position(|i| i == s));
     if let (Some(at), true) = (at, lens.body_height > 0) {
-        let page = history::page_size(lens.body_height, lens.find).max(1);
+        // A new notice takes a row from the body when none was shown.
+        let lost = usize::from(notice.is_some() && !lens.notice_shown);
+        let height = lens.body_height.saturating_sub(lost);
+        let page = history::page_size(height, lens.find).max(1);
         dest.scroll = visible(dest.scroll, at, page);
     }
     notice
+}
+
+/// The planned paths of a plan arrived: a History that had nothing selected,
+/// or had its selection filtered out, takes the first row now listed, and its
+/// page keeps the selection in view.
+pub(super) fn paths_changed(app: &mut App) {
+    let height = app.body_height.get();
+    let find = app.find_history.as_str();
+    let items = history::items(&app.queue, find, &app.paths);
+    let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
+    for dest in dests.filter(|d| d.screen == Screen::History) {
+        if !dest.selected.as_ref().is_some_and(|s| items.contains(s)) {
+            dest.selected = items.first().cloned();
+            dest.scroll = 0;
+        }
+        dest.scroll = dest.scroll.min(items.len().saturating_sub(1));
+        let at = (dest.selected.as_ref()).and_then(|s| items.iter().position(|i| i == s));
+        if let (Some(at), true) = (at, height > 0) {
+            let page = history::page_size(height, find).max(1);
+            dest.scroll = visible(dest.scroll, at, page);
+        }
+    }
 }
 
 fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Option<String> {

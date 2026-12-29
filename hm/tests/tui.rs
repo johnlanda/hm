@@ -4,7 +4,7 @@
 use hm::acceptance::{GateResult, Part, Record, ReviewResult, Status, Verdict};
 use hm::queue::{Approval, Need, PlanReview, Queue, QueuedAcceptance, QueuedPlan, QueuedTask};
 use hm::tui::chat::ChatEvent;
-use hm::tui::{App, Effect, Focus, Mode, Row, view};
+use hm::tui::{App, Effect, Focus, Mode, Row, Shown, view};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -323,6 +323,22 @@ fn a_plan_is_approved_only_by_typing_its_id() {
     );
 
     press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.is_some());
+    let shown = Shown {
+        plan: "p43".into(),
+        plan_hash: "ph".into(),
+        config_hash: "ch".into(),
+        destination_hash: "dh".into(),
+    };
+    app.shown = Some(shown.clone());
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.shown, None);
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.mode, Mode::Normal);
+    app.shown = Some(shown.clone());
+    press(&mut app, KeyCode::Char('A'));
     assert!(matches!(app.mode, Mode::Confirm { .. }));
     // Enter alone, a wrong id, and q do nothing.
     assert_eq!(press(&mut app, KeyCode::Enter), None);
@@ -337,7 +353,7 @@ fn a_plan_is_approved_only_by_typing_its_id() {
     type_text(&mut app, "p43");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(Effect::Approve("p43".into()))
+        Some(Effect::Approve(shown.clone()))
     );
     assert_eq!(app.mode, Mode::Normal);
 
@@ -345,6 +361,14 @@ fn a_plan_is_approved_only_by_typing_its_id() {
     press(&mut app, KeyCode::Char('A'));
     type_text(&mut app, "p43");
     assert_eq!(press(&mut app, KeyCode::Esc), None);
+    assert_eq!(app.mode, Mode::Normal);
+
+    let mut q = queue();
+    q.plans[2].actions = vec!["approve"];
+    app.set_queue(q);
+    press(&mut app, KeyCode::Char('j'));
+    app.shown = Some(shown);
+    press(&mut app, KeyCode::Char('A'));
     assert_eq!(app.mode, Mode::Normal);
 }
 

@@ -27,7 +27,11 @@ pub enum Mode {
     /// Keys go to the chat input.
     Write,
     /// Typing the plan id approves that plan; every other key is off.
-    Confirm { plan: String, typed: String },
+    Confirm {
+        plan: String,
+        typed: String,
+        shown: Shown,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,9 +95,18 @@ pub enum Effect {
     /// Load the transcript or the plan preview of the selected entry.
     LoadDetail,
     /// Approve this plan; the person typed its id.
-    Approve(String),
+    Approve(Shown),
     /// Gather the queue now.
     Refresh,
+}
+
+/// The plan preview a person read, with the hashes it carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub plan: String,
+    pub plan_hash: String,
+    pub config_hash: String,
+    pub destination_hash: String,
 }
 
 pub struct App {
@@ -116,6 +129,7 @@ pub struct App {
     pub chat_scroll: u16,
     /// The result of the last action, shown above the footer.
     pub notice: Option<String>,
+    pub shown: Option<Shown>,
     pub help: bool,
     /// Whether the terminal takes 24-bit colour; without it the accent is
     /// drawn in reverse video.
@@ -145,6 +159,7 @@ impl App {
             evidence_scroll: 0,
             chat_scroll: 0,
             notice: None,
+            shown: None,
             help: false,
             true_color: true,
             launch: None,
@@ -234,6 +249,7 @@ impl App {
             None => {
                 self.selected = self.selected.min(rows.len().saturating_sub(1));
                 self.detail = None;
+                self.shown = None;
                 self.evidence_scroll = 0;
             }
         }
@@ -258,6 +274,7 @@ impl App {
         if to != self.selected {
             self.selected = to;
             self.detail = None;
+            self.shown = None;
             self.evidence_scroll = 0;
         }
     }
@@ -331,7 +348,7 @@ impl App {
             };
         }
         match &mut self.mode {
-            Mode::Confirm { plan, typed } => {
+            Mode::Confirm { plan, typed, shown } => {
                 match key.code {
                     KeyCode::Esc => self.mode = Mode::Normal,
                     KeyCode::Backspace => {
@@ -339,9 +356,9 @@ impl App {
                     }
                     KeyCode::Char(c) => typed.push(c),
                     KeyCode::Enter if typed == plan => {
-                        let id = plan.clone();
+                        let shown = shown.clone();
                         self.mode = Mode::Normal;
-                        return Some(Effect::Approve(id));
+                        return Some(Effect::Approve(shown));
                     }
                     _ => {}
                 }
@@ -402,12 +419,20 @@ impl App {
             KeyCode::Char('r') => return Some(Effect::Refresh),
             KeyCode::Esc if self.chat_busy => return Some(Effect::Interrupt),
             KeyCode::Char('A') => match self.approvable() {
-                Some(plan) => {
-                    self.mode = Mode::Confirm {
-                        plan,
-                        typed: String::new(),
+                Some(plan) => match self.shown.clone().filter(|s| s.plan == plan) {
+                    Some(shown) => {
+                        self.mode = Mode::Confirm {
+                            plan,
+                            typed: String::new(),
+                            shown,
+                        }
                     }
-                }
+                    None => {
+                        self.notice = Some(format!(
+                            "Read what approving {plan} approves first: press enter, then A."
+                        ))
+                    }
+                },
                 None => self.notice = Some("The selected entry has no plan to approve.".into()),
             },
             _ => {}
@@ -479,18 +504,30 @@ fn load_detail(app: &App, repo: &Path) -> Result<(String, String)> {
     }
 }
 
-/// Approve the plan as the preview shows it now: the approval is refused if
-/// the plan, the configuration or the destination changes in between.
-fn approve(repo: &Path, id: &str) -> Result<String> {
-    let preview = crate::approval::preview(repo, id)?;
-    let field = |name: &str| preview[name].as_str().map(str::to_owned);
+fn shown_in(text: &str, id: String) -> Option<Shown> {
+    let preview: serde_json::Value = serde_json::from_str(text).ok()?;
+    let hash = |name: &str| preview[name].as_str().map(str::to_owned);
+    Some(Shown {
+        plan: id,
+        plan_hash: hash("plan_hash")?,
+        config_hash: hash("config_hash")?,
+        destination_hash: hash("destination_hash")?,
+    })
+}
+
+/// Approve the plan as the person read it: the approval is refused if the
+/// plan, the configuration or the destination changed since.
+fn approve(repo: &Path, shown: &Shown) -> Result<String> {
     let expected = crate::approval::Expected {
-        plan: field("plan_hash"),
-        config: field("config_hash"),
-        destination: field("destination_hash"),
+        plan: Some(shown.plan_hash.clone()),
+        config: Some(shown.config_hash.clone()),
+        destination: Some(shown.destination_hash.clone()),
     };
-    let done = crate::approval::approve_expecting(repo, id, &expected)?;
-    Ok(format!("Approved plan {id}: {} task(s).", done.tasks))
+    let done = crate::approval::approve_expecting(repo, &shown.plan, &expected)?;
+    Ok(format!(
+        "Approved plan {}: {} task(s).",
+        shown.plan, done.tasks
+    ))
 }
 
 /// Run the window until the person quits.
@@ -570,15 +607,15 @@ pub fn run(repo: &Path, run_root: Option<&Path>) -> Result<()> {
                     }
                 }
                 Some(Effect::LoadDetail) => {
-                    app.detail = Some(
-                        load_detail(&app, &repo)
-                            .unwrap_or_else(|e| ("could not be read".into(), format!("{e:#}"))),
-                    );
+                    let detail = load_detail(&app, &repo)
+                        .unwrap_or_else(|e| ("could not be read".into(), format!("{e:#}")));
+                    app.shown = app.approvable().and_then(|id| shown_in(&detail.1, id));
+                    app.detail = Some(detail);
                     app.evidence_scroll = 0;
                     app.focus = Focus::Evidence;
                 }
-                Some(Effect::Approve(id)) => {
-                    app.notice = Some(approve(&repo, &id).unwrap_or_else(|e| {
+                Some(Effect::Approve(shown)) => {
+                    app.notice = Some(approve(&repo, &shown).unwrap_or_else(|e| {
                         format!(
                             "Not approved: {}",
                             crate::notes::one_line(&format!("{e:#}"))

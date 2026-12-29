@@ -448,7 +448,7 @@ fn a_refresh_moving_the_selection_between_groups_keeps_it_and_the_draft() {
     assert_eq!(selected(&app), plan_item("p2"));
     assert_eq!(app.stack[0].scroll, 3);
     // The viewport is the stored one: line 3 is the first body line drawn.
-    assert!(rows(&app, 80, 24)[1].contains("Waiting · 1"));
+    at_sizes(|w, h| assert!(rows(&app, w, h)[1].contains("Waiting · 1"), "{w}x{h}"));
     assert_eq!((app.input.as_str(), &app.mode), ("a draft", &Mode::Write));
     assert_eq!(app.notice, None);
 }

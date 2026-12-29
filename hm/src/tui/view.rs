@@ -164,7 +164,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     draw_footer(f, app, footer);
     match &app.mode {
-        Mode::Confirm { plan, typed } => draw_confirm(f, app, body, plan, typed),
+        Mode::Confirm { plan, typed, .. } => draw_confirm(f, app, body, plan, typed),
         _ if app.help => draw_help(f, app, body),
         _ => {}
     }

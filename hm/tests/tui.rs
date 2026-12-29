@@ -4,7 +4,7 @@
 use hm::acceptance::{GateResult, Part, Record, ReviewResult, Status, Verdict};
 use hm::queue::{Approval, Need, PlanReview, Queue, QueuedAcceptance, QueuedPlan, QueuedTask};
 use hm::tui::chat::ChatEvent;
-use hm::tui::{App, Effect, Focus, Mode, Row, view};
+use hm::tui::{App, Effect, Focus, Mode, Row, Shown, view};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -305,6 +305,43 @@ fn in_write_mode_keys_are_text_and_enter_sends() {
     }
 }
 
+fn shown(plan: &str) -> Shown {
+    Shown {
+        plan: plan.into(),
+        plan_hash: "ph".into(),
+        config_hash: "ch".into(),
+        destination_hash: "dh".into(),
+    }
+}
+
+#[test]
+fn moving_the_selection_forgets_what_was_shown() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('k'));
+    app.shown = Some(shown("p43"));
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.shown, None);
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.is_some());
+}
+
+#[test]
+fn what_was_shown_for_one_plan_does_not_approve_another() {
+    let mut queue = queue();
+    queue.plans[2].actions = vec!["approve"];
+    let mut app = App::new("payments-api");
+    app.set_queue(queue);
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.approvable().as_deref(), Some("p44"));
+    app.shown = Some(shown("p43"));
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.notice.is_some());
+}
+
 #[test]
 fn a_plan_is_approved_only_by_typing_its_id() {
     let mut app = app();
@@ -322,6 +359,15 @@ fn a_plan_is_approved_only_by_typing_its_id() {
         "{s}"
     );
 
+    // Without a preview read, A does not open the confirmation.
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Read what approving p43 approves first: press enter, then A.")
+    );
+    let shown = shown("p43");
+    app.shown = Some(shown.clone());
     press(&mut app, KeyCode::Char('A'));
     assert!(matches!(app.mode, Mode::Confirm { .. }));
     // Enter alone, a wrong id, and q do nothing.
@@ -337,7 +383,7 @@ fn a_plan_is_approved_only_by_typing_its_id() {
     type_text(&mut app, "p43");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(Effect::Approve("p43".into()))
+        Some(Effect::Approve(shown))
     );
     assert_eq!(app.mode, Mode::Normal);
 

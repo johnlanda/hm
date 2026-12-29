@@ -738,13 +738,20 @@ fn link_limit() -> Duration {
         .map_or(LINK_LIMIT, Duration::from_millis)
 }
 
-/// Run `gh stack link <url> ...` (bottom first) in the repository of the run.
-/// An error says why it did not work; it changes nothing in hm.
+/// Run `gh stack link --base <publish.branch> <url> ...` (bottom first) in the
+/// repository of the run. An error says why it did not work; it changes nothing
+/// in hm.
 pub fn link_stack(cfg: &Value, urls: &[String]) -> Result<()> {
     let repo = Path::new(cfg_str(cfg, "repo")?);
+    let Some(destination) = recorded_destination(cfg)? else {
+        bail!("run.json has no publish destination for the stack base");
+    };
     let gh = std::env::var_os("HM_GH").unwrap_or_else(|| OsString::from("gh"));
     let mut cmd = Command::new(&gh);
-    cmd.args(["stack", "link"]).args(urls).current_dir(repo);
+    cmd.args(["stack", "link", "--base"])
+        .arg(&destination.branch)
+        .args(urls)
+        .current_dir(repo);
     git::clear_repo_env(&mut cmd);
     let done = proc::run_group(cmd, link_limit()).map_err(|e| anyhow!("{e:#}"))?;
     if !done.success() {

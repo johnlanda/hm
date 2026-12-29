@@ -113,7 +113,7 @@ fn enter(app: &mut App) -> Option<Effect> {
             if app.detail.is_some() || app.selected_plan().is_none() {
                 return None;
             }
-            let plan = app.approvable();
+            let plan = preview_plan(app);
             if selected.is_none() && plan.is_none() {
                 return None;
             }
@@ -126,6 +126,14 @@ fn enter(app: &mut App) -> Option<Effect> {
             Some(Effect::LoadDetail)
         }
     }
+}
+
+/// The plan whose preview Enter reads: only on a task line (or with nothing
+/// selected); the review and the needs open their own transcripts.
+pub(super) fn preview_plan(app: &App) -> Option<String> {
+    let selected = app.stack.last()?.selected.as_ref();
+    let on_task = matches!(selected, None | Some(Item::Task { .. }));
+    app.approvable().filter(|_| on_task)
 }
 
 /// Esc: drop the loaded text, else cancel the read being waited for, else
@@ -424,6 +432,14 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
         if i == top && notice.is_some() {
             app.notice = notice;
         }
+    }
+    // A plan that has left the queue says so; no read of it is kept or awaited.
+    let gone = matches!(app.stack.last().map(|d| &d.screen),
+        Some(Screen::Plan(id)) if !queue.plans.iter().any(|p| &p.id == id));
+    if gone {
+        app.detail = None;
+        app.reading = None;
+        app.evidence_scroll = 0;
     }
 }
 

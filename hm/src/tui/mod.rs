@@ -606,7 +606,12 @@ enum Load {
 }
 
 fn load_for(app: &App) -> Load {
-    if let Some(id) = app.approvable() {
+    let preview = if app.classic {
+        app.approvable()
+    } else {
+        belay::preview_plan(app)
+    };
+    if let Some(id) = preview {
         return Load::Preview(id);
     }
     app.peek_dir().map_or(Load::Nothing, Load::Transcript)

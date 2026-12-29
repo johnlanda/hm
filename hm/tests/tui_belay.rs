@@ -815,14 +815,62 @@ fn a_asks_for_the_preview_first_and_then_for_the_plan_id() {
 
 #[test]
 fn a_plan_without_the_approve_action_has_no_approve_key() {
-    let mut app = app_with(detail_queue());
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        assert!(!rows(&app, w, h).last().unwrap().contains("[A]"));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("The selected entry has no plan to approve.")
+        );
+    });
+}
+
+#[test]
+fn on_an_approvable_plan_only_a_task_asks_for_the_preview() {
+    let mut q = detail_queue();
+    q.plans[0].actions = vec!["approve"];
+    let mut app = app_with(q);
     open(&mut app, "p1");
-    assert!(!rows(&app, 110, 32).last().unwrap().contains("[A]"));
-    press(&mut app, KeyCode::Char('A'));
-    assert_eq!(
-        app.notice.as_deref(),
-        Some("The selected entry has no plan to approve.")
-    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan.as_deref(), Some("p1"));
+    press(&mut app, KeyCode::Esc);
+    go_to(&mut app, plan_item("p1"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan, None);
+    press(&mut app, KeyCode::Esc);
+    go_to(&mut app, need_item("p1", "n3"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan, None);
+}
+
+#[test]
+fn a_plan_leaving_the_queue_drops_its_read_and_its_text() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        let seq = app.read_seq;
+        app.set_queue(Queue::default());
+        assert!(
+            rows(&app, w, h)
+                .join("\n")
+                .contains("p1 is no longer in the queue.")
+        );
+        app.on_read(seq, ok_read("late"));
+        assert_eq!(app.detail, None);
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        app.on_read(app.read_seq, ok_read("text"));
+        app.set_queue(Queue::default());
+        assert!(
+            rows(&app, w, h)
+                .join("\n")
+                .contains("p1 is no longer in the queue.")
+        );
+    });
 }
 
 #[test]

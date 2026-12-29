@@ -1266,8 +1266,8 @@ fn find_filters_by_id_goal_task_key_and_path() {
         assert!(rows(&app, w, h).iter().any(|r| r.contains("find: P3")));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.mode, Mode::Normal);
-        let k = page_size(&app);
-        assert_eq!(paging(&app, w, h), format!("rows 1-{k} of 60"));
+        // The page keeps its top plan, so it need not start at row 1.
+        assert!(paging(&app, w, h).ends_with(" of 60"));
 
         type_find(&mut app, "zebra");
         assert_eq!(paging(&app, w, h), "rows 1-1 of 1");
@@ -1276,6 +1276,7 @@ fn find_filters_by_id_goal_task_key_and_path() {
 
         type_find(&mut app, "LONELY");
         assert_eq!(ids_shown(&app, w, h), ["p04"]);
+        assert_eq!(paging(&app, w, h), "rows 1-1 of 1");
         press(&mut app, KeyCode::Esc);
 
         // A path matches once it is loaded, not before.
@@ -1529,14 +1530,16 @@ fn a_path_arriving_selects_the_row_it_makes_match() {
         press(&mut app, KeyCode::Enter);
         assert_eq!(top_selected(&app), None);
         app.on_paths("p07".into(), vec!["hm/src/deep.rs".into()]);
-        assert_eq!(top_selected(&app), plan_item("p07"));
+        // The result changes no selection; the next key settles it.
+        assert_eq!(top_selected(&app), None);
         assert_eq!(press(&mut app, KeyCode::Enter), None);
         assert_eq!(app.stack.len(), 2, "{w}x{h}");
+        assert_eq!(app.stack[1].screen, Screen::Plan("p07".into()));
     });
 }
 
 #[test]
-fn a_removal_on_the_tab_not_shown_is_said_when_it_is_shown() {
+fn a_removal_on_the_parked_tab_is_silent_and_selects_the_first_row_on_return() {
     at_sizes(|w, h| {
         let mut app = history_app(sixty(), w, h);
         press(&mut app, KeyCode::Char('j'));
@@ -1545,12 +1548,68 @@ fn a_removal_on_the_tab_not_shown_is_said_when_it_is_shown() {
         let mut q = sixty();
         q.plans.retain(|p| p.id != gone);
         app.set_queue(q);
+        assert_eq!(app.notice, None);
         press(&mut app, KeyCode::Char('l'));
-        let said = format!("{gone} is no longer in History");
-        assert_eq!(app.notice, Some(said.clone()));
+        assert_eq!(app.notice, None);
+        let shown = rows(&app, w, h);
+        assert!(!shown.join("\n").contains("no longer"), "{w}x{h}");
+        assert!(
+            shown
+                .iter()
+                .any(|r| r.contains(&format!("> {}", by_finish(0))))
+        );
+        // The next key works from that row.
+        press(&mut app, KeyCode::Char('j'));
         assert_eq!(top_selected(&app), plan_item(&by_finish(2)));
-        assert!(rows(&app, w, h).join("\n").contains(&said), "{w}x{h}");
     });
+}
+
+#[test]
+fn a_filter_edit_keeps_the_page_when_the_selection_stays_in_it() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        let k = page_size(&app);
+        press(&mut app, KeyCode::PageDown);
+        let before = ids_shown(&app, w, h);
+        // Every id holds "p": the rows and the page stay as they were.
+        type_find(&mut app, "p");
+        // The find line takes one row of the page; the top stays.
+        assert_eq!(
+            ids_shown(&app, w, h),
+            before[..before.len().min(k - 1)],
+            "{w}x{h}"
+        );
+        assert!(paging(&app, w, h).starts_with(&format!("rows {}-", k + 1)));
+    });
+}
+
+#[test]
+fn a_smaller_window_keeps_the_selection_in_view() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        let k = page_size(&app);
+        for _ in 0..k - 1 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let sel = by_finish(k - 1);
+        // The same plans in a window three lines shorter.
+        let small = rows(&app, w, h - 3);
+        assert!(
+            small.iter().any(|r| r.contains(&format!("> {sel}"))),
+            "{w}x{h}"
+        );
+        assert_eq!(top_selected(&app), plan_item(&sel));
+    });
+}
+
+#[test]
+fn a_show_of_history_before_the_queue_loads_lapses_when_the_tab_is_left() {
+    let mut app = App::new("repo");
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Char('h'));
+    assert!(app.take_paths_request().is_empty());
+    app.set_queue(sixty());
+    assert!(app.take_paths_request().is_empty());
 }
 
 #[test]
@@ -1571,18 +1630,6 @@ fn the_notice_row_does_not_hide_the_selection_at_the_page_end() {
         let on = rows(&app, w, h)
             .into_iter()
             .find(|r| r.contains(&format!("> {next}")));
-        assert!(on.is_some(), "{w}x{h}");
-        // The same on the tab not shown: the notice comes with the switch.
-        press(&mut app, KeyCode::Char('h'));
-        let mut q = sixty();
-        q.plans.retain(|p| p.id != gone && p.id != next);
-        app.set_queue(q);
-        press(&mut app, KeyCode::Char('l'));
-        let after = by_finish(k + 1);
-        assert_eq!(top_selected(&app), plan_item(&after));
-        let on = rows(&app, w, h)
-            .into_iter()
-            .find(|r| r.contains(&format!("> {after}")));
         assert!(on.is_some(), "{w}x{h}");
     });
 }

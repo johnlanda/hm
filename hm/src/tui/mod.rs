@@ -145,6 +145,20 @@ pub struct Dest {
     pub screen: Screen,
     pub selected: Option<dispatch::Item>,
     pub scroll: usize,
+    /// On History: the first plan of the page, settled when it is drawn or a
+    /// key is handled on it.
+    pub top: std::cell::RefCell<Option<dispatch::Item>>,
+}
+
+impl Dest {
+    pub fn new(screen: Screen, selected: Option<dispatch::Item>) -> Self {
+        Dest {
+            screen,
+            selected,
+            scroll: 0,
+            top: Default::default(),
+        }
+    }
 }
 
 pub struct App {
@@ -152,8 +166,6 @@ pub struct App {
     pub stack: Vec<Dest>,
     /// The other tab as it was left, with its selection and scroll.
     pub parked: Option<Dest>,
-    /// What a refresh found of the other tab, to say when it is shown.
-    pub parked_notice: Option<String>,
     /// The find text of Dispatch and of History.
     pub find_dispatch: String,
     pub find_history: String,
@@ -165,9 +177,6 @@ pub struct App {
     paths_wanted: bool,
     /// The height of the body at the last draw; 0 before the first.
     pub body_height: std::cell::Cell<usize>,
-    /// The height the body has when no notice takes a row; 0 before the
-    /// first draw.
-    pub body_full: std::cell::Cell<usize>,
     /// The width of the body at the last draw; 0 before the first.
     pub body_width: std::cell::Cell<usize>,
     /// The number of the last read asked for in Belay.
@@ -210,20 +219,14 @@ pub struct App {
 impl App {
     pub fn new(repo_name: impl Into<String>) -> Self {
         App {
-            stack: vec![Dest {
-                screen: Screen::Dispatch,
-                selected: None,
-                scroll: 0,
-            }],
+            stack: vec![Dest::new(Screen::Dispatch, None)],
             parked: None,
-            parked_notice: None,
             find_dispatch: String::new(),
             find_history: String::new(),
             paths: Default::default(),
             paths_loading: false,
             paths_wanted: false,
             body_height: std::cell::Cell::new(0),
-            body_full: std::cell::Cell::new(0),
             body_width: std::cell::Cell::new(0),
             read_seq: 0,
             reading: None,
@@ -500,7 +503,13 @@ impl App {
     /// History was shown since the last ask and no load is running; marks the
     /// load as running.
     pub fn take_paths_request(&mut self) -> Vec<String> {
-        if !self.loaded || !std::mem::take(&mut self.paths_wanted) || self.paths_loading {
+        if !self.loaded {
+            // A show of History nothing has answered yet lapses when the tab
+            // is left.
+            self.paths_wanted &= self.stack[0].screen == Screen::History;
+            return Vec::new();
+        }
+        if !std::mem::take(&mut self.paths_wanted) || self.paths_loading {
             // A show while a load runs is spent; failed reads wait for the
             // next show.
             return Vec::new();
@@ -513,7 +522,6 @@ impl App {
     /// The paths of plan `id` were read.
     pub fn on_paths(&mut self, id: String, paths: Vec<String>) {
         self.paths.insert(id, paths);
-        belay::paths_changed(self);
     }
 
     /// The thread that loads paths has ended.

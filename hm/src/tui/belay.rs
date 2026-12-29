@@ -51,6 +51,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     if ctrl && key.code == KeyCode::Char('x') {
         return app.chat_busy.then_some(Effect::Interrupt);
     }
+    settle_history(app);
     if app.mode == Mode::Write {
         return write_key(app, key, ctrl);
     }
@@ -115,11 +116,7 @@ fn switch_tab(app: &mut App) {
         _ => Screen::History,
     };
     let at = app.parked.take().filter(|d| d.screen == to);
-    let dest = at.unwrap_or(Dest {
-        screen: to.clone(),
-        selected: None,
-        scroll: 0,
-    });
+    let dest = at.unwrap_or(Dest::new(to.clone(), None));
     let left = std::mem::replace(&mut app.stack[0], dest);
     app.parked = Some(left);
     if app.stack[0].selected.is_none() {
@@ -127,34 +124,6 @@ fn switch_tab(app: &mut App) {
     }
     if to == Screen::History {
         app.paths_wanted = true;
-    }
-    // What the tab could not say while it was away; the row it takes from
-    // the body must not hide the selection.
-    app.notice = app.parked_notice.take();
-    let height = app.body_full.get();
-    if let (true, true, Some(sel)) = (
-        app.notice.is_some(),
-        height > 0,
-        app.stack[0].selected.clone(),
-    ) {
-        let at = line_of_in(app, &to, &sel);
-        let find = find_in(&app.find_dispatch, &app.find_history, &to);
-        let h = match to {
-            Screen::History => history::page_size(height - 1, find),
-            _ => height - 1,
-        };
-        if let Some(at) = at {
-            let d = &mut app.stack[0];
-            d.scroll = visible(d.scroll, at, h.max(1));
-        }
-    }
-}
-
-/// The body line of `item` on tab `screen`; on History, its row.
-fn line_of_in(app: &App, screen: &Screen, item: &Item) -> Option<usize> {
-    match screen {
-        Screen::Dispatch => dispatch::line_of(&app.queue, &app.find_dispatch, item),
-        _ => items_of(app, screen).iter().position(|i| i == item),
     }
 }
 
@@ -189,14 +158,15 @@ fn find_key(app: &mut App, key: KeyEvent, ctrl: bool) -> Option<Effect> {
 }
 
 /// The find text changed: keep the selected item if it is still listed, else
-/// take the first, and show the top of the list.
+/// take the first; Dispatch shows the top of the list, History keeps its page
+/// and settles it as little as it must.
 fn refilter(app: &mut App) {
     let Some(top) = app.stack.last() else {
         return;
     };
     let items = items_of(app, &top.screen);
     let kept = top.selected.clone().filter(|s| items.contains(s));
-    if let Some(dest) = app.stack.last_mut() {
+    if let Some(dest) = app.stack.last_mut().filter(|d| d.screen != Screen::History) {
         dest.scroll = 0;
     }
     select(app, kept.or_else(|| items.into_iter().next()));
@@ -321,17 +291,9 @@ fn enter(app: &mut App) -> Option<Effect> {
                         plan: id.clone(),
                         key: t.key.clone(),
                     });
-                    Dest {
-                        screen: Screen::Plan(id),
-                        selected: first,
-                        scroll: 0,
-                    }
+                    Dest::new(Screen::Plan(id), first)
                 }
-                Item::Planning(id) => Dest {
-                    screen: Screen::Planning(id),
-                    selected: None,
-                    scroll: 0,
-                },
+                Item::Planning(id) => Dest::new(Screen::Planning(id), None),
                 _ => return None,
             };
             app.stack.push(dest);
@@ -381,21 +343,35 @@ fn back(app: &mut App) {
     }
 }
 
+/// Settle History on top against the rows shown: the first row is selected
+/// when the selected plan is not shown, the page starts at row 0 when its top
+/// plan is not shown, then the page moves as little as it takes to show the
+/// selection. Only a draw or a key handled on History calls this.
+fn settle_history(app: &mut App) {
+    if app.stack.last().is_none_or(|d| d.screen != Screen::History) {
+        return;
+    }
+    let items = items_of(app, &Screen::History);
+    let page = history::page_size(app.body_height.get(), &app.find_history);
+    if let Some(dest) = app.stack.last_mut() {
+        let top = dest.top.borrow().clone();
+        let (sel, first) = history::place(&items, dest.selected.as_ref(), top.as_ref(), page);
+        dest.selected = items.get(sel).cloned();
+        *dest.top.borrow_mut() = items.get(first).cloned();
+    }
+}
+
 /// PageDown and PageUp on History: the page and the selection move by one
 /// page, the selection keeping its place in the page.
 fn page_history(app: &mut App, down: bool) {
-    let height = app.body_height.get();
     let items = items_of(app, &Screen::History);
-    if height == 0 || items.is_empty() {
-        return;
-    }
-    let page = view_height(app).max(1);
+    let page = history::page_size(app.body_height.get(), &app.find_history);
     let Some(dest) = app.stack.last_mut() else {
         return;
     };
-    let first = dest.scroll.min(items.len() - 1);
-    let at = (dest.selected.as_ref()).and_then(|s| items.iter().position(|i| i == s));
-    let offset = at.map_or(0, |i| i.saturating_sub(first)).min(page - 1);
+    let top = dest.top.borrow().clone();
+    let (sel, first) = history::place(&items, dest.selected.as_ref(), top.as_ref(), page);
+    let (page, offset) = (page.max(1), sel - first);
     let to = if down {
         if first + page >= items.len() {
             return;
@@ -404,8 +380,10 @@ fn page_history(app: &mut App, down: bool) {
     } else {
         first.saturating_sub(page)
     };
-    dest.scroll = to;
-    dest.selected = items.get((to + offset).min(items.len() - 1)).cloned();
+    *dest.top.borrow_mut() = items.get(to).cloned();
+    dest.selected = items
+        .get((to + offset).min(items.len().saturating_sub(1)))
+        .cloned();
 }
 
 /// Scroll the loaded text, else the text of a detail, by a line or a page.
@@ -478,15 +456,6 @@ fn find_in<'a>(dispatch: &'a str, history: &'a str, screen: &Screen) -> &'a str 
 fn items_of(app: &App, screen: &Screen) -> Vec<Item> {
     let find = find_in(&app.find_dispatch, &app.find_history, screen);
     items_in(&app.queue, screen, find, &app.paths)
-}
-
-/// The lines that show the rows of the screen on top: the body, but for
-/// History the page.
-fn view_height(app: &App) -> usize {
-    match app.stack.last().map(|d| &d.screen) {
-        Some(Screen::History) => history::page_size(app.body_height.get(), &app.find_history),
-        _ => app.body_height.get(),
-    }
 }
 
 /// The body line of `item` on the screen on top; on History, its row.
@@ -659,9 +628,19 @@ fn loaded_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 
 /// Select `item` on the current screen and keep its line in view.
 fn select(app: &mut App, item: Option<Item>) {
+    if app
+        .stack
+        .last()
+        .is_some_and(|d| d.screen == Screen::History)
+    {
+        if let Some(dest) = app.stack.last_mut() {
+            dest.selected = item;
+        }
+        return settle_history(app);
+    }
     let line = item.as_ref().and_then(|i| line_of(app, i));
     let known = app.body_height.get() > 0;
-    let height = view_height(app).max(1);
+    let height = app.body_height.get().max(1);
     let Some(dest) = app.stack.last_mut() else {
         return;
     };
@@ -723,29 +702,21 @@ fn move_to(app: &mut App, last: bool) -> Option<Effect> {
 /// line.
 pub(super) fn reselect(app: &mut App, queue: &Queue) {
     let top = app.stack.len().saturating_sub(1);
-    // The tab that is not shown is kept up to date as well.
+    // The tab that is not shown is kept up to date as well, without a notice;
+    // a parked History is settled when it is drawn again.
     let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
     for (i, dest) in dests.enumerate() {
+        if i > top && dest.screen == Screen::History {
+            continue;
+        }
         let find = find_in(&app.find_dispatch, &app.find_history, &dest.screen);
-        // The tab not shown is paged as if no notice took a row, whatever the
-        // tab shown says.
-        let parked = i > top;
         let lens = Lens {
             find,
             paths: &app.paths,
-            body_height: if parked {
-                app.body_full.get()
-            } else {
-                app.body_height.get()
-            },
-            notice_shown: !parked && (app.notice.is_some() || app.queue_error.is_some()),
         };
         let notice = reselect_dest(dest, &app.queue, queue, &lens);
         if i == top && notice.is_some() {
             app.notice = notice;
-        } else if i > top && notice.is_some() {
-            // Said when the tab is shown again.
-            app.parked_notice = notice;
         }
     }
     // A plan that has left the queue says so; no read of it is kept or awaited.
@@ -762,9 +733,6 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
 struct Lens<'a> {
     find: &'a str,
     paths: &'a HashMap<String, Vec<String>>,
-    body_height: usize,
-    /// Whether a notice or a queue error takes a row of the body now.
-    notice_shown: bool,
 }
 
 /// The item of `new` nearest to `sel` in the order of `old`, the later one on
@@ -778,70 +746,11 @@ fn nearest(old: &[Item], new: &[Item], sel: &Item) -> Option<Item> {
     })
 }
 
-/// History after a refresh: the selected plan is kept by id, and so is the
-/// first row of the page, so the page shows the same rows.
-fn reselect_history(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Option<String> {
-    let old = history::items(oldq, lens.find, lens.paths);
-    let new = history::items(newq, lens.find, lens.paths);
-    let mut notice = None;
-    match dest.selected.clone() {
-        Some(sel) if new.contains(&sel) => {}
-        Some(sel) => {
-            let near = nearest(&old, &new, &sel);
-            dest.selected = near.or_else(|| new.first().cloned());
-            notice = Some(format!("{} is no longer in History", sel.label()));
-        }
-        None => dest.selected = new.first().cloned(),
-    }
-    let first = old.get(dest.scroll).and_then(|f| {
-        let f = if new.contains(f) {
-            Some(f.clone())
-        } else {
-            nearest(&old, &new, f)
-        };
-        f.and_then(|f| new.iter().position(|i| *i == f))
-    });
-    dest.scroll = first.unwrap_or(0).min(new.len().saturating_sub(1));
-    let at = dest
-        .selected
-        .as_ref()
-        .and_then(|s| new.iter().position(|i| i == s));
-    if let (Some(at), true) = (at, lens.body_height > 0) {
-        // A new notice takes a row from the body when none was shown.
-        let lost = usize::from(notice.is_some() && !lens.notice_shown);
-        let height = lens.body_height.saturating_sub(lost);
-        let page = history::page_size(height, lens.find).max(1);
-        dest.scroll = visible(dest.scroll, at, page);
-    }
-    notice
-}
-
-/// The planned paths of a plan arrived: a History that had nothing selected,
-/// or had its selection filtered out, takes the first row now listed, and its
-/// page keeps the selection in view.
-pub(super) fn paths_changed(app: &mut App) {
-    let height = app.body_height.get();
-    let find = app.find_history.as_str();
-    let items = history::items(&app.queue, find, &app.paths);
-    let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
-    for dest in dests.filter(|d| d.screen == Screen::History) {
-        if !dest.selected.as_ref().is_some_and(|s| items.contains(s)) {
-            dest.selected = items.first().cloned();
-            dest.scroll = 0;
-        }
-        dest.scroll = dest.scroll.min(items.len().saturating_sub(1));
-        let at = (dest.selected.as_ref()).and_then(|s| items.iter().position(|i| i == s));
-        if let (Some(at), true) = (at, height > 0) {
-            let page = history::page_size(height, find).max(1);
-            dest.scroll = visible(dest.scroll, at, page);
-        }
-    }
-}
-
+/// A refresh never changes the page of History: only the selection moves,
+/// and the page is settled when History is drawn.
 fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Option<String> {
     let screen = dest.screen.clone();
     match &screen {
-        Screen::History => return reselect_history(dest, oldq, newq, lens),
         Screen::Dispatch => {
             let lines = dispatch::line_count(newq, lens.find);
             dest.scroll = dest.scroll.min(lines.saturating_sub(1));
@@ -849,7 +758,7 @@ fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Op
         // A plan that has left the queue is said so in the body; its
         // selection waits in case it comes back.
         Screen::Plan(id) if !newq.plans.iter().any(|p| &p.id == id) => return None,
-        Screen::Plan(_) => {}
+        Screen::Plan(_) | Screen::History => {}
         Screen::Planning(_) => return None,
     }
     let old = items_in(oldq, &screen, lens.find, lens.paths);
@@ -863,6 +772,7 @@ fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Op
     }
     dest.selected = nearest(&old, &new, &sel).or_else(|| new.first().cloned());
     Some(match (&screen, &sel) {
+        (Screen::History, _) => format!("{} is no longer in History", sel.label()),
         (Screen::Plan(id), Item::Task { key, .. }) => format!("{key} of {id} is no longer listed"),
         (Screen::Plan(id), _) => format!("an entry of {id} is no longer listed"),
         _ => format!("{} is no longer on Dispatch", sel.label()),
@@ -999,11 +909,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     // The body height of this draw; draw_dispatch sets it when there is a body.
     app.body_height.set(0);
     app.body_width.set(0);
-    app.body_full.set(0);
     if area.width == 0 || area.height == 0 {
         return;
     }
-    app.body_full.set(area.height.saturating_sub(2) as usize);
     let pad = padding(area.width);
     let inner_w = area.width.saturating_sub(2 * pad);
     let row = |y: u16| Rect::new(area.x + pad, area.y + y, inner_w, 1);

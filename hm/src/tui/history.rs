@@ -88,6 +88,30 @@ pub fn page_size(height: usize, find: &str) -> usize {
     height.saturating_sub(2 + usize::from(!find.is_empty()))
 }
 
+/// Where the selection and the page of a History with these `items` are: the
+/// selection is the first row when `selected` is not shown, the page starts at
+/// row 0 when `top` is not shown, and the page moves as little as it takes to
+/// show the selection. Returns the row of the selection and of the page top.
+pub fn place(
+    items: &[Item],
+    selected: Option<&Item>,
+    top: Option<&Item>,
+    page: usize,
+) -> (usize, usize) {
+    let at = |i: Option<&Item>| i.and_then(|i| items.iter().position(|x| x == i));
+    let sel = at(selected).unwrap_or(0);
+    let first = at(top).unwrap_or(0);
+    let page = page.max(1);
+    let first = if sel < first {
+        sel
+    } else if sel >= first + page {
+        sel + 1 - page
+    } else {
+        first
+    };
+    (sel, first)
+}
+
 /// The finished plans whose paths are not loaded yet.
 pub fn unloaded(q: &Queue, paths: &HashMap<String, Vec<String>>) -> Vec<String> {
     (q.plans.iter())
@@ -130,11 +154,12 @@ pub fn draw(f: &mut Frame, app: &App, body: Rect) {
     let rows = rows(&app.queue, find, &app.paths);
     let finished = finished_count(&app.queue);
     let page = page_size(height, find);
-    let first = dest.scroll.min(rows.len().saturating_sub(1));
-    let selected = match &dest.selected {
-        Some(Item::Plan(id)) => Some(id.as_str()),
-        _ => None,
-    };
+    // The page and the selection are settled here, against the rows shown.
+    let ids: Vec<Item> = rows.iter().map(|r| Item::Plan(r.id.clone())).collect();
+    let top = dest.top.borrow().clone();
+    let (sel, first) = place(&ids, dest.selected.as_ref(), top.as_ref(), page);
+    *dest.top.borrow_mut() = ids.get(first).cloned();
+    let selected = rows.get(sel).map(|r| r.id.as_str());
     let at = |y: usize| Rect::new(body.x, body.y + y as u16, body.width, 1);
     let dim = Style::new().fg(ratatui::style::Color::DarkGray);
     let put = |f: &mut Frame, y: usize, text: String, style: Style| {

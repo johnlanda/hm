@@ -121,6 +121,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(progress) = app.launch {
         return super::launch::draw(f, app, progress);
     }
+    if !app.classic {
+        return super::belay::draw(f, app);
+    }
     let notice = app.notice.as_ref().or(app.queue_error.as_ref());
     let [header, body, note, footer] = Layout::vertical([
         Constraint::Length(1),

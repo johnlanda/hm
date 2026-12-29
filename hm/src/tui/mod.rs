@@ -5,6 +5,7 @@
 //! without a terminal; `run` adds the terminal, the queue poll and the chat
 //! process.
 
+pub mod belay;
 pub mod chat;
 pub mod launch;
 pub mod view;
@@ -139,6 +140,8 @@ pub struct App {
     pub launch: Option<f32>,
     /// Whether the launch screen shows the fall and not the climb.
     pub fall: bool,
+    /// Whether the earlier layout of queue, chat and evidence shows.
+    pub classic: bool,
 }
 
 impl App {
@@ -164,6 +167,7 @@ impl App {
             true_color: true,
             launch: None,
             fall: false,
+            classic: false,
         }
     }
 
@@ -346,6 +350,9 @@ impl App {
                 }
                 _ => None,
             };
+        }
+        if !self.classic {
+            return belay::on_key(self, key);
         }
         match &mut self.mode {
             Mode::Confirm { plan, typed, shown } => {
@@ -531,13 +538,14 @@ fn approve(repo: &Path, shown: &Shown) -> Result<String> {
 }
 
 /// Run the window until the person quits.
-pub fn run(repo: &Path, run_root: Option<&Path>) -> Result<()> {
+pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
     let repo = std::fs::canonicalize(repo)?;
     let name = repo.file_name().map_or_else(
         || repo.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
     let mut app = App::new(name);
+    app.classic = classic;
     app.true_color = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
 
     let (tx, rx) = mpsc::channel();

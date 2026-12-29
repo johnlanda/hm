@@ -133,6 +133,7 @@ fn queue() -> Queue {
 
 fn app() -> App {
     let mut app = App::new("payments-api");
+    app.classic = true;
     app.set_queue(queue());
     app
 }
@@ -386,7 +387,9 @@ fn a_new_queue_keeps_the_selection_on_the_same_entry() {
     assert_eq!(app.selected_row(), Some(Row::Plan(2)));
     assert_eq!(app.selected, 2);
 
-    assert!(screen(&App::new("r"), 130, 32).contains("Reading the queue"));
+    let mut app = App::new("r");
+    app.classic = true;
+    assert!(screen(&app, 130, 32).contains("Reading the queue"));
     app.set_queue(Queue::default());
     assert_eq!(app.selected_row(), None);
     assert!(screen(&app, 130, 32).contains("No plans."));
@@ -410,6 +413,7 @@ fn the_launch_screen_fills_the_window_and_waits_for_the_queue() {
     use ratatui::style::Color;
     let orange = Color::from_u32(0xff5b13);
     let mut app = App::new("payments-api");
+    app.classic = true;
     app.launch = Some(0.0);
     // At twice the art's size every pixel is two cells wide and one high.
     let first = buffer(&app, 192, 48);
@@ -482,6 +486,7 @@ fn a_small_or_16_colour_terminal_gets_the_knot_and_the_name_as_text() {
     assert_eq!(app.launch, None);
 
     let mut app = App::new("r");
+    app.classic = true;
     app.true_color = false;
     app.launch = Some(1.0);
     let s = screen(&app, 120, 40);

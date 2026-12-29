@@ -1565,6 +1565,54 @@ fn a_removal_on_the_parked_tab_is_silent_and_selects_the_first_row_on_return() {
 }
 
 #[test]
+fn the_selection_a_draw_resolved_is_kept_when_a_newer_match_arrives() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        type_find(&mut app, "src/deep");
+        press(&mut app, KeyCode::Enter);
+        let (a, b) = (by_finish(5), by_finish(2));
+        app.on_paths(a.clone(), vec!["src/deep/a.rs".into()]);
+        assert!(
+            rows(&app, w, h)
+                .iter()
+                .any(|r| r.contains(&format!("> {a}")))
+        );
+        app.on_paths(b, vec!["src/deep/b.rs".into()]);
+        assert!(
+            rows(&app, w, h)
+                .iter()
+                .any(|r| r.contains(&format!("> {a}")))
+        );
+        // A refresh that removes the plan on show says so.
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != a);
+        app.set_queue(q);
+        assert_eq!(app.notice, Some(format!("{a} is no longer in History")));
+    });
+}
+
+#[test]
+fn a_refresh_under_a_detail_leaves_history_to_settle_on_return() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        press(&mut app, KeyCode::Char('j'));
+        let gone = by_finish(1);
+        press(&mut app, KeyCode::Enter);
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != gone);
+        app.set_queue(q);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.notice, None);
+        let first = by_finish(0);
+        assert!(
+            rows(&app, w, h)
+                .iter()
+                .any(|r| r.contains(&format!("> {first}")))
+        );
+    });
+}
+
+#[test]
 fn a_filter_edit_keeps_the_page_when_the_selection_stays_in_it() {
     at_sizes(|w, h| {
         let mut app = history_app(sixty(), w, h);

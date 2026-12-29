@@ -148,6 +148,9 @@ pub struct Dest {
     /// On History: the first plan of the page, settled when it is drawn or a
     /// key is handled on it.
     pub top: std::cell::RefCell<Option<dispatch::Item>>,
+    /// On History: the selection as the last draw resolved it, taken into
+    /// `selected` by the next key or refresh handled on it.
+    pub picked: std::cell::RefCell<Option<dispatch::Item>>,
 }
 
 impl Dest {
@@ -157,6 +160,22 @@ impl Dest {
             selected,
             scroll: 0,
             top: Default::default(),
+            picked: Default::default(),
+        }
+    }
+
+    /// The selection of History as drawn last, else as stored.
+    pub fn chosen(&self) -> Option<dispatch::Item> {
+        self.picked
+            .borrow()
+            .clone()
+            .or_else(|| self.selected.clone())
+    }
+
+    /// Store the selection a draw resolved.
+    pub fn adopt(&mut self) {
+        if let Some(s) = self.picked.get_mut().take() {
+            self.selected = Some(s);
         }
     }
 }

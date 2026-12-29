@@ -355,7 +355,8 @@ fn settle_history(app: &mut App) {
     let page = history::page_size(app.body_height.get(), &app.find_history);
     if let Some(dest) = app.stack.last_mut() {
         let top = dest.top.borrow().clone();
-        let (sel, first) = history::place(&items, dest.selected.as_ref(), top.as_ref(), page);
+        let (sel, first) = history::place(&items, dest.chosen().as_ref(), top.as_ref(), page);
+        dest.adopt();
         dest.selected = items.get(sel).cloned();
         *dest.top.borrow_mut() = items.get(first).cloned();
     }
@@ -706,9 +707,12 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
     // a parked History is settled when it is drawn again.
     let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
     for (i, dest) in dests.enumerate() {
-        if i > top && dest.screen == Screen::History {
+        // Only the History on show is reselected; any other is settled when
+        // it is drawn again.
+        if i != top && dest.screen == Screen::History {
             continue;
         }
+        dest.adopt();
         let find = find_in(&app.find_dispatch, &app.find_history, &dest.screen);
         let lens = Lens {
             find,

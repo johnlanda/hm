@@ -157,8 +157,9 @@ pub fn draw(f: &mut Frame, app: &App, body: Rect) {
     // The page and the selection are settled here, against the rows shown.
     let ids: Vec<Item> = rows.iter().map(|r| Item::Plan(r.id.clone())).collect();
     let top = dest.top.borrow().clone();
-    let (sel, first) = place(&ids, dest.selected.as_ref(), top.as_ref(), page);
+    let (sel, first) = place(&ids, dest.chosen().as_ref(), top.as_ref(), page);
     *dest.top.borrow_mut() = ids.get(first).cloned();
+    *dest.picked.borrow_mut() = ids.get(sel).cloned();
     let selected = rows.get(sel).map(|r| r.id.as_str());
     let at = |y: usize| Rect::new(body.x, body.y + y as u16, body.width, 1);
     let dim = Style::new().fg(ratatui::style::Color::DarkGray);

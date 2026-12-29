@@ -214,6 +214,8 @@ USAGE
                                <repo>/.hm/config.yaml
         --push-url <url>       record this address as the publish push URL
                                instead of resolving the remote's name
+        --publish-branch <branch>  publish to this branch instead of the
+                               configuration's publish.branch
 
   hm resume --run-dir <path>   Continue a thread after a crash or restart,
                                first completing a setup that stopped part way.
@@ -1238,9 +1240,10 @@ fn run(
     let now = system_clock();
     // Everything that can be refused is checked first, so a bad item or a bad
     // configuration file creates nothing.
-    const RUN_OPTIONS: [&str; 17] = [
+    const RUN_OPTIONS: [&str; 18] = [
         "config",
         "push-url",
+        "publish-branch",
         "repo",
         "task",
         "gate",
@@ -1294,7 +1297,7 @@ fn run(
     // Resolved once, here, with the other checks: the thread is published to
     // this address whatever the remote's name says later. `--push-url` names
     // the address itself, as a supervisor does for the one it approved.
-    let publish = match (
+    let mut publish = match (
         file.as_ref().and_then(|c| c.publish.as_ref()),
         opts.get("push-url"),
     ) {
@@ -1303,6 +1306,14 @@ fn run(
         (None, Some(_)) => bail!("--push-url needs a publish section in the configuration"),
         (None, None) => None,
     };
+    // The branch of the approved destination, when it is not the file's.
+    if let Some(branch) = opts.get("publish-branch") {
+        let dest = publish.as_mut().ok_or_else(|| {
+            anyhow!("--publish-branch needs a publish section in the configuration")
+        })?;
+        hm::config::check_branch("--publish-branch", branch)?;
+        dest.branch = branch.clone();
+    }
     let allow = match (cli_allow, &file) {
         (Some(list), _) => list,
         (None, Some(c)) => c.allow.clone(),

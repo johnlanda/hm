@@ -170,7 +170,7 @@ impl Setup {
             &root.0.join("gh"),
             "d=$(dirname \"$0\")\n\
              case \"$1 $2\" in\n\
-             \"pr create\") n=$(( $(cat \"$d/created\" 2>/dev/null || echo 0) + 1 )); \
+             \"pr create\") echo \"$*\" >> \"$d/creates\"; n=$(($(cat \"$d/created\" 2>/dev/null || echo 0) + 1 )); \
              echo $n > \"$d/created\"; echo https://github.com/org/repo/pull/$n;;\n\
              \"pr view\") [ -f \"$d/view\" ] || exit 1; cat \"$d/view\";;\n\
              \"pr close\") echo \"$*\" >> \"$d/closed\"; exit 0;;\n\
@@ -1274,6 +1274,84 @@ fn run_takes_a_configuration_file_and_a_push_address() {
     );
     let o = run(&["--config", "/nonexistent.yaml"], "r2");
     assert!(!o.status.success());
+}
+
+#[test]
+fn run_takes_the_branch_of_the_publish_destination() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    std::fs::write(s.p("task.md"), "# Do it\n\nDo the thing.").unwrap();
+    std::fs::write(s.p("nopub.yaml"), "version: 1\ngate: \"true\"\n").unwrap();
+    let run = |extra: &[&str], dir: &str| {
+        s.hm(&["run", "--id", dir, "--repo"])
+            .arg(&s.repo)
+            .arg("--task")
+            .arg(s.p("task.md"))
+            .arg("--run-dir")
+            .arg(s.p(dir))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["--publish-branch", "poc"], "r0");
+    assert!(o.status.success(), "{o:?}");
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(s.p("r0/run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["publish"]["branch"], "poc");
+    assert_eq!(run_json["publish"]["repo"], "org/repo");
+    let o = run(&["--publish-branch", "HEAD"], "r1");
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--publish-branch"));
+    assert!(!s.p("r1").join("run.json").exists());
+    let nopub = s.p("nopub.yaml");
+    let o = run(
+        &[
+            "--config",
+            nopub.to_str().unwrap(),
+            "--publish-branch",
+            "poc",
+        ],
+        "r2",
+    );
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--publish-branch"));
+    assert!(!s.p("r2").join("run.json").exists());
+}
+
+#[test]
+fn a_plan_with_a_base_branch_starts_at_its_tip_and_opens_the_pull_request_against_it() {
+    let s = Setup::new(&config(1, 3), 0, "NEVER");
+    git(&s.repo, &["checkout", "-q", "-b", "poc"]);
+    std::fs::write(s.repo.join("poc.txt"), "poc\n").unwrap();
+    git(&s.repo, &["add", "poc.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "poc"]);
+    git(&s.repo, &["push", "-q", "origin", "poc"]);
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let poc = git(&s.repo, &["rev-parse", "poc"]);
+    assert_ne!(poc, git(&s.repo, &["rev-parse", "main"]));
+    let text = plan_text(None, &[("a", "pa", &[])]).replacen(
+        "version: 1\n",
+        "version: 1\nbase_branch: poc\n",
+        1,
+    );
+    let id = s.plan(&text);
+    let f = s.work(&id);
+    assert!(f.ok, "{}", f.err);
+    assert_eq!(lines_of(&f), ["a  approved"]);
+    let thread = format!("{id}-a-1");
+    assert_eq!(
+        std::fs::read_to_string(s.p(&format!("head-{thread}")))
+            .unwrap()
+            .trim(),
+        poc
+    );
+    let o = s
+        .hm(&["pr", "--run-dir"])
+        .arg(s.runs().join(&thread))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let creates = std::fs::read_to_string(s.p("creates")).unwrap();
+    assert!(creates.contains("--base poc"), "{creates}");
 }
 
 #[test]

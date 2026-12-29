@@ -614,6 +614,52 @@ fn a_closed_pull_request_with_no_work_database_is_refused() {
 }
 
 #[test]
+fn a_merged_head_is_checked_against_the_branch_run_json_records() {
+    let f = fixture(true);
+    let remote = f.remote.to_str().unwrap();
+    // A commit with the approved tree that only `poc` contains; `main` stays
+    // at the base.
+    let base = sh(&f.repo, &["rev-parse", &format!("{}^", f.commit)]);
+    let head = sh(
+        &f.repo,
+        &[
+            "commit-tree",
+            &format!("{}^{{tree}}", f.commit),
+            "-p",
+            &base,
+            "-m",
+            "squash",
+        ],
+    );
+    sh(
+        &f.repo,
+        &["push", "-q", "origin", &format!("{base}:refs/heads/main")],
+    );
+    sh(
+        &f.repo,
+        &["push", "-q", "origin", &format!("{head}:refs/heads/poc")],
+    );
+    std::fs::write(f.tmp.0.join("head"), &head).unwrap();
+    let publish = |branch: &str| {
+        let path = f.run_dir.join("run.json");
+        let mut cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cfg["publish"] = serde_json::json!({"remote": "origin", "push_url": remote,
+                                            "repo": "acme/pull", "branch": branch});
+        std::fs::write(&path, cfg.to_string()).unwrap();
+    };
+    publish("main");
+    let out = f.hm(&["--keep-remote"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(f.store().cleaned("t1").unwrap().is_none());
+    publish("poc");
+    let out = f.hm(&["--keep-remote"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("is in poc"), "{}", stdout(&out));
+    assert!(f.store().cleaned("t1").unwrap().is_some());
+}
+
+#[test]
 fn abandon_with_keep_remote_is_refused() {
     let f = fixture(false);
     let out = f.hm(&["--abandon", "--keep-remote"]);

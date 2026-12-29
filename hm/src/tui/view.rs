@@ -356,7 +356,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn chat_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+pub(super) fn chat_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     let mut last_was_you = false;
     for entry in &app.chat {

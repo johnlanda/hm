@@ -5,15 +5,15 @@
 use std::path::PathBuf;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::dispatch::{self, DispatchRow, Item, Mark, PlanRow};
 use super::view::{self, WIDE};
-use super::{App, Dest, Effect, Mode, Pending, Screen};
+use super::{App, ChatLine, Dest, Effect, Mode, Pending, Screen};
 use crate::queue::{Queue, QueuedPlan};
 
 const KEYS: &str =
@@ -45,6 +45,13 @@ fn padding(width: u16) -> u16 {
 
 /// Apply one key press of the Belay layout.
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('x') {
+        return app.chat_busy.then_some(Effect::Interrupt);
+    }
+    if app.mode == Mode::Write {
+        return write_key(app, key, ctrl);
+    }
     if app.help {
         app.help = false;
         return None;
@@ -74,8 +81,108 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
             app.begin_approval();
             None
         }
+        KeyCode::Char('i') => {
+            app.mode = Mode::Write;
+            None
+        }
         _ => None,
     }
+}
+
+/// A key press while the chat overlay is open: what is typed goes to the
+/// draft, except the few keys that act on the overlay itself.
+fn write_key(app: &mut App, key: KeyEvent, ctrl: bool) -> Option<Effect> {
+    app.notice = None;
+    if ctrl {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Backspace => {
+            app.input.pop();
+        }
+        KeyCode::Char(c) => app.input.push(c),
+        KeyCode::PageUp => scroll_chat(app, false),
+        KeyCode::PageDown => scroll_chat(app, true),
+        KeyCode::Enter if !app.chat_busy && !app.input.trim().is_empty() => {
+            let text = std::mem::take(&mut app.input);
+            app.chat.push(ChatLine::You(text.clone()));
+            app.chat_busy = true;
+            app.chat_scroll = 0;
+            return Some(Effect::Send(text));
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The overlay's rectangle in `body`, the width of its text and the height of
+/// its log (the border, the input line and the last line are not in it).
+fn overlay_of(body: Rect) -> (Rect, usize, usize) {
+    let area = Rect::new(
+        body.x + 2.min(body.width / 2),
+        body.y + 1.min(body.height / 2),
+        body.width.saturating_sub(4),
+        body.height.saturating_sub(2),
+    );
+    let text_w = area.width.saturating_sub(2) as usize;
+    let log_h = area.height.saturating_sub(4) as usize;
+    (area, text_w, log_h)
+}
+
+/// PageUp and PageDown in the overlay: `chat_scroll` counts the lines back
+/// from the end, and stays within the chat.
+fn scroll_chat(app: &mut App, down: bool) {
+    let (w, h) = (app.body_width.get(), app.body_height.get());
+    let (_, text_w, log_h) = overlay_of(Rect::new(0, 0, w as u16, h as u16));
+    let by = log_h.max(1);
+    let max = if w > 0 {
+        view::chat_lines(app, text_w).len().saturating_sub(log_h)
+    } else {
+        usize::MAX
+    };
+    let at = app.chat_scroll as usize;
+    let to = if down {
+        at.saturating_sub(by)
+    } else {
+        (at + by).min(max.max(at))
+    };
+    app.chat_scroll = to.min(u16::MAX as usize) as u16;
+}
+
+/// The chat laid over the body: the log from its end, the draft and the keys.
+fn draw_chat(f: &mut Frame, app: &App, body: Rect) {
+    let (area, text_w, log_h) = overlay_of(body);
+    if area.width < 3 || area.height < 4 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    let block = Block::bordered().title("CHAT · CLAUDE");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines = view::chat_lines(app, text_w);
+    let over = lines.len().saturating_sub(log_h);
+    let top = over.saturating_sub(app.chat_scroll as usize) as u16;
+    let log = Rect::new(inner.x, inner.y, inner.width, log_h as u16);
+    f.render_widget(Paragraph::new(lines).scroll((top, 0)), log);
+    // The end of a draft longer than the line.
+    let room = text_w.saturating_sub(3);
+    let skip = app.input.chars().count().saturating_sub(room);
+    let shown: String = app.input.chars().skip(skip).collect();
+    let input = Line::from(vec![
+        Span::raw(format!("> {shown}")),
+        Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+    ]);
+    let y = inner.y + inner.height - 2;
+    f.render_widget(Paragraph::new(input), Rect::new(inner.x, y, inner.width, 1));
+    let mut keys = "enter send  esc close, draft kept".to_string();
+    if app.chat_busy {
+        keys.push_str("  ctrl-x interrupt");
+    }
+    f.render_widget(
+        Paragraph::new(Span::styled(keys, dim())),
+        Rect::new(inner.x, y + 1, inner.width, 1),
+    );
 }
 
 /// Enter: open the selected plan or planner run of Dispatch; on a plan
@@ -699,6 +806,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if app.help {
         draw_keys(f, body);
+    }
+    if app.mode == Mode::Write && body_h > 0 {
+        draw_chat(f, app, body);
     }
 }
 

@@ -34,6 +34,7 @@ mod peek_plan;
 pub mod plan;
 pub mod plan_review;
 pub mod plan_run;
+pub mod plan_snapshot;
 pub mod planner;
 pub mod planning;
 pub mod pr;

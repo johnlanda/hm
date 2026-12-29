@@ -28,10 +28,12 @@ USAGE
       Write <repo>/.hm/config.yaml (defaults written out) and print its
       path. Refuses if the file exists. Runs no Git and commits nothing.
 
-  hm hook pre-tool --repo <dir>
+  hm hook pre-tool --repo <dir> [--chat]
       Run by Claude Code before each tool call of the session, with the call
       as JSON on stdin. Allows Read, Grep, Glob and the fixed list of hm
       commands in the README, plus session.allow; denies everything else.
+      With --chat only the read-only commands are allowed and session.allow
+      is not used.
 
   hm session install [--repo <dir>]
   hm session remove  [--repo <dir>]
@@ -136,6 +138,11 @@ USAGE
       blocking issues of each review round. --run-root is where to look for
       a run folder that is no longer where the attempt recorded it. --json
       prints one JSON object instead.
+  hm tui [--repo <path>] [--run-root <path>]
+      A prototype of Belay. Open one terminal window with the queue, a chat with
+      Claude and the evidence for the selected entry. The chat runs under
+      the session hook, so it reads and changes nothing. A plan is approved
+      there by typing its id.
   hm stats [--repo <path>] [--plan <id>] [--json]
       Show outcome figures per plan and task from the work database and the
       run databases of its attempts: tasks by state, attempts, first-round
@@ -335,11 +342,21 @@ fn real_main() -> Result<ExitCode> {
         return backlog(&sub, &opts, repo.unwrap_or_else(|| PathBuf::from(".")));
     }
     if command == "hook" {
-        let usage = "usage: hm hook planner --source <dir> | hm hook pre-tool --repo <dir>";
-        let (Some(sub), Some(flag), Some(dir), None) =
-            (args.next(), args.next(), args.next(), args.next())
-        else {
+        let usage =
+            "usage: hm hook planner --source <dir> | hm hook pre-tool --repo <dir> [--chat]";
+        let (Some(sub), Some(flag), Some(dir), chat, None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
             bail!(usage);
+        };
+        let chat = match chat {
+            None => false,
+            Some(w) if w == "--chat" && sub == "pre-tool" => true,
+            Some(_) => bail!(usage),
         };
         let pre_tool = match (sub.to_str(), flag.to_str()) {
             (Some("planner"), Some("--source")) => false,
@@ -358,6 +375,11 @@ fn real_main() -> Result<ExitCode> {
                 .and_then(std::fs::canonicalize)
                 .unwrap_or_default();
             let run_root = hm::supervisor::default_run_root(dir).ok();
+            if chat {
+                let d = hm::session::chat_pre_tool_decision(&input, dir, &exe, run_root.as_deref());
+                println!("{d}");
+                return Ok(ExitCode::SUCCESS);
+            }
             let allow = hm::config::load(dir)
                 .ok()
                 .flatten()
@@ -761,6 +783,20 @@ fn real_main() -> Result<ExitCode> {
         } else {
             print!("{}", hm::queue::to_text(&queue));
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "tui" {
+        let (opts, raw) = parse_os_options(args)?;
+        require_utf8(&raw, &["repo", "run-root"])?;
+        if let Some(name) = opts
+            .keys()
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+        {
+            bail!("--{name} is not an option of `hm tui`");
+        }
+        let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
+        let run_root = raw.get("run-root").map(PathBuf::from);
+        hm::tui::run(&repo, run_root.as_deref())?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stats" {

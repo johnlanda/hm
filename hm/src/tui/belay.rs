@@ -793,7 +793,7 @@ fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Op
     })
 }
 
-fn mark_span(m: Mark) -> Span<'static> {
+pub(crate) fn mark_span(m: Mark) -> Span<'static> {
     let (glyph, color) = match m {
         Mark::Merged => ("✓", Color::Green),
         Mark::Running => ("▶", Color::Cyan),

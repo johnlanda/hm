@@ -92,7 +92,7 @@ pub(super) fn clean(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn mark(state: &str) -> Mark {
+pub(crate) fn mark(state: &str) -> Mark {
     match state {
         "merged" => Mark::Merged,
         "running" => Mark::Running,

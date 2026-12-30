@@ -1681,3 +1681,27 @@ fn the_notice_row_does_not_hide_the_selection_at_the_page_end() {
         assert!(on.is_some(), "{w}x{h}");
     });
 }
+
+#[test]
+fn an_empty_draw_is_kept_so_a_later_refresh_announces_nothing() {
+    at_sizes(|w, h| {
+        let mut app = history_app(sixty(), w, h);
+        type_find(&mut app, "p07");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paging(&app, w, h), "rows 1-1 of 1");
+        press(&mut app, KeyCode::Char('h'));
+        let mut q = sixty();
+        q.plans.retain(|p| p.id != "p07");
+        app.set_queue(q.clone());
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(paging(&app, w, h), "no finished plan matches");
+        // A later refresh has no selected plan to lose.
+        q.plans.push(done("p99", Some(5000), Some(99)));
+        app.set_queue(q);
+        assert_eq!(app.notice, None);
+        assert!(
+            !rows(&app, w, h).join("\n").contains("no longer"),
+            "{w}x{h}"
+        );
+    });
+}

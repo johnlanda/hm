@@ -150,7 +150,8 @@ pub struct Dest {
     pub top: std::cell::RefCell<Option<dispatch::Item>>,
     /// On History: the selection as the last draw resolved it, taken into
     /// `selected` by the next key or refresh handled on it.
-    pub picked: std::cell::RefCell<Option<dispatch::Item>>,
+    /// `Some(None)` is a draw that found no row to select.
+    pub picked: std::cell::RefCell<Option<Option<dispatch::Item>>>,
 }
 
 impl Dest {
@@ -166,16 +167,16 @@ impl Dest {
 
     /// The selection of History as drawn last, else as stored.
     pub fn chosen(&self) -> Option<dispatch::Item> {
-        self.picked
-            .borrow()
-            .clone()
-            .or_else(|| self.selected.clone())
+        match &*self.picked.borrow() {
+            Some(p) => p.clone(),
+            None => self.selected.clone(),
+        }
     }
 
-    /// Store the selection a draw resolved.
+    /// Store the selection a draw resolved, an empty one included.
     pub fn adopt(&mut self) {
         if let Some(s) = self.picked.get_mut().take() {
-            self.selected = Some(s);
+            self.selected = s;
         }
     }
 }

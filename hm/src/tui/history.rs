@@ -159,7 +159,7 @@ pub fn draw(f: &mut Frame, app: &App, body: Rect) {
     let top = dest.top.borrow().clone();
     let (sel, first) = place(&ids, dest.chosen().as_ref(), top.as_ref(), page);
     *dest.top.borrow_mut() = ids.get(first).cloned();
-    *dest.picked.borrow_mut() = ids.get(sel).cloned();
+    *dest.picked.borrow_mut() = Some(ids.get(sel).cloned());
     let selected = rows.get(sel).map(|r| r.id.as_str());
     let at = |y: usize| Rect::new(body.x, body.y + y as u16, body.width, 1);
     let dim = Style::new().fg(ratatui::style::Color::DarkGray);

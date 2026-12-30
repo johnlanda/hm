@@ -123,7 +123,8 @@ fn switch_tab(app: &mut App) {
         app.stack[0].selected = items_of(app, &to).into_iter().next();
     }
     if to == Screen::History {
-        app.paths_wanted = true;
+        // A show while a load runs is spent at once.
+        app.paths_wanted = !app.paths_loading;
     }
 }
 
@@ -338,7 +339,7 @@ fn back(app: &mut App) {
     } else if app.stack.len() > 1 {
         app.stack.pop();
         if app.stack.len() == 1 && app.stack[0].screen == Screen::History {
-            app.paths_wanted = true;
+            app.paths_wanted = !app.paths_loading;
         }
     }
 }

@@ -351,7 +351,7 @@ The state is `working` for each step line (msg is its text), `done` with `approv
 
 ## The terminal window
 
-`hm tui [--repo <path>] [--run-root <path>]` opens one terminal window on the repository's queue, refreshed every two seconds. The first row names the repository, the tab (Dispatch or History) and, in a detail, the plan; at its right it says whether a supervisor runs. The last row lists the keys that work now. It reads and changes nothing but an approval.
+`hm tui [--repo <path>] [--run-root <path>]` opens one terminal window on the repository's queue, refreshed every two seconds. The first row names the repository, the tab (Dispatch or History) and, in a detail, the plan; at its right it says whether a supervisor runs. The last row lists the keys that work now. The window only reads (the queue, transcripts, plan previews); the one thing it writes is an approval.
 
 **Dispatch** lists the plans that are not finished (a finished plan appears only while its gate fails or its acceptance has gaps or has not run), in four groups, each with a count. A plan row reads `<id>  <reason>  <merged>/<total>`, then one mark per task and the first line of the goal when there is room. `/` finds on the id, the first goal line and the task keys.
 
@@ -366,14 +366,14 @@ Marks: `✓` merged, `▶` running, `✗` stalled or needs a person, `◆` pull 
 
 `enter` on a plan opens its detail: the tasks, the plan review and the entries that need you, each selectable. `enter` on a task or entry reads its transcript, or, for a plan that can be approved, what approving it approves (the plan, its tasks and the destination); `esc` drops that text, then leaves the detail. `J`, `K`, `PageDown` and `PageUp` scroll.
 
-`i` opens the chat with Claude over the window; it knows the screen you are on, and runs under the session hook, so it reads and changes nothing. Type, `enter` sends, `esc` closes it with the draft kept, `ctrl-x` interrupts a reply in progress (anywhere in the window).
+`i` opens the chat with Claude over the window; it knows the screen you are on, and runs under the session hook, so it is read-only: it may read and search files but changes nothing. Type, `enter` sends, `esc` closes it with the draft kept, `ctrl-x` interrupts a reply in progress, except while the plan id of an approval is being typed, where it is not an interrupt.
 
 To approve a plan, open its detail, press `enter` on a task to read the preview, then `A`, and type the plan id exactly and `enter`. Without the read first it refuses; `esc` cancels. The approval is refused if the plan, the configuration or the destination changed since you read it.
 
 | Key | Does |
 | --- | --- |
 | `j` `k` (or arrows), `g` `G` | move; first, last |
-| `J` `K`, `PageDown` `PageUp` | scroll text; on History, page |
+| `J` `K`, `PageDown` `PageUp` | scroll loaded text or a detail by a line (`J` `K`) or a page; on History only `PageDown` `PageUp` act, paging the list |
 | `enter`, `esc` | open, read; back |
 | `h` `l` | switch between Dispatch and History |
 | `/` | find (`enter` keeps it, `esc` clears it) |

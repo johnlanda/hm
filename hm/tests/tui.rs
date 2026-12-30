@@ -459,6 +459,16 @@ fn wide_chat_text_is_not_lost_in_the_classic_chat() {
     }
 }
 
+#[test]
+fn a_wide_classic_draft_shows_its_end_in_the_input_box() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.mode, Mode::Write);
+    type_text(&mut app, &"字".repeat(100));
+    type_text(&mut app, "END");
+    assert!(screen(&app, 120, 40).contains("END"));
+}
+
 fn buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| view::draw(f, app)).unwrap();

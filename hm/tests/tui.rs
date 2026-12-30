@@ -402,6 +402,46 @@ fn text_is_wrapped_at_spaces_and_long_words_are_cut() {
     assert_eq!(view::wrap("a\n\nb", 9), ["a", "", "b"]);
 }
 
+fn cells(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+#[test]
+fn wrap_measures_terminal_cells_not_chars() {
+    assert_eq!(view::wrap("中文字符测试", 5), ["中文", "字符", "测试"]);
+
+    let mix = view::wrap("ab 中文 cd 字符", 6);
+    assert!(mix.iter().all(|l| cells(l) <= 6), "{mix:?}");
+    assert_eq!(mix.join(" "), "ab 中文 cd 字符");
+
+    let word = view::wrap("a中文字符b", 4);
+    assert!(word.iter().all(|l| cells(l) <= 4), "{word:?}");
+    assert!(word.len() > 1);
+    assert_eq!(word.concat(), "a中文字符b");
+
+    assert_eq!(view::wrap("中文", 1), ["中", "文"]);
+    assert_eq!(view::wrap("\n", 3), [""]);
+
+    let marked = view::wrap("abe\u{301}cd", 3);
+    assert!(marked.iter().all(|l| cells(l) <= 3), "{marked:?}");
+    assert!(marked.iter().any(|l| l.contains("e\u{301}")), "{marked:?}");
+    assert_eq!(marked.concat(), "abe\u{301}cd");
+}
+
+#[test]
+fn wide_chat_text_is_not_lost_in_the_classic_chat() {
+    use hm::tui::ChatLine;
+    let text = "中文字符".repeat(40);
+    let mut app = app();
+    app.focus = Focus::Chat;
+    app.chat.push(ChatLine::Claude(text.clone()));
+    app.chat.push(ChatLine::You(text));
+    for (w, h) in [(120, 40), (80, 40)] {
+        let seen = screen(&app, w, h).matches('字').count();
+        assert_eq!(seen, 80, "{w}x{h}");
+    }
+}
+
 fn buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| view::draw(f, app)).unwrap();

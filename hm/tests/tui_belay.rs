@@ -43,6 +43,23 @@ fn press(app: &mut App, code: KeyCode) -> Option<Effect> {
 }
 
 #[test]
+fn wide_chat_text_is_not_lost_in_the_overlay() {
+    use hm::tui::ChatLine;
+    let text = "中文字符".repeat(40);
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        app.chat.push(ChatLine::Claude(text.clone()));
+        app.chat.push(ChatLine::You(text.clone()));
+        press(&mut app, KeyCode::Char('i'));
+        let seen: usize = rows(&app, w, h)
+            .iter()
+            .map(|r| r.matches('字').count())
+            .sum();
+        assert_eq!(seen, 80, "{w}x{h}");
+    });
+}
+
+#[test]
 fn the_breadcrumb_and_the_state_sit_inside_the_padding() {
     at_sizes(|w, h| {
         let pad = if w >= 110 { 2 } else { 1 };

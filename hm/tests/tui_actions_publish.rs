@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use hm::queue::{Approval, Need, Queue, QueuedPlan, QueuedTask};
-use hm::tui::actions::{Confirm, Prepared, offered, prepare, publish};
+use hm::tui::actions::{Confirm, Kind, Prepared, offered, prepare, publish};
 use hm::tui::dispatch::Item;
 
 /// One need `n` (publish, then clean) and one task `a` whose pull request is `u1`.
@@ -82,6 +82,7 @@ fn publish_asks_preview_and_builds_args() {
     let (r, seen) = go(Some("/runs/a"), false, 0, Ok(JSON));
     assert_eq!(seen, ["pr --run-dir /runs/a --dry-run --json"]);
     let p = r.unwrap();
+    assert_eq!(p.action.kind, Kind::Publish);
     assert_eq!(p.action.label, "Publish a");
     assert_eq!(p.confirm, Confirm::Yes);
     let want = "pr --run-dir /runs/a --expect-repo /repo --expect-commit c1 --expect-text th --expect-destination dh";
@@ -94,7 +95,8 @@ fn publish_asks_preview_and_builds_args() {
 fn publish_without_destination_hash() {
     let j = r#"{"commit":"c1","text_hash":"th","destination_hash":null,"destination":null,"title":"T","body":"B"}"#;
     let p = go(Some("/runs/a"), false, 0, Ok(j)).0.unwrap();
-    assert!(!p.args.join(" ").contains("--expect-destination"));
+    let want = "pr --run-dir /runs/a --expect-repo /repo --expect-commit c1 --expect-text th";
+    assert_eq!(p.args.join(" "), want);
     assert!(p.text.contains("Destination: none recorded"));
 }
 
@@ -139,5 +141,8 @@ fn pr_url_of_task_and_need() {
 
 #[test]
 fn opener_names_the_platform_program() {
-    assert_eq!(publish::opener() == "open", cfg!(target_os = "macos"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(publish::opener(), "open");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(publish::opener(), "xdg-open");
 }

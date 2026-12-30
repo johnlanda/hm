@@ -93,7 +93,8 @@ G4. **One snapshot.** `--repo` names the worktree whose repository and
     the publish destination as `hm work` does and fetches the destination
     branch from the push URL, as `hm work` does before a start. That one
     commit is used for everything below: what the planner reads,
-    `writing-tasks.md`, and `planned_at`. The rules are
+    `writing-tasks.md`, and `planned_at`. The rules, which include rule 11
+    on shaping a plan for parallel work, are
     `hm/docs/writing-tasks.md` at the commit when the commit has it,
     otherwise the text built into `hm` from this repository's
     `hm/docs/writing-tasks.md` at build time. A configuration without
@@ -217,7 +218,9 @@ G14. **What is reviewed.** The commit is the plan's `planned_at`. Only
      when the plan has no `planned_at` is the destination tip fetched,
      once, as in G4, and used instead. The reviewer is given the stored
      `plan.yaml`, the goal, and the writing-tasks rules of G4 (the file at that commit
-     when it has one, otherwise the built-in text).
+     when it has one, otherwise the built-in text). It is also given the
+     tasks that wait for a merge on shared paths alone, with those paths
+     (`forecast::shared_waits`, with `work.stack` of the configuration).
 
      Whether a plan has a goal is what its `plan.yaml` declares. Without
      `goal: goal.md`, a `goal.md` left in the folder is ignored
@@ -239,7 +242,10 @@ G15. **What it answers.** `{"findings": [...]}`, each finding with `task`
      impossible, two tasks that change the same thing, a `done_when` that
      cannot be checked, a limit the task does not state, a part of the
      goal that no task does (reported with `task` null, `blocking` when the
-     goal plainly asks for that part and `minor` otherwise).
+     goal plainly asks for that part and `minor` otherwise). For a task
+     that waits on shared paths alone it is also asked, as a `minor`
+     finding and never `blocking`, whether the task's change could be in
+     a file of its own or the shared part in a scaffolding task.
 
 G16. **Storing.** One record per key, in the plan's folder, in a file
      named by the key, written to a temporary name and renamed, so a later
@@ -273,10 +279,16 @@ G18. **Preview.** `hm plan preview <id>` adds three members to its JSON,
        merged, counted, and the next pass begins. Per task `text`,
        `starts` (`at_once`, `stacks`, `after_merge` or `unknown`) and `on`
        (the parent, or for `after_merge` the keys it waits for). The top
-       level has `summary`, `note`, `at_once`, `stack`, `after_merge` and
-       `max_merges`, the number of merges by the person before the last
+       level has `summary`, `note`, `at_once`, `stack`, `after_merge`,
+       `max_merges`, `most_at_once` and `shared_paths_only`. `max_merges`
+       is the number of merges by the person before the last
        task starts if every open pull request is merged each time the plan
-       waits. That is the count for this one order, not a bound. It looks
+       waits; `most_at_once` is the most tasks started in one pass;
+       `shared_paths_only` is the number of tasks that wait for a merge on
+       shared paths alone. The text of such a task ends with up to three
+       of the shared paths, then `and <n> more` (`starts after a is merged:
+       same files: x, y`), and the summary ends with `; at most <n> start
+       at the same time; <k> wait for a merge on shared paths alone`. That is the count for this one order, not a bound. It looks
        at this plan alone, not at other plans, `max_parallel`, stalls or
        cancels. `hm queue` shows each task's text for a plan that loads, is
        not finished and is not approved.

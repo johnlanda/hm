@@ -245,6 +245,46 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedWait {
+    pub key: String,
+    /// The keys the task waits for, as in its TaskForecast `on`.
+    pub on: Vec<String>,
+    /// The task's declared paths that overlap a declared path of a task in `on`.
+    pub paths: Vec<String>,
+}
+
+/// The tasks that wait for a merge only because they share declared paths.
+pub fn shared_waits(plan: &Plan, f: &Forecast) -> Vec<SharedWait> {
+    let mut out = Vec::new();
+    for t in &plan.tasks {
+        let Some(tf) = f.tasks.iter().find(|x| x.key == t.key) else {
+            continue;
+        };
+        if tf.starts != Starts::AfterMerge
+            || tf.on.is_empty()
+            || tf.on.iter().any(|k| t.needs.contains(k))
+        {
+            continue;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for p in &t.paths {
+            let hit = plan.tasks.iter().any(|o| {
+                tf.on.contains(&o.key) && work::overlaps(std::slice::from_ref(p), &o.paths)
+            });
+            if hit && !paths.contains(p) {
+                paths.push(p.clone());
+            }
+        }
+        out.push(SharedWait {
+            key: t.key.clone(),
+            on: tf.on.clone(),
+            paths,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +308,62 @@ mod tests {
 
     fn shape(f: &Forecast) -> (usize, usize, usize, usize) {
         (f.at_once, f.stack, f.after_merge, f.max_merges)
+    }
+
+    type Spec<'a> = [(&'a str, &'a [&'a str], &'a [&'a str])];
+
+    fn waits(spec: &Spec) -> Vec<SharedWait> {
+        let p = plan_of(spec);
+        shared_waits(&p, &forecast("p", &p, false))
+    }
+
+    #[test]
+    fn shared_waits_lists_tasks_held_by_paths_alone() {
+        let w = waits(&[("a", &["x"], &[]), ("b", &["x"], &[]), ("c", &["x"], &[])]);
+        assert_eq!(w.len(), 2);
+        assert_eq!((w[0].key.as_str(), w[0].on.len()), ("b", 1));
+        assert_eq!(
+            (&w[0].on[..], &w[0].paths[..]),
+            (&["a".to_string()][..], &["x".to_string()][..])
+        );
+        assert_eq!((w[1].key.as_str(), w[1].on.len()), ("c", 1));
+        assert_eq!(
+            (&w[1].on[..], &w[1].paths[..]),
+            (&["b".to_string()][..], &["x".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn shared_waits_skips_needs_and_mixed_waits() {
+        let chain: &Spec = &[
+            ("a", &["x"], &[]),
+            ("b", &["y"], &["a"]),
+            ("c", &["z"], &["b"]),
+        ];
+        assert!(waits(chain).is_empty());
+        let mixed: &Spec = &[
+            ("a", &["x"], &[]),
+            ("b", &["y"], &[]),
+            ("c", &["x", "y"], &["b"]),
+        ];
+        assert!(waits(mixed).is_empty());
+    }
+
+    #[test]
+    fn shared_waits_keeps_declared_order_and_only_overlapping_paths() {
+        let w = waits(&[
+            ("a", &["x"], &[]),
+            ("b", &["y"], &[]),
+            ("c", &["w", "y/f", "x"], &[]),
+        ]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].on, ["a", "b"]);
+        assert_eq!(w[0].paths, ["y/f", "x"]);
+    }
+
+    #[test]
+    fn shared_waits_is_empty_for_disjoint_tasks() {
+        assert!(waits(&[("a", &["x"], &[]), ("b", &["y"], &[])]).is_empty());
     }
 
     #[test]

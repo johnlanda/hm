@@ -2584,9 +2584,11 @@ fn preview_and_queue_forecast_how_each_task_starts() {
     assert_eq!(f["stack"], 0);
     assert_eq!(f["after_merge"], 1);
     assert_eq!(f["max_merges"], 2);
+    assert_eq!(f["most_at_once"], 2);
+    assert_eq!(f["shared_paths_only"], 0);
     assert_eq!(
         f["summary"],
-        "forecast: 3 tasks: 2 can start at once, 0 stack, 1 need a merge first; 2 merges by you before the last task starts, if you merge every open pull request each time the plan waits"
+        "forecast: 3 tasks: 2 can start at once, 0 stack, 1 need a merge first; 2 merges by you before the last task starts, if you merge every open pull request each time the plan waits; at most 2 start at the same time; 0 wait for a merge on shared paths alone"
     );
     assert!(
         f["note"]

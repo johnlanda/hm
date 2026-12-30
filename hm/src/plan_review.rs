@@ -177,12 +177,32 @@ does not; and a criterion that is an instruction about how the work is carried o
 paths, which commands a builder may type, what the tests may use, what is out of scope), which \
 is not a criterion.\n\n";
 
-fn prompt(plan_yaml: &[u8], goal: &GoalState, writing: &str, has_criteria: bool) -> String {
+const PROMPT_SHARED: &str = "The forecast of this plan finds tasks that wait for a merge only \
+because they declare the same paths as the task they wait for, listed below with those paths. For \
+such a task, report a finding naming the task, with severity minor and never blocking, when its \
+change could be made in a file of its own or the shared part moved to a scaffolding task that the \
+others need.\n\n## Tasks that wait on shared paths alone\n\n";
+
+fn prompt(
+    plan_yaml: &[u8],
+    goal: &GoalState,
+    writing: &str,
+    has_criteria: bool,
+    shared: &[crate::forecast::SharedWait],
+) -> String {
     let goal = match goal {
         GoalState::Bytes(g) => String::from_utf8_lossy(g).into_owned(),
         _ => "The plan declares no goal.".to_string(),
     };
-    let criteria = if has_criteria { PROMPT_CRITERIA } else { "" };
+    let mut criteria = if has_criteria { PROMPT_CRITERIA } else { "" }.to_string();
+    if !shared.is_empty() {
+        criteria.push_str(PROMPT_SHARED);
+        for w in shared {
+            let (on, paths) = (w.on.join(", "), w.paths.join(", "));
+            criteria.push_str(&format!("- {} waits for {on}: {paths}\n", w.key));
+        }
+        criteria.push('\n');
+    }
     format!(
         "{PROMPT_HEAD}{criteria}## The plan\n\n{}\n\n## The goal\n\n{goal}\n\n## How to write tasks\n\n{writing}\n",
         String::from_utf8_lossy(plan_yaml)
@@ -266,6 +286,8 @@ pub fn review_within(
             }
         }
     };
+    let stack = config.as_ref().is_some_and(|c| c.work.stack);
+    let shared = crate::forecast::shared_waits(&plan, &crate::forecast::forecast(id, &plan, stack));
     let (plan_cfg, thread_model) = config.map_or((PlanConfig::default(), None), |c| {
         (c.plan, c.thread.reviewer_model)
     });
@@ -288,6 +310,7 @@ pub fn review_within(
                 |w| String::from_utf8_lossy(&w).into_owned(),
             ),
             asks_criteria(&plan),
+            &shared,
         ),
         plan: &plan,
         limit,
@@ -696,14 +719,34 @@ mod tests {
 
     #[test]
     fn prompt_asks_for_five_kinds() {
-        let p = prompt(b"plan", &GoalState::NoGoal, "w", false);
+        let p = prompt(b"plan", &GoalState::NoGoal, "w", false, &[]);
         assert!(p.contains("five kinds of problem"));
         assert!(p.contains("a part of the goal that no task does"));
     }
 
     #[test]
+    fn prompt_lists_tasks_waiting_on_shared_paths() {
+        let w = crate::forecast::SharedWait {
+            key: "b".into(),
+            on: vec!["a".into()],
+            paths: vec!["x".into(), "y".into()],
+        };
+        let p = prompt(b"plan", &GoalState::NoGoal, "w", true, &[w]);
+        let want = format!(
+            "{PROMPT_HEAD}{PROMPT_CRITERIA}{PROMPT_SHARED}- b waits for a: x, y\n\n## The plan"
+        );
+        assert!(p.starts_with(&want));
+    }
+
+    #[test]
+    fn prompt_without_shared_waits_has_no_section() {
+        let p = prompt(b"plan", &GoalState::NoGoal, "w", false, &[]);
+        assert!(!p.contains("shared paths"));
+    }
+
+    #[test]
     fn prompt_checks_criteria_only_when_the_plan_has_them() {
-        let without = prompt(b"plan", &GoalState::NoGoal, "w", false);
+        let without = prompt(b"plan", &GoalState::NoGoal, "w", false, &[]);
         assert!(!without.contains("acceptance criteria"));
         assert_eq!(
             without,
@@ -711,7 +754,7 @@ mod tests {
                 "{PROMPT_HEAD}## The plan\n\nplan\n\n## The goal\n\nThe plan declares no goal.\n\n## How to write tasks\n\nw\n"
             )
         );
-        let with = prompt(b"plan", &GoalState::NoGoal, "w", true);
+        let with = prompt(b"plan", &GoalState::NoGoal, "w", true, &[]);
         assert!(with.starts_with(&format!("{PROMPT_HEAD}{PROMPT_CRITERIA}## The plan")));
         assert!(with.contains("The plan has acceptance criteria, the criteria list in the plan, which the person approves with it. Also report, with task null and severity blocking: a requirement of the goal that no criterion covers; a criterion that asks for something the goal does not; and a criterion that is an instruction about how the work is carried out (declared paths, which commands a builder may type, what the tests may use, what is out of scope), which is not a criterion."));
     }
@@ -724,7 +767,7 @@ mod tests {
         let parse = |y: String| crate::plan::parse(y.as_bytes(), "t", 10).unwrap();
         let marked = parse(format!("{base}criteria_from: goal\n{tasks}{criteria}"));
         let unmarked = parse(format!("{base}{tasks}{criteria}"));
-        let build = |p: &Plan| prompt(b"plan", &GoalState::NoGoal, "w", asks_criteria(p));
+        let build = |p: &Plan| prompt(b"plan", &GoalState::NoGoal, "w", asks_criteria(p), &[]);
         let m = build(&marked);
         assert!(!m.contains(PROMPT_CRITERIA));
         assert!(m.contains("a part of the goal that no task does"));

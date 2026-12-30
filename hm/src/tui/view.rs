@@ -92,14 +92,20 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             }
             // A word wider than a line is cut between chars.
             while n > width {
-                let (mut cut, mut used) = (0, 0);
+                // The longest prefix that fits, measured as a whole.
+                let (mut cut, mut fits) = (0, true);
                 for (i, c) in word.char_indices() {
                     let end = i + c.len_utf8();
-                    used += cells(&word[i..end]);
-                    if used > width {
+                    if cells(&word[..end]) > width {
+                        fits = false;
                         break;
                     }
                     cut = end;
+                }
+                if fits {
+                    // What is left fits a line; `cut` is all of it.
+                    n = cells(word);
+                    break;
                 }
                 if cut == 0 {
                     // The first char alone is too wide: it keeps its marks.
@@ -111,8 +117,9 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
                 }
                 out.push(word[..cut].to_owned());
                 word = &word[cut..];
-                n = cells(word);
                 spent = word.is_empty();
+                // The next scan finds out whether the rest still needs a cut.
+                n = if spent { 0 } else { width + 1 };
             }
             if spent {
                 continue;

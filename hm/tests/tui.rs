@@ -422,6 +422,11 @@ fn wrap_measures_terminal_cells_not_chars() {
     assert_eq!(view::wrap("中文", 1), ["中", "文"]);
     assert_eq!(view::wrap("\n", 3), [""]);
 
+    // A prefix is measured as a whole: "❤\u{fe0f}" is wider than its chars.
+    let emoji = view::wrap("❤\u{fe0f}ab", 2);
+    assert!(emoji.iter().all(|l| cells(l) <= 2), "{emoji:?}");
+    assert_eq!(emoji.concat(), "❤\u{fe0f}ab");
+
     let marked = view::wrap("abe\u{301}cd", 3);
     assert!(marked.iter().all(|l| cells(l) <= 3), "{marked:?}");
     assert!(marked.iter().any(|l| l.contains("e\u{301}")), "{marked:?}");

@@ -5,6 +5,7 @@
 //! without a terminal; `run` adds the terminal, the queue poll and the chat
 //! process.
 
+pub mod actions;
 pub mod belay;
 pub mod chat;
 pub mod dispatch;

@@ -269,7 +269,7 @@ fn abs_string(p: &Path) -> Option<String> {
     std::path::absolute(p).ok()?.to_str().map(str::to_string)
 }
 
-fn planning_json(r: &plan_run::Listed) -> Value {
+pub fn planning_json(r: &plan_run::Listed) -> Value {
     let mut v = json!({
         "id": r.id,
         "goal": r.goal_first_line,

@@ -16,7 +16,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::App;
@@ -139,7 +139,7 @@ pub fn waiting(app: &App, progress: f32) -> Option<&'static str> {
 /// and the status line.
 pub fn text_lines(app: &App, progress: f32, width: usize) -> Vec<Line<'static>> {
     let center = |text: String, style: Style| {
-        let pad = width.saturating_sub(text.chars().count()) / 2;
+        let pad = width.saturating_sub(Span::raw(text.as_str()).width()) / 2;
         Line::styled(format!("{}{text}", " ".repeat(pad)), style)
     };
     let mut out = Vec::new();
@@ -148,7 +148,7 @@ pub fn text_lines(app: &App, progress: f32, width: usize) -> Vec<Line<'static>> 
         let shown = (progress.clamp(0.0, 1.0) / 0.6 * 33.0) as usize;
         for line in knot_lines() {
             let line: String = line.chars().take(shown).collect();
-            out.push(center(format!("{line:<33}"), brand(app)));
+            out.push(center(super::view::pad_cells(&line, 33), brand(app)));
         }
         out.push(Line::default());
     }
@@ -157,7 +157,7 @@ pub fn text_lines(app: &App, progress: f32, width: usize) -> Vec<Line<'static>> 
         Style::new().add_modifier(Modifier::BOLD),
     ));
     let tagline = "safe automation: the agent climbs, you hold the rope";
-    if width >= tagline.len() {
+    if width >= Span::raw(tagline).width() {
         out.push(center(tagline.into(), Style::new().fg(Color::DarkGray)));
     }
     out.push(Line::default());
@@ -174,14 +174,16 @@ pub fn draw(f: &mut Frame, app: &App, progress: f32) {
         draw_art(f.buffer_mut(), area, &pixels(app.fall, frame_at(progress)));
         if let Some(text) = waiting(app, progress) {
             // Written over the picture's last row, on the picture's colours.
-            let x = area.x + (area.width - text.len() as u16) / 2;
+            let cells = Span::raw(text).width() as u16;
+            let mut x = area.x + area.width.saturating_sub(cells) / 2;
             let y = area.y + area.height - 1;
-            for (i, c) in text.chars().enumerate() {
-                let cell = &mut f.buffer_mut()[(x + i as u16, y)];
+            for c in text.chars() {
+                let cell = &mut f.buffer_mut()[(x, y)];
                 let ground = cell.bg;
                 cell.set_char(c)
                     .set_fg(Color::from_u32(COLORS[3]))
                     .set_bg(ground);
+                x += Span::raw(c.to_string()).width() as u16;
             }
         }
         return;

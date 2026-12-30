@@ -363,6 +363,58 @@ fn a_long_row_keeps_its_reason_and_ends_in_one_ellipsis() {
     });
 }
 
+/// The p3 row read from the cells of the body, each wide character counted
+/// once: its text and the padding used.
+fn body_row_text(goal: String, w: u16, h: u16) -> (String, u16) {
+    let mut p = plan("p3", vec![task("a", "running")]);
+    p.goal_first_line = Some(goal);
+    let b = buffer(
+        &app_with(Queue {
+            plans: vec![p],
+            ..Queue::default()
+        }),
+        w,
+        h,
+    );
+    let pad = if w >= 110 { 2 } else { 1 };
+    for y in 0..h {
+        let (mut s, mut skip) = (String::new(), 0);
+        for x in pad..w - pad {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let sym = b[(x, y)].symbol();
+            s.push_str(sym);
+            skip = ratatui::text::Span::raw(sym).width().max(1) - 1;
+        }
+        if s.contains("p3") {
+            return (s, pad);
+        }
+    }
+    panic!("no p3 row at {w}x{h}");
+}
+
+#[test]
+fn a_wide_goal_is_cut_in_cells_and_ends_in_one_ellipsis() {
+    at_sizes(|w, h| {
+        let (row, pad) = body_row_text("中文字符".repeat(30), w, h);
+        assert_eq!(row.matches('…').count(), 1, "{w}x{h}");
+        assert!(row.trim_end().ends_with('…'), "{w}x{h}: {row}");
+        let cells = ratatui::text::Span::raw(row.trim_end()).width();
+        assert!(cells <= (w - 2 * pad) as usize, "{w}x{h}: {cells}");
+        assert!(row.contains('中'), "{w}x{h}");
+    });
+}
+
+#[test]
+fn a_wide_goal_that_fits_is_shown_whole() {
+    at_sizes(|w, h| {
+        let (row, _) = body_row_text("中文".into(), w, h);
+        assert!(row.contains("中文") && !row.contains('…'), "{w}x{h}");
+    });
+}
+
 #[test]
 fn a_goal_that_fits_keeps_its_own_ellipsis() {
     at_sizes(|w, h| {

@@ -939,7 +939,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
     // The cells of "BELAY", two spaces, "›" and the tab, and one space more,
     // and of " › " and the id of a detail.
-    let fixed = 5 + 2 + 1 + tab.len() + 1 + here.map_or(0, |id| 3 + Span::raw(id).width());
+    let fixed =
+        5 + 2 + 1 + Span::raw(tab).width() + 1 + here.map_or(0, |id| 3 + Span::raw(id).width());
     let repo = truncate(&app.repo_name, (crumb_w as usize).saturating_sub(fixed));
     let mut crumbs = vec![
         Span::styled("BELAY", bold),
@@ -1049,7 +1050,10 @@ fn draw_keys(f: &mut Frame, body: Rect) {
         .iter()
         .map(|(k, what)| {
             Line::from(vec![
-                Span::styled(format!("{k:<8}"), Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    view::pad_cells(k, 8),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(*what),
             ])
         })

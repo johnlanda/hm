@@ -333,6 +333,12 @@ fn task_line(t: &QueuedTask) -> String {
     out
 }
 
+/// `s` followed by spaces up to `n` terminal cells (none when already that wide).
+pub(super) fn pad_cells(s: &str, n: usize) -> String {
+    let pad = n.saturating_sub(Span::raw(s).width());
+    format!("{s}{}", " ".repeat(pad))
+}
+
 fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     let block = pane(app, "QUEUE", app.focus == Focus::Queue);
     let inner = block.inner(area);
@@ -363,7 +369,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
             selected_line = lines.len();
             // The whole line is reversed, so the selection reads without colour.
             lines.push(Line::styled(
-                format!("{:<width$}", format!("> {head}")),
+                pad_cells(&format!("> {head}"), width),
                 selected(),
             ));
         } else {
@@ -469,8 +475,16 @@ fn draw_chat(f: &mut Frame, app: &App, area: Rect) {
     let text = if writing {
         // Show the end of a line that is longer than the box.
         let room = input.width.saturating_sub(5) as usize;
-        let skip = app.input.chars().count().saturating_sub(room);
-        let shown: String = app.input.chars().skip(skip).collect();
+        let mut used = 0;
+        let mut tail: Vec<char> = Vec::new();
+        for c in app.input.chars().rev() {
+            used += Span::raw(c.to_string()).width();
+            if used > room {
+                break;
+            }
+            tail.push(c);
+        }
+        let shown: String = tail.into_iter().rev().collect();
         Line::from(vec![
             Span::styled("> ", bold()),
             Span::raw(shown),
@@ -879,7 +893,7 @@ fn draw_help(f: &mut Frame, app: &App, body: Rect) {
         .iter()
         .map(|(k, what)| {
             Line::from(vec![
-                Span::styled(format!("{k:<7}"), bold()),
+                Span::styled(pad_cells(k, 7), bold()),
                 Span::raw(*what),
             ])
         })

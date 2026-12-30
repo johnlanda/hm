@@ -29,8 +29,7 @@ impl Cell {
             Some('╰') if vert => '├',
             Some('╯') if vert => '┤',
             Some(c) => c,
-            None if self.vs => '│',
-            None if self.vd => '┆',
+            None if vert => [['┆', '│'], ['│', '│']][usize::from(self.vs)][usize::from(self.hs)],
             None if self.hs => '─',
             None if self.hd => '┄',
             None => ' ',
@@ -54,6 +53,35 @@ fn cut(s: &str, n: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Wrap at spaces to `width` cells; a word wider than `width` is split by cells.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let (mut lines, mut cur) = (Vec::new(), String::new());
+    for word in text.split(' ') {
+        let mut w = word.to_string();
+        while w.chars().count() > 1 && Span::raw(w.as_str()).width() > width {
+            let mut pre = String::new();
+            for c in w.chars() {
+                if !pre.is_empty() && Span::raw(format!("{pre}{c}")).width() > width {
+                    break;
+                }
+                pre.push(c);
+            }
+            lines.extend((!cur.is_empty()).then(|| std::mem::take(&mut cur)));
+            w = w.split_off(pre.len());
+            lines.push(pre);
+        }
+        if !cur.is_empty() && Span::raw(format!("{cur} {w}")).width() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&w);
+    }
+    lines.push(cur);
+    lines
 }
 
 fn reason(t: &RowTask) -> String {
@@ -164,20 +192,11 @@ pub fn row_line(
     let mut left = width;
     let mut out = Vec::new();
     for s in spans {
-        let w = s.width();
-        let content = if w <= left {
-            s.content.to_string()
-        } else {
-            cut(&s.content, left)
-        };
-        left = left.saturating_sub(w);
+        let content = cut(&s.content, left);
+        left = left.saturating_sub(s.width());
         if !content.is_empty() {
-            let style = if dim {
-                s.style.add_modifier(Modifier::DIM)
-            } else {
-                s.style
-            };
-            out.push(Span::styled(content, style));
+            let dimmed = s.style.add_modifier(Modifier::DIM);
+            out.push(Span::styled(content, if dim { dimmed } else { s.style }));
         }
     }
     Line::from(out)
@@ -216,17 +235,7 @@ pub fn footer_lines(
             .collect();
         if !keys.is_empty() {
             let text = format!("needs: {}", keys.join(", "));
-            let mut cur = String::new();
-            for w in text.split(' ') {
-                if !cur.is_empty() && Span::raw(format!("{cur} {w}")).width() > width {
-                    out.push(Line::from(std::mem::take(&mut cur)));
-                }
-                if !cur.is_empty() {
-                    cur.push(' ');
-                }
-                cur.push_str(w);
-            }
-            out.push(Line::from(cur));
+            out.extend(wrap(&text, width).into_iter().map(Line::from));
         }
     }
     out

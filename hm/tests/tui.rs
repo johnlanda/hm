@@ -567,11 +567,19 @@ fn a_small_or_16_colour_terminal_gets_the_knot_and_the_name_as_text() {
     }
 }
 
-fn note_rows(s: &str) -> Vec<String> {
-    s.lines()
-        .filter(|l| l.contains("note "))
-        .map(String::from)
-        .collect()
+/// The whole screen rows of the chat log: below the title, above the input box.
+fn log_rows(s: &str) -> Vec<String> {
+    let all: Vec<&str> = s.lines().collect();
+    let top = all
+        .iter()
+        .position(|r| r.contains("CHAT · CLAUDE"))
+        .unwrap()
+        + 1;
+    let input = all
+        .iter()
+        .position(|r| r.contains("> claude is working") || r.contains("> press i to write"))
+        .unwrap();
+    all[top..input - 1].iter().map(|r| r.to_string()).collect()
 }
 
 fn classic_long_chat() -> App {
@@ -591,12 +599,12 @@ fn a_scrolled_back_classic_chat_stays_still_when_text_arrives() {
     screen(&app, 120, 40);
     press(&mut app, KeyCode::PageUp);
     assert!(app.chat_scroll > 0);
-    let before = note_rows(&screen(&app, 120, 40));
-    assert!(!before.is_empty());
+    let before = log_rows(&screen(&app, 120, 40));
+    assert!(before.iter().any(|r| r.contains("note ")));
     app.on_chat(ChatEvent::Text("word ".repeat(60)));
-    assert_eq!(note_rows(&screen(&app, 120, 40)), before);
+    assert_eq!(log_rows(&screen(&app, 120, 40)), before);
     app.on_chat(ChatEvent::Done);
-    assert_eq!(note_rows(&screen(&app, 120, 40)), before);
+    assert_eq!(log_rows(&screen(&app, 120, 40)), before);
 }
 
 #[test]
@@ -605,6 +613,9 @@ fn a_classic_chat_at_the_end_shows_the_last_line_of_new_text() {
     screen(&app, 120, 40);
     app.on_chat(ChatEvent::Text("first\nthe very last line".into()));
     assert_eq!(app.chat_scroll, 0);
-    let s = screen(&app, 120, 40);
-    assert!(s.contains("the very last line"), "{s}");
+    let log = log_rows(&screen(&app, 120, 40));
+    assert!(
+        log.last().unwrap().contains("the very last line"),
+        "{log:?}"
+    );
 }

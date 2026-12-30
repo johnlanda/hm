@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
+use super::actions::{self, Action, Confirm, Prepared, publish, repo};
 use super::dispatch::{self, DispatchRow, Item, Mark, PlanRow};
 use super::graph::{Layout, Row, RowTask, TaskNeeds};
 use super::graph_layout;
@@ -22,11 +23,10 @@ use super::view::{self, WIDE};
 use super::{App, ChatLine, Dest, Effect, Mode, Pending, Screen};
 use crate::queue::{Queue, QueuedPlan};
 
-const KEYS: &str =
-    "j/k move  enter open  esc back  h/l tabs  / find  i chat  ? keys  r refresh  q quit";
+const KEYS: &str = "j/k move  enter open  esc back  h/l tabs  / find  i chat  ? keys  r refresh  q quit  a actions  o pr";
 
 /// What the keys overlay lists.
-const OVERLAY: [(&str, &str); 11] = [
+const OVERLAY: [(&str, &str); 13] = [
     ("j/k", "move"),
     ("enter", "open"),
     ("esc", "back"),
@@ -38,7 +38,28 @@ const OVERLAY: [(&str, &str); 11] = [
     ("q", "quit"),
     ("ctrl-x", "interrupt claude"),
     ("A", "approve the shown plan, by typing its id"),
+    ("a", "actions"),
+    ("o", "pull request"),
 ];
+
+/// The overlay of actions: the list, the wait for the preparation, the
+/// confirmation (`top` is the first text line shown) and the wait for the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Act {
+    List {
+        actions: Vec<Action>,
+        at: usize,
+        none: bool,
+    },
+    Preparing,
+    Confirm {
+        prepared: Prepared,
+        typed: String,
+        top: usize,
+    },
+    Running,
+}
 
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
@@ -52,8 +73,17 @@ fn padding(width: u16) -> u16 {
 /// Apply one key press of the Belay layout.
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    app.kept = false;
     if ctrl && key.code == KeyCode::Char('x') {
         return app.chat_busy.then_some(Effect::Interrupt);
+    }
+    match app.act {
+        Some(Act::List { .. } | Act::Confirm { .. }) => return act_key(app, key, ctrl),
+        Some(_) if app.mode == Mode::Normal && matches!(key.code, KeyCode::Char('a' | 'o')) => {
+            app.notice = Some("An action is running.".into());
+            return None;
+        }
+        _ => {}
     }
     settle_history(app);
     if app.mode == Mode::Write {
@@ -91,6 +121,11 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
             app.begin_approval();
             None
         }
+        KeyCode::Char('a') => {
+            open_actions(app);
+            None
+        }
+        KeyCode::Char('o') => open_pr(app),
         KeyCode::Char('t') => {
             if let Some(d) = app.stack.last_mut()
                 && matches!(d.screen, Screen::Plan(_))
@@ -117,6 +152,216 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
         }
         _ => None,
     }
+}
+
+/// The item `a` and `o` act on: the selected one, or the planner run shown.
+fn acted_item(app: &App) -> Option<Item> {
+    let d = app.stack.last()?;
+    match &d.screen {
+        Screen::Planning(id) => Some(Item::Planning(id.clone())),
+        _ => d.selected.clone(),
+    }
+}
+
+/// `a`: list what the queue offers on the item, then the repository's.
+fn open_actions(app: &mut App) {
+    let q = &app.queue;
+    let item = acted_item(app);
+    let none = item
+        .as_ref()
+        .is_none_or(|i| actions::item_actions(q, i).is_empty());
+    let actions = match &item {
+        Some(i) => actions::offered(q, i),
+        None => repo::offered(q),
+    };
+    app.act = Some(Act::List {
+        actions,
+        at: 0,
+        none,
+    });
+}
+
+/// `o`: open the pull request of the item.
+fn open_pr(app: &mut App) -> Option<Effect> {
+    let url = acted_item(app).and_then(|i| publish::pr_url(&app.queue, &i));
+    if url.is_none() {
+        app.notice = Some("No pull request for this entry.".into());
+    }
+    url.map(Effect::Open)
+}
+
+/// The lines of a confirmation's text, and how many fit above its prompt.
+fn confirm_page(app: &App, text: &str) -> (Vec<String>, usize) {
+    let (w, h) = (app.body_width.get(), app.body_height.get());
+    let (_, text_w, log_h) = overlay_of(Rect::new(0, 0, w as u16, h as u16));
+    (view::wrap(text, text_w), log_h.max(1))
+}
+
+/// A key press while the list or the confirmation is open.
+fn act_key(app: &mut App, key: KeyEvent, ctrl: bool) -> Option<Effect> {
+    app.notice = None;
+    match app.act.take()? {
+        Act::List {
+            actions,
+            mut at,
+            none,
+        } => {
+            match key.code {
+                KeyCode::Esc => return None,
+                KeyCode::Enter if !actions.is_empty() => {
+                    app.act = Some(Act::Preparing);
+                    return Some(Effect::Prepare(actions[at].clone()));
+                }
+                KeyCode::Char('j') | KeyCode::Down => at = (at + 1).min(actions.len().max(1) - 1),
+                KeyCode::Char('k') | KeyCode::Up => at = at.saturating_sub(1),
+                _ => {}
+            }
+            app.act = Some(Act::List { actions, at, none });
+            None
+        }
+        Act::Confirm {
+            prepared,
+            mut typed,
+            mut top,
+        } => {
+            let run = match (&prepared.confirm, key.code) {
+                (_, KeyCode::Esc) => return None,
+                (Confirm::Yes, KeyCode::Char('y')) => true,
+                (Confirm::Typed(s), KeyCode::Enter) => &typed == s,
+                (Confirm::Typed(_), KeyCode::Backspace) => {
+                    typed.pop();
+                    false
+                }
+                (Confirm::Typed(_), KeyCode::Char(c)) if !ctrl => {
+                    typed.push(c);
+                    false
+                }
+                (_, KeyCode::PageDown | KeyCode::PageUp) => {
+                    let (lines, page) = confirm_page(app, &prepared.text);
+                    let max = lines.len().saturating_sub(page);
+                    top = match key.code {
+                        KeyCode::PageDown => (top + page).min(max),
+                        _ => top.saturating_sub(page),
+                    };
+                    false
+                }
+                _ => false,
+            };
+            if run {
+                app.act = Some(Act::Running);
+                return Some(Effect::Act(prepared));
+            }
+            app.act = Some(Act::Confirm {
+                prepared,
+                typed,
+                top,
+            });
+            None
+        }
+        other => {
+            app.act = Some(other);
+            None
+        }
+    }
+}
+
+/// The answer of the preparation: the confirmation, or why there is none.
+pub fn on_prepared(app: &mut App, result: Result<Prepared, String>) {
+    if app.act != Some(Act::Preparing) {
+        return;
+    }
+    app.act = None;
+    match result {
+        Ok(prepared) => {
+            app.act = Some(Act::Confirm {
+                prepared,
+                typed: String::new(),
+                top: 0,
+            })
+        }
+        Err(e) => app.notice = Some(e),
+    }
+}
+
+/// The outcome of an action: it stays over the next refresh of the queue.
+pub fn on_acted(app: &mut App, notice: String) {
+    app.act = None;
+    app.notice = Some(notice);
+    app.kept = true;
+}
+
+/// The overlay of the actions over the body.
+fn draw_act(f: &mut Frame, app: &App, body: Rect) {
+    let Some(act) = &app.act else {
+        return;
+    };
+    let (area, text_w, log_h) = overlay_of(body);
+    if area.width < 3 || area.height < 4 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    let title = match act {
+        Act::Confirm { prepared, .. } => format!("CONFIRM · {}", prepared.action.label),
+        _ => "ACTIONS".into(),
+    };
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let row = |y: usize| Rect::new(inner.x, inner.y + y as u16, inner.width, 1);
+    let mut lines: Vec<Line> = Vec::new();
+    let (mut more, mut last) = (String::new(), String::new());
+    let mut first = 0;
+    match act {
+        Act::List { actions, at, none } => {
+            if *none {
+                lines.push(Line::raw("No action applies to this entry now."));
+            }
+            first = (lines.len() + at + 1).saturating_sub(log_h);
+            lines.extend(actions.iter().enumerate().map(|(i, a)| {
+                let on = i == *at;
+                let line = Line::raw(format!("{} {}", if on { ">" } else { " " }, a.label));
+                if on {
+                    line.style(Style::new().add_modifier(Modifier::REVERSED))
+                } else {
+                    line
+                }
+            }));
+            last = "j/k move  enter choose  esc close".into();
+        }
+        Act::Preparing => lines.push(Line::raw("Preparing…")),
+        Act::Running => lines.push(Line::raw("Running…")),
+        Act::Confirm {
+            prepared,
+            typed,
+            top,
+        } => {
+            let all = view::wrap(&prepared.text, text_w);
+            first = (*top).min(all.len().saturating_sub(log_h));
+            let (above, below) = (first > 0, first + log_h < all.len());
+            more = match (above, below) {
+                (true, true) => "more above  more below",
+                (true, false) => "more above",
+                (false, true) => "more below",
+                _ => "",
+            }
+            .into();
+            let scroll = if above || below {
+                "PageDown/PageUp  "
+            } else {
+                ""
+            };
+            last = match &prepared.confirm {
+                Confirm::Yes => format!("{scroll}y runs it, esc closes"),
+                Confirm::Typed(s) => format!("{scroll}Type {s} + enter: {typed}▏ esc closes"),
+            };
+            lines = all.into_iter().map(Line::raw).collect();
+        }
+    }
+    let shown: Vec<Line> = lines.into_iter().skip(first).take(log_h).collect();
+    let page = Rect::new(inner.x, inner.y, inner.width, log_h as u16);
+    f.render_widget(Paragraph::new(shown), page);
+    f.render_widget(Paragraph::new(Span::styled(more, dim())), row(log_h));
+    f.render_widget(Paragraph::new(last), row(log_h + 1));
 }
 
 /// h and l: the other tab, as it was left. Only a tab on its own can switch.
@@ -709,7 +954,7 @@ fn plan_body(
             id: n.id.clone(),
         };
         at.push((item, out.len()));
-        view::need_lines(&mut out, n, width);
+        view::need_lines(&mut out, n, width, true);
     }
     for (item, line) in &at {
         out[*line] = led(std::mem::take(&mut out[*line]), selected == Some(item));
@@ -823,7 +1068,7 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
             paths: &app.paths,
         };
         let notice = reselect_dest(dest, &app.queue, queue, &lens);
-        if i == top && notice.is_some() {
+        if i == top && notice.is_some() && !app.kept {
             app.notice = notice;
         }
     }
@@ -1124,6 +1369,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if app.mode == Mode::Write && body_h > 0 {
         draw_chat(f, app, body);
+    }
+    if body_h > 0 {
+        draw_act(f, app, body);
     }
 }
 

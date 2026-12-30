@@ -108,6 +108,12 @@ pub enum Effect {
     Approve(Shown),
     /// Gather the queue now.
     Refresh,
+    /// Read what the action would do, for its confirmation.
+    Prepare(actions::Action),
+    /// Run the confirmed action.
+    Act(actions::Prepared),
+    /// Open this pull request.
+    Open(String),
 }
 
 /// The plan preview a person read, with the hashes it carried.
@@ -249,6 +255,10 @@ pub struct App {
     pub fall: bool,
     /// Whether the earlier layout of queue, chat and evidence shows.
     pub classic: bool,
+    /// The overlay of actions in Belay, when one is open.
+    pub act: Option<belay::Act>,
+    /// The notice is the outcome of an action: a refresh does not replace it.
+    pub kept: bool,
 }
 
 impl App {
@@ -289,6 +299,8 @@ impl App {
             launch: None,
             fall: false,
             classic: false,
+            act: None,
+            kept: false,
         }
     }
 
@@ -732,6 +744,43 @@ enum Msg {
     Paths(String, Vec<String>),
     /// The thread that loads planned paths has read every plan it was given.
     PathsDone,
+    /// What an action would do, or why it cannot be offered.
+    Prepared(Result<actions::Prepared, String>),
+    /// The outcome of an action.
+    Acted(String),
+    /// A line for the notice.
+    Notice(String),
+}
+
+/// Run a confirmed action and say how it went. A started supervisor is not
+/// started again; after another action, one that is needed is.
+fn act(repo: &Path, run_root: Option<&Path>, p: &actions::Prepared) -> String {
+    let supervise = p.action.kind == actions::Kind::Supervise;
+    let done = if supervise {
+        actions::repo::start_supervisor(repo).map(|_| String::new())
+    } else {
+        actions::run_hm(repo, &p.args)
+    };
+    let mut notice = match done {
+        Err(e) => return e,
+        Ok(out) => out
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map_or_else(|| format!("{}: done.", p.action.label), str::to_string),
+    };
+    let needed = crate::queue::gather(repo, run_root).is_ok_and(|q| q.supervisor_needed);
+    if needed && !supervise {
+        match actions::repo::start_supervisor(repo) {
+            Ok(log) => notice.push_str(&format!(
+                "; started hm work --watch (output in {})",
+                log.display()
+            )),
+            Err(e) => notice.push_str(&format!(
+                "; a supervisor is needed and could not be started: {e}"
+            )),
+        }
+    }
+    notice
 }
 
 /// Read the planned paths of each plan one after another. A read that fails
@@ -865,6 +914,9 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                     Msg::Read(seq, result) => app.on_read(seq, result),
                     Msg::Paths(id, paths) => app.on_paths(id, paths),
                     Msg::PathsDone => app.on_paths_done(),
+                    Msg::Prepared(r) => belay::on_prepared(&mut app, r),
+                    Msg::Acted(n) => belay::on_acted(&mut app, n),
+                    Msg::Notice(n) => app.notice = Some(n),
                     Msg::Chat(ev) => {
                         if ev == chat::ChatEvent::Done {
                             turn = None;
@@ -907,6 +959,7 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                         app.session.as_deref(),
                         &app.context(),
                         None,
+                        !app.classic,
                         sink,
                     ) {
                         Ok(t) => turn = Some(t),
@@ -915,6 +968,30 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                             app.on_chat(chat::ChatEvent::Done);
                         }
                     }
+                }
+                Some(Effect::Prepare(a)) => {
+                    let (repo, tx) = (repo.clone(), tx.clone());
+                    std::thread::spawn(move || {
+                        let r = actions::prepare(&repo, &a, &|args| actions::run_hm(&repo, args));
+                        let _ = tx.send(Msg::Prepared(r));
+                    });
+                }
+                Some(Effect::Act(p)) => {
+                    let (repo, run_root) = (repo.clone(), run_root.map(Path::to_path_buf));
+                    let (tx, wake) = (tx.clone(), wake_tx.clone());
+                    std::thread::spawn(move || {
+                        let n = act(&repo, run_root.as_deref(), &p);
+                        let _ = tx.send(Msg::Acted(n));
+                        let _ = wake.send(());
+                    });
+                }
+                Some(Effect::Open(url)) => {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = actions::publish::open_url(&url) {
+                            let _ = tx.send(Msg::Notice(e));
+                        }
+                    });
                 }
                 Some(Effect::Interrupt) => {
                     if let Some(t) = &mut turn {

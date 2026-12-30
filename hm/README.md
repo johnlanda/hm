@@ -380,6 +380,8 @@ To approve a plan, open its detail, press `enter` on a task to read the preview,
 | `i`, `ctrl-x` | chat; interrupt Claude |
 | `t` | on a plan's task: trace its upstream and downstream tasks on or off |
 | `A` | approve the shown plan by typing its id |
+| `a` | list the actions that apply to the selected entry (publish, clean up, cancel, stop, continue, approve a rewording, dismiss) and the repository's (hold, release, start a supervisor); `enter` chooses one, then `y` or the typed key confirms and `esc` closes; `PageDown` `PageUp` scroll a long confirmation |
+| `o` | open the selected entry's pull request |
 | `r`, `?`, `q` | refresh now; list the keys; quit |
 
 `hm tui --classic` shows the earlier layout of three areas, the queue, the chat and the evidence for the selected entry. There `tab` moves between them and `enter` reads the evidence.

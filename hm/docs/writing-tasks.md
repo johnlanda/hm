@@ -55,6 +55,22 @@ includes this file.
     "and also", it is two tasks, unless the second part is a few lines in
     the same files.
 
+11. **Shape the plan for parallel work.** Give `needs` only where a task
+    uses what another task makes. Give each task files of its own where
+    the work allows it: a new module and a new test file, not more edits
+    to a shared one. When several tasks build on a common base, put the
+    base first as a small scaffolding task that creates the files, types
+    and function signatures the others fill in, and put the joining of
+    the parts last as a small wiring task. Two tasks that declare the
+    same path run one after the other, the later one waiting for the
+    earlier one's merge, unless the later one needs the earlier one and
+    stacks on its open pull request.
+
+    Example: three tasks each add a command to one shared file, so they
+    run one at a time. Reshape them as one scaffolding task that creates
+    the three module files and their signatures, then three tasks that
+    each fill in a module of their own and can run at once.
+
 ## After a stall
 
 Do not send the same task again, and do not add rules to harden what

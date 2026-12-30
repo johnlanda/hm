@@ -73,6 +73,38 @@ fn view_key(key: &str, label: &str) -> Vec<Span<'static>> {
     ]
 }
 
+/// Where to cut `word` so the piece is at most `width` cells: the end of the
+/// longest prefix that fits, measured as a whole (a sequence can be narrower
+/// than its start, so the scan runs a little past `width`). `None` when the
+/// whole word fits.
+fn cut_at(word: &str, width: usize) -> Option<usize> {
+    let cells = |s: &str| Span::raw(s).width();
+    let zero = |c: char| cells(c.encode_utf8(&mut [0; 4])) == 0;
+    let mut cut = 0;
+    for (i, c) in word.char_indices() {
+        let end = i + c.len_utf8();
+        match cells(&word[..end]) {
+            w if w <= width => cut = end,
+            w if w > 2 * width + 8 => break,
+            _ => {}
+        }
+    }
+    if cut == word.len() {
+        return None;
+    }
+    // Marks stay with their base char: back up past them.
+    if word[cut..].chars().next().is_some_and(zero) {
+        let base = word[..cut].char_indices().rev().find(|&(_, c)| !zero(c));
+        cut = base.map_or(0, |(i, _)| i);
+    }
+    if cut == 0 {
+        // The first char alone is too wide: it keeps its marks.
+        let next = word.char_indices().skip(1).find(|&(_, c)| !zero(c));
+        cut = next.map_or(word.len(), |(i, _)| i);
+    }
+    Some(cut)
+}
+
 /// `text` in lines of at most `width` terminal cells, broken at spaces.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let cells = |s: &str| Span::raw(s).width();
@@ -92,29 +124,10 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             }
             // A word wider than a line is cut between chars.
             while n > width {
-                // The longest prefix that fits, measured as a whole.
-                let (mut cut, mut fits) = (0, true);
-                for (i, c) in word.char_indices() {
-                    let end = i + c.len_utf8();
-                    if cells(&word[..end]) > width {
-                        fits = false;
-                        break;
-                    }
-                    cut = end;
-                }
-                if fits {
-                    // What is left fits a line; `cut` is all of it.
+                let Some(cut) = cut_at(word, width) else {
                     n = cells(word);
                     break;
-                }
-                if cut == 0 {
-                    // The first char alone is too wide: it keeps its marks.
-                    cut = word
-                        .char_indices()
-                        .skip(1)
-                        .find(|&(i, c)| cells(&word[i..i + c.len_utf8()]) > 0)
-                        .map_or(word.len(), |(i, _)| i);
-                }
+                };
                 out.push(word[..cut].to_owned());
                 word = &word[cut..];
                 spent = word.is_empty();

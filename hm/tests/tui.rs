@@ -427,6 +427,18 @@ fn wrap_measures_terminal_cells_not_chars() {
     assert!(emoji.iter().all(|l| cells(l) <= 2), "{emoji:?}");
     assert_eq!(emoji.concat(), "❤\u{fe0f}ab");
 
+    // A selector stays with its base, and a sequence that is narrower as a
+    // whole than its start is not split.
+    let heart = view::wrap("a❤\u{fe0f}b", 2);
+    assert!(heart.iter().all(|l| cells(l) <= 2), "{heart:?}");
+    assert!(heart.iter().any(|l| l.contains("❤\u{fe0f}")), "{heart:?}");
+    let medic = view::wrap("👩\u{200d}⚕\u{fe0f}x", 2);
+    assert!(medic.iter().all(|l| cells(l) <= 2), "{medic:?}");
+    assert!(
+        medic.iter().any(|l| l.contains("👩\u{200d}⚕\u{fe0f}")),
+        "{medic:?}"
+    );
+
     let marked = view::wrap("abe\u{301}cd", 3);
     assert!(marked.iter().all(|l| cells(l) <= 3), "{marked:?}");
     assert!(marked.iter().any(|l| l.contains("e\u{301}")), "{marked:?}");

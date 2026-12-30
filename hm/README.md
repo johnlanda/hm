@@ -349,6 +349,40 @@ Herdr Core also reads OSC 7501 "program status" reports, which `hm run` and `hm 
 
 The state is `working` for each step line (msg is its text), `done` with `approved <first 10 characters of the commit>` when the thread is approved, `blocked` (with `kind=question`) and `stalled: <reason>` when it stalls (both written last, after the outcome summary, so they end the output), and `error` with `hm stopped` if `hm` exits with an error before the thread finishes. The title is `hm <thread id>`. A `msg` with a control character (U+0000–U+001F, U+007F–U+009F) or over 2048 bytes is sent without the `msg` pair, and likewise a `title` over 192 bytes; text is never shortened or altered. A failed write is ignored. No query is sent and nothing is read from the terminal.
 
+## The terminal window
+
+`hm tui [--repo <path>] [--run-root <path>]` opens one terminal window on the repository's queue, refreshed every two seconds. The first row names the repository, the tab (Dispatch or History) and, in a detail, the plan; at its right it says whether a supervisor runs. The last row lists the keys that work now. It reads and changes nothing but an approval.
+
+**Dispatch** lists the plans that are not finished (a finished plan appears only while its gate fails or its acceptance has gaps or has not run), in four groups, each with a count. A plan row reads `<id>  <reason>  <merged>/<total>`, then one mark per task and the first line of the goal when there is room. `/` finds on the id, the first goal line and the task keys.
+
+- **Needs you**: a plan with an entry in the queue that waits for a person (a task that needs you, ready to publish, blocked, conflicts, ready to merge, a halted plan, a failed gate, acceptance gaps). The reason names the first such entry.
+- **In progress**: no such entry, and a task is running, approved, pushing or has an open pull request, or an attempt is open.
+- **Waiting**: everything else that is not finished: waiting for approval, changed since approval, a task waiting on another plan, or an approved plan with no task started.
+- **Planning**: planner runs, with whether the planner is running, asked a question, failed or stored a plan. Shown only when there are any.
+
+Marks: `✓` merged, `▶` running, `✗` stalled or needs a person, `◆` pull request open, `·` any other state (planned, waiting, approved, cancelled).
+
+**History** (`h` or `l` switches tabs, each keeping its selection) lists finished plans, newest first by the time they finished (else were approved), as `<id>  <merged>/<total>  <goal>`. `PageDown` and `PageUp` move a page; the last line says `rows 1-20 of 57`. `/` finds on the id, the first goal line, a task key or a path any task of the plan plans to change; the paths load in the background (`paths loading`), and a plan matches by them once loaded.
+
+`enter` on a plan opens its detail: the tasks, the plan review and the entries that need you, each selectable. `enter` on a task or entry reads its transcript, or, for a plan that can be approved, what approving it approves (the plan, its tasks and the destination); `esc` drops that text, then leaves the detail. `J`, `K`, `PageDown` and `PageUp` scroll.
+
+`i` opens the chat with Claude over the window; it knows the screen you are on, and runs under the session hook, so it reads and changes nothing. Type, `enter` sends, `esc` closes it with the draft kept, `ctrl-x` interrupts a reply in progress (anywhere in the window).
+
+To approve a plan, open its detail, press `enter` on a task to read the preview, then `A`, and type the plan id exactly and `enter`. Without the read first it refuses; `esc` cancels. The approval is refused if the plan, the configuration or the destination changed since you read it.
+
+| Key | Does |
+| --- | --- |
+| `j` `k` (or arrows), `g` `G` | move; first, last |
+| `J` `K`, `PageDown` `PageUp` | scroll text; on History, page |
+| `enter`, `esc` | open, read; back |
+| `h` `l` | switch between Dispatch and History |
+| `/` | find (`enter` keeps it, `esc` clears it) |
+| `i`, `ctrl-x` | chat; interrupt Claude |
+| `A` | approve the shown plan by typing its id |
+| `r`, `?`, `q` | refresh now; list the keys; quit |
+
+`hm tui --classic` shows the earlier layout of three areas, the queue, the chat and the evidence for the selected entry. There `tab` moves between them and `enter` reads the evidence.
+
 ## Requirements
 
 - `claude` (Claude Code) and `codex` on the PATH, both logged in.

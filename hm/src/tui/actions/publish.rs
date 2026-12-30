@@ -10,39 +10,43 @@ use crate::tui::dispatch::Item;
 const NO_RUN_DIR: &str = "hm gave no run folder for this entry; nothing was run.";
 
 fn need<'a>(q: &'a Queue, item: &Item) -> Option<&'a Need> {
-    match item {
-        Item::Need { id, .. } => q.needs_you.iter().find(|n| &n.id == id),
-        _ => None,
-    }
+    let Item::Need { id, .. } = item else {
+        return None;
+    };
+    q.needs_you.iter().find(|n| &n.id == id)
 }
 
 pub fn action(q: &Queue, item: &Item, name: &str) -> Option<Action> {
     let n = need(q, item)?;
     let key = n.key.clone().unwrap_or_default();
-    let (kind, label, target) = match name {
-        "publish" => (
-            Kind::Publish,
-            format!("Publish {key}"),
-            Target::Attempt {
-                key,
-                run_dir: n.run_dir.clone(),
-            },
-        ),
-        "clean" => (
-            Kind::Clean,
-            format!("Clean up {key}"),
-            Target::Thread {
-                key,
-                thread: n.thread.clone().unwrap_or_default(),
-                run_dir: n.run_dir.clone(),
-                abandon: n.abandon == Some(true),
-            },
-        ),
+    let (kind, verb, target) = match name {
+        "publish" => {
+            let run_dir = n.run_dir.clone();
+            (
+                Kind::Publish,
+                "Publish",
+                Target::Attempt {
+                    key: key.clone(),
+                    run_dir,
+                },
+            )
+        }
+        "clean" => {
+            let thread = n.thread.clone().unwrap_or_default();
+            let (run_dir, abandon) = (n.run_dir.clone(), n.abandon == Some(true));
+            let t = Target::Thread {
+                key: key.clone(),
+                thread,
+                run_dir,
+                abandon,
+            };
+            (Kind::Clean, "Clean up", t)
+        }
         _ => return None,
     };
     Some(Action {
         kind,
-        label,
+        label: format!("{verb} {key}"),
         target,
         detail: String::new(),
     })
@@ -53,26 +57,33 @@ fn strs(v: &[&str]) -> Vec<String> {
 }
 
 pub fn prepare(repo: &Path, a: &Action, run: Run) -> Option<Result<Prepared, String>> {
-    let repo = repo.to_string_lossy().into_owned();
-    match (&a.kind, &a.target) {
-        (Kind::Publish, Target::Attempt { run_dir, .. }) => {
-            Some(publish(&repo, a, run_dir.as_deref(), run))
+    let repo = repo.to_string_lossy();
+    let made = match &a.target {
+        Target::Attempt { run_dir, .. } if a.kind == Kind::Publish => {
+            run_dir.as_deref().map(|d| publish(&repo, d, run))
         }
-        (
-            Kind::Clean,
-            Target::Thread {
-                key,
-                thread,
-                run_dir,
-                abandon,
-            },
-        ) => Some(clean(&repo, a, key, thread, run_dir.as_deref(), *abandon)),
-        _ => None,
-    }
+        Target::Thread {
+            key,
+            thread,
+            run_dir,
+            abandon,
+        } if a.kind == Kind::Clean => run_dir
+            .as_deref()
+            .map(|d| Ok(clean(&repo, d, [key, thread], *abandon))),
+        _ => return None,
+    };
+    let made = made.unwrap_or_else(|| Err(NO_RUN_DIR.into()));
+    Some(made.map(|(text, confirm, args)| Prepared {
+        action: a.clone(),
+        text,
+        confirm,
+        args,
+    }))
 }
 
-fn publish(repo: &str, a: &Action, run_dir: Option<&str>, run: Run) -> Result<Prepared, String> {
-    let dir = run_dir.ok_or(NO_RUN_DIR)?;
+type Made = (String, Confirm, Vec<String>);
+
+fn publish(repo: &str, dir: &str, run: Run) -> Result<Made, String> {
     let out = run(&strs(&["pr", "--run-dir", dir, "--dry-run", "--json"]))?;
     let d: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
@@ -82,100 +93,58 @@ fn publish(repo: &str, a: &Action, run_dir: Option<&str>, run: Run) -> Result<Pr
     if let Some(h) = d["destination_hash"].as_str() {
         args.extend(strs(&["--expect-destination", h]));
     }
-    let dest = &d["destination"];
-    let dest = if dest.is_null() {
-        "none recorded".to_string()
-    } else {
-        let f = |k: &str| dest[k].as_str().unwrap_or_default();
-        format!(
-            "{} (remote {}, {}), branch {}",
-            f("repo"),
-            f("remote"),
-            f("push_url"),
-            f("branch")
-        )
+    let x = &d["destination"];
+    let f = |k: &str| x[k].as_str().unwrap_or_default();
+    let [r, m, u, b] = ["repo", "remote", "push_url", "branch"].map(f);
+    let dest = match x.is_null() {
+        true => "none recorded".to_string(),
+        false => format!("{r} (remote {m}, {u}), branch {b}"),
     };
-    let mut lines = vec![
-        format!("Commit: {}", s("commit")),
-        format!("Destination: {dest}"),
-    ];
+    let c = s("commit");
+    let mut lines = vec![format!("Commit: {c}\nDestination: {dest}")];
     for (k, label) in [("base", "Base"), ("scan", "Scan")] {
         match &d[k] {
-            Value::Null | Value::Bool(false) => {}
-            Value::String(t) if t.is_empty() => {}
+            Value::Null => {}
             Value::String(t) => lines.push(format!("{label}: {t}")),
             v => lines.push(format!("{label}: {v}")),
         }
     }
-    lines.extend([
-        String::new(),
-        format!("Title: {}", s("title")),
-        String::new(),
-        s("body"),
-    ]);
-    Ok(Prepared {
-        action: a.clone(),
-        text: lines.join("\n"),
-        confirm: Confirm::Yes,
-        args,
-    })
+    lines.push(format!("\nTitle: {}\n\n{}", s("title"), s("body")));
+    Ok((lines.join("\n"), Confirm::Yes, args))
 }
 
-fn clean(
-    repo: &str,
-    a: &Action,
-    key: &str,
-    thread: &str,
-    run_dir: Option<&str>,
-    abandon: bool,
-) -> Result<Prepared, String> {
-    let dir = run_dir.ok_or(NO_RUN_DIR)?;
-    let mut text = format!("Clean up after {key}?\n\nThread: {thread}\nRun folder: {dir}\n\n");
-    text += &if abandon {
+fn clean(repo: &str, dir: &str, [key, thread]: [&String; 2], abandon: bool) -> Made {
+    let removes = format!("the worktree {dir}/worktree\n  the local branch hm/{thread}");
+    let what = if abandon {
         format!(
-            "This attempt has no pull request, so hm clean will run with --abandon. It removes:\n  the worktree {dir}/worktree\n  the local branch hm/{thread}\nNothing is removed on the remote."
+            "This attempt has no pull request, so hm clean will run with --abandon. It removes:\n  {removes}\nNothing is removed on the remote."
         )
     } else {
         format!(
-            "hm clean checks that the pull request is merged at the approved commit, then removes:\n  the worktree {dir}/worktree\n  the local branch hm/{thread}\n  the same branch on the remote"
+            "hm clean checks that the pull request is merged at the approved commit, then removes:\n  {removes}\n  the same branch on the remote"
         )
     };
-    text += "\n\nThe run folder and its records are kept.";
+    let text = format!(
+        "Clean up after {key}?\n\nThread: {thread}\nRun folder: {dir}\n\n{what}\n\nThe run folder and its records are kept."
+    );
     let mut args = strs(&["clean", "--run-dir", dir, "--expect-repo", repo]);
-    let confirm = if abandon {
-        args.push("--abandon".into());
-        Confirm::Typed(key.to_string())
-    } else {
-        Confirm::Yes
-    };
-    Ok(Prepared {
-        action: a.clone(),
-        text,
-        confirm,
-        args,
-    })
+    if !abandon {
+        return (text, Confirm::Yes, args);
+    }
+    args.push("--abandon".into());
+    (text, Confirm::Typed(key.clone()), args)
 }
 
 pub fn pr_url(q: &Queue, item: &Item) -> Option<String> {
+    let task = |plan: &str, key: &str| {
+        let p = q.plans.iter().find(|p| p.id == plan)?;
+        p.tasks.iter().find(|t| t.key == key)?.pr_url.clone()
+    };
     match item {
-        Item::Task { plan, key } => q
-            .plans
-            .iter()
-            .find(|p| &p.id == plan)
-            .and_then(|p| p.tasks.iter().find(|t| &t.key == key))
-            .and_then(|t| t.pr_url.clone()),
+        Item::Task { plan, key } => task(plan, key),
         Item::Need { plan, .. } => {
             let n = need(q, item)?;
-            n.pr_url.clone().or_else(|| {
-                let key = n.key.as_ref()?;
-                pr_url(
-                    q,
-                    &Item::Task {
-                        plan: plan.clone(),
-                        key: key.clone(),
-                    },
-                )
-            })
+            n.pr_url.clone().or_else(|| task(plan, n.key.as_deref()?))
         }
         _ => None,
     }
@@ -192,14 +161,10 @@ pub fn opener() -> &'static str {
 
 pub fn open_url(url: &str) -> Result<(), String> {
     let program = opener();
-    let fail = |why: String| format!("{program} could not open {url}: {why}");
-    let status = Command::new(program)
-        .arg(url)
-        .status()
-        .map_err(|e| fail(e.to_string()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(fail(format!("exit {}", status.code().unwrap_or(-1))))
-    }
+    let why = match Command::new(program).arg(url).status() {
+        Ok(s) if s.success() => return Ok(()),
+        Ok(s) => format!("exit {}", s.code().unwrap_or(-1)),
+        Err(e) => e.to_string(),
+    };
+    Err(format!("{program} could not open {url}: {why}"))
 }

@@ -67,6 +67,17 @@ G2a. A goal may have a numbered requirements section. Its heading is a
        `G2a: requirement <n> is <b> bytes, more than 600`.
      - The text of an item is never judged. A goal without a section is
        read as before.
+     - A plan made from such a goal is marked `criteria_from: goal`
+       (G9) and its criteria are the items: `C1`, `C2`, ... in order,
+       each with the item's text. `hm plan check` and loading a stored
+       plan read `goal.md` from beside the plan file and refuse a marked
+       plan whose criteria differ from the items, naming the first
+       difference: `criteria: goal.md has requirement C<n>, the plan does
+       not`; `criterion <id>: goal.md has no requirement <n>`;
+       `criterion <id>: expected C<n>`; `criterion C<n>: text differs
+       from requirement <n> of goal.md`; or, when the section is gone,
+       `goal.md has no requirements section`. An unmarked plan is not
+       checked this way.
 
 G3. A goal is given in one of two ways: `--goal <file>`, for a person, or
     `--goal-text <text>`, where the goal is one argument of the command.

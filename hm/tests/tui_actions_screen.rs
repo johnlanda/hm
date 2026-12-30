@@ -221,6 +221,10 @@ fn enter_in_the_list_asks_for_the_preparation() {
     assert_eq!(app.act, Some(Act::Preparing));
     assert_eq!(press(&mut app, KeyCode::Char('a')), None);
     assert_eq!(app.notice.as_deref(), Some("An action is running."));
+    // Nothing else opens under the wait: no chat, and no y to answer later.
+    assert_eq!(press(&mut app, KeyCode::Char('i')), None);
+    assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+    assert_eq!(app.mode, hm::tui::Mode::Normal);
     belay::on_prepared(&mut app, Ok(prepared("t", Confirm::Yes)));
     assert!(matches!(app.act, Some(Act::Confirm { top: 0, .. })));
 }

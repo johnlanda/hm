@@ -23,7 +23,7 @@ use super::view::{self, WIDE};
 use super::{App, ChatLine, Dest, Effect, Mode, Pending, Screen};
 use crate::queue::{Queue, QueuedPlan};
 
-const KEYS: &str = "j/k move  enter open  esc back  h/l tabs  / find  i chat  ? keys  r refresh  q quit  a actions  o pr";
+const KEYS: &str = "j/k move  enter  esc back  r refresh  h/l tabs  / find  i chat  ? keys  a actions  o pull request  q quit";
 
 /// What the keys overlay lists.
 const OVERLAY: [(&str, &str); 13] = [
@@ -77,13 +77,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     if ctrl && key.code == KeyCode::Char('x') {
         return app.chat_busy.then_some(Effect::Interrupt);
     }
-    match app.act {
-        Some(Act::List { .. } | Act::Confirm { .. }) => return act_key(app, key, ctrl),
-        Some(_) if app.mode == Mode::Normal && matches!(key.code, KeyCode::Char('a' | 'o')) => {
-            app.notice = Some("An action is running.".into());
-            return None;
-        }
-        _ => {}
+    if app.act.is_some() {
+        return act_key(app, key, ctrl);
     }
     settle_history(app);
     if app.mode == Mode::Write {
@@ -258,8 +253,12 @@ fn act_key(app: &mut App, key: KeyEvent, ctrl: bool) -> Option<Effect> {
             });
             None
         }
+        // Preparing and Running take no key but these two, which say so.
         other => {
             app.act = Some(other);
+            if matches!(key.code, KeyCode::Char('a' | 'o')) {
+                app.notice = Some("An action is running.".into());
+            }
             None
         }
     }

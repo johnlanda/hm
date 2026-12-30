@@ -907,6 +907,8 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
         loop {
             app.tick_launch(started.elapsed().as_millis() as f32 / launch::MILLIS as f32);
             terminal.draw(|f| view::draw(f, &app))?;
+            let confirming = |a: &App| matches!(a.act, Some(belay::Act::Confirm { .. }));
+            let was_confirming = confirming(&app);
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     Msg::Queue(Ok(q)) => app.set_queue(q),
@@ -924,6 +926,10 @@ pub fn run(repo: &Path, run_root: Option<&Path>, classic: bool) -> Result<()> {
                         app.on_chat(ev)
                     }
                 }
+            }
+            // A confirmation is drawn before any key can answer it.
+            if confirming(&app) && !was_confirming {
+                continue;
             }
             // One thread at a time reads the paths History can find by.
             let ids = app.take_paths_request();

@@ -46,6 +46,8 @@ pub struct Forecast {
     pub stack: usize,
     pub after_merge: usize,
     pub max_merges: usize,
+    pub most_at_once: usize,
+    pub shared_paths_only: usize,
 }
 
 const NOTE: &str = "a forecast from this plan alone: unmerged work of other plans, and files a builder changes outside its declared paths, can add waits; a stack also depends on checks of the open pull request made when the task starts";
@@ -65,7 +67,8 @@ impl Forecast {
         json!({
             "summary": self.summary, "note": self.note, "at_once": self.at_once,
             "stack": self.stack, "after_merge": self.after_merge,
-            "max_merges": self.max_merges,
+            "max_merges": self.max_merges, "most_at_once": self.most_at_once,
+            "shared_paths_only": self.shared_paths_only,
         })
     }
 }
@@ -123,6 +126,7 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
     };
     let mut merges = 0;
     let mut pass = 0;
+    let mut most_at_once = 0;
     loop {
         let mut started_now = 0;
         while let Some(key) = {
@@ -141,6 +145,7 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
             (s.state, s.parent, s.pass, s.started) = ("pr_open", parent, pass, true);
             started_now += 1;
         }
+        most_at_once = most_at_once.max(started_now);
         let open = sim.iter().filter(|s| s.state == "pr_open").count();
         if !sim.iter().any(|s| s.state == "planned") || (started_now == 0 && open == 0) {
             break;
@@ -227,22 +232,45 @@ pub fn forecast(plan_id: &str, plan: &Plan, stack: bool) -> Forecast {
         count(Starts::AfterMerge),
         count(Starts::Unknown),
     );
-    let mut summary = format!(
-        "forecast: {} tasks: {at_once} can start at once, {stacked} stack, {after_merge} need a merge first; {merges} merges by you before the last task starts, if you merge every open pull request each time the plan waits",
-        tasks.len()
-    );
-    if unknown != 0 {
-        summary.push_str(&format!("; {unknown} cannot be forecast"));
-    }
-    Forecast {
+    let mut f = Forecast {
         tasks,
-        summary,
+        summary: String::new(),
         note: NOTE,
         at_once,
         stack: stacked,
         after_merge,
         max_merges: merges,
+        most_at_once,
+        shared_paths_only: 0,
+    };
+    let waits = shared_waits(plan, &f);
+    f.shared_paths_only = waits.len();
+    for w in &waits {
+        let more = w.paths.len().saturating_sub(3);
+        let mut list = w
+            .paths
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        if let Some(t) = f.tasks.iter_mut().find(|t| t.key == w.key) {
+            t.text.push_str(&format!(": {list}"));
+        }
     }
+    let mut summary = format!(
+        "forecast: {} tasks: {at_once} can start at once, {stacked} stack, {after_merge} need a merge first; {merges} merges by you before the last task starts, if you merge every open pull request each time the plan waits; at most {most_at_once} start at the same time; {} wait for a merge on shared paths alone",
+        f.tasks.len(),
+        f.shared_paths_only
+    );
+    if unknown != 0 {
+        summary.push_str(&format!("; {unknown} cannot be forecast"));
+    }
+    f.summary = summary;
+    f
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,8 +431,37 @@ mod tests {
         let p = plan_of(&[("a", &["x"], &[]), ("b", &["x"], &[]), ("c", &["x"], &[])]);
         let f = forecast("p", &p, false);
         assert_eq!(shape(&f), (1, 0, 2, 2));
-        assert_eq!(f.tasks[1].text, "starts after a is merged: same files");
-        assert_eq!(f.tasks[2].text, "starts after b is merged: same files");
+        assert_eq!(f.tasks[1].text, "starts after a is merged: same files: x");
+        assert_eq!(f.tasks[2].text, "starts after b is merged: same files: x");
+    }
+
+    #[test]
+    fn same_files_text_lists_three_paths_then_more() {
+        let five: &[&str] = &["p1", "p2", "p3", "p4", "p5"];
+        let p = plan_of(&[("a", five, &[]), ("b", five, &[])]);
+        let f = forecast("p", &p, false);
+        assert_eq!(
+            f.tasks[1].text,
+            "starts after a is merged: same files: p1, p2, p3 and 2 more"
+        );
+    }
+
+    #[test]
+    fn most_at_once_and_shared_paths_only() {
+        let p = plan_of(&[("a", &["x"], &[]), ("b", &["y"], &[]), ("c", &["z"], &[])]);
+        let f = forecast("p", &p, false);
+        assert_eq!((f.most_at_once, f.shared_paths_only), (3, 0));
+        assert!(f.summary.ends_with(
+            "each time the plan waits; at most 3 start at the same time; 0 wait for a merge on shared paths alone"
+        ));
+        let p = plan_of(&[("a", &["x"], &[]), ("b", &["x"], &[]), ("c", &["x"], &[])]);
+        let f = forecast("p", &p, false);
+        assert_eq!((f.most_at_once, f.shared_paths_only), (1, 2));
+        assert!(f.summary.ends_with(
+            "each time the plan waits; at most 1 start at the same time; 2 wait for a merge on shared paths alone"
+        ));
+        assert_eq!(f.json()["most_at_once"], 1);
+        assert_eq!(f.json()["shared_paths_only"], 2);
     }
 
     #[test]
@@ -437,7 +494,7 @@ mod tests {
         ]);
         let f = forecast("p", &p, true);
         assert_eq!(f.tasks[1].starts, Starts::Stacks);
-        assert_eq!(f.tasks[2].text, "starts after b is merged: same files");
+        assert_eq!(f.tasks[2].text, "starts after b is merged: same files: y");
         assert_eq!(f.max_merges, 2);
     }
 
@@ -450,7 +507,10 @@ mod tests {
         ]);
         let f = forecast("p", &p, false);
         assert_eq!(f.tasks[2].on, ["a", "z"]);
-        assert_eq!(f.tasks[2].text, "starts after a, z are merged: same files");
+        assert_eq!(
+            f.tasks[2].text,
+            "starts after a, z are merged: same files: x, y"
+        );
         assert_eq!(f.max_merges, 2);
     }
 

@@ -214,6 +214,15 @@ fn overlay_of(body: Rect) -> (Rect, usize, usize) {
     (area, text_w, log_h)
 }
 
+/// The width of the overlay's chat text, or 0 before the body has been drawn.
+pub(super) fn chat_text_width(app: &App) -> usize {
+    let (w, h) = (app.body_width.get(), app.body_height.get());
+    if w == 0 {
+        return 0;
+    }
+    overlay_of(Rect::new(0, 0, w as u16, h as u16)).1
+}
+
 /// PageUp and PageDown in the overlay: `chat_scroll` counts the lines back
 /// from the end, and stays within the chat.
 fn scroll_chat(app: &mut App, down: bool) {

@@ -204,6 +204,8 @@ pub struct App {
     pub body_height: std::cell::Cell<usize>,
     /// The width of the body at the last draw; 0 before the first.
     pub body_width: std::cell::Cell<usize>,
+    /// The width of the classic chat log, as last drawn.
+    pub chat_width: std::cell::Cell<usize>,
     /// The number of the last read asked for in Belay.
     pub read_seq: u64,
     /// The read Belay waits for, if any.
@@ -255,6 +257,7 @@ impl App {
             paths_asked: Default::default(),
             body_height: std::cell::Cell::new(0),
             body_width: std::cell::Cell::new(0),
+            chat_width: std::cell::Cell::new(0),
             read_seq: 0,
             reading: None,
             repo_name: repo_name.into(),
@@ -667,6 +670,24 @@ impl App {
 
     /// Apply one event of Claude's turn.
     pub fn on_chat(&mut self, ev: chat::ChatEvent) {
+        // A chat scrolled back keeps showing the same lines as text arrives.
+        let w = if self.classic {
+            self.chat_width.get()
+        } else {
+            belay::chat_text_width(self)
+        };
+        if self.chat_scroll > 0 && w > 0 {
+            let before = view::chat_lines(self, w).len() as i64;
+            self.apply_chat(ev);
+            let after = view::chat_lines(self, w).len() as i64;
+            let to = (self.chat_scroll as i64 + after - before).clamp(0, u16::MAX as i64);
+            self.chat_scroll = to as u16;
+        } else {
+            self.apply_chat(ev);
+        }
+    }
+
+    fn apply_chat(&mut self, ev: chat::ChatEvent) {
         use chat::ChatEvent::*;
         match ev {
             Session(id) => self.session = Some(id),

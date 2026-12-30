@@ -123,5 +123,5 @@ fn dismiss_a_plan_and_a_run() {
     let p = prepare(Path::new("/r"), &a, &none).unwrap();
     assert_eq!(p.args.join(" "), "plan dismiss r1 --repo /r");
     assert_eq!(p.confirm, Confirm::Typed("r1".into()));
-    assert!(p.text.contains("running") && p.text.contains("Plan it"));
+    assert!(p.text.contains("running") && p.text.contains("Plan it\nmore"));
 }

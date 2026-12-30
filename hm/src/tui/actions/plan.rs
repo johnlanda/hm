@@ -62,7 +62,7 @@ pub fn action(q: &Queue, item: &Item, name: &str) -> Option<Action> {
                 kind: Kind::DismissRun,
                 label: format!("Dismiss planner run {id}"),
                 target: Target::Run { run: id.clone() },
-                detail: format!("{}: {}", state_text(&r.state), r.goal_first_line),
+                detail: format!("{}: {}", state_text(&r.state), r.goal),
             })
         }
         _ => None,

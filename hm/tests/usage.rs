@@ -564,3 +564,23 @@ fn a_fresh_database_accepts_the_new_role_without_a_rebuild() {
         .unwrap();
     assert_eq!(old, 0);
 }
+
+#[test]
+fn classic_is_refused_by_other_commands() {
+    let cases: [&[&str]; 2] = [
+        &["log", "--run-dir", "x", "--classic"],
+        &["queue", "--classic"],
+    ];
+    for args in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_hm"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("--classic is only an option of `hm tui`"),
+            "{args:?}: {err}"
+        );
+    }
+}

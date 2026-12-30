@@ -739,13 +739,17 @@ fn select(app: &mut App, item: Option<Item>) {
         }
         return settle_history(app);
     }
+    // Measure the body as it is drawn with the incoming selection.
+    let Some(dest) = app.stack.last_mut() else {
+        return;
+    };
+    dest.selected = item.clone();
     let line = item.as_ref().and_then(|i| line_of(app, i));
     let known = app.body_height.get() > 0;
     let height = app.body_height.get().max(1);
     let Some(dest) = app.stack.last_mut() else {
         return;
     };
-    dest.selected = item;
     if let (Some(line), true) = (line, known) {
         dest.scroll = visible(dest.scroll, line, height);
     }

@@ -160,7 +160,7 @@ fn a_plan_that_does_not_load_has_every_mark_in_one_column() {
         let mut p = plan(vec![
             task("x", "running", &[]),
             task("y", "running", &["x"]),
-            task("z", "running", &["y"]),
+            task("z", "running", &["x"]),
         ]);
         p.load_error = Some("bad plan".into());
         let app = opened(p);
@@ -275,11 +275,13 @@ fn a_refresh_keeps_every_key_and_mark_and_the_selection() {
             .iter()
             .map(|k| {
                 let y = row_of(r, &format!(" {k}  "));
+                let key = col(&r[y], &format!(" {k}  "));
                 let mark = r[y]
                     .chars()
+                    .take(key)
                     .position(|c| "✓▶✗◆·".contains(c))
-                    .unwrap_or(usize::MAX);
-                (y, col(&r[y], &format!(" {k}  ")), mark)
+                    .expect("a mark in the lane area");
+                (y, key, mark)
             })
             .collect()
     }

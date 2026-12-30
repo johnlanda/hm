@@ -270,10 +270,12 @@ fn start_needs_a_claimed_owed_row_and_its_token() {
         got,
         Finish {
             kind: "owed".into(),
+            at: got.at,
             claimed_at: Some(5),
             started_at: got.started_at
         }
     );
+    assert!(got.at.is_some());
     assert!(got.started_at.is_some());
 }
 

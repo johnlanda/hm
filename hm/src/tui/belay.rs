@@ -2,6 +2,7 @@
 //! line when there is something to say and a row of shortcuts at the bottom.
 //! Only the terminal's palette colours are used.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ratatui::Frame;
@@ -12,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::dispatch::{self, DispatchRow, Item, Mark, PlanRow};
+use super::history;
 use super::view::{self, WIDE};
 use super::{App, ChatLine, Dest, Effect, Mode, Pending, Screen};
 use crate::queue::{Queue, QueuedPlan};
@@ -49,8 +51,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     if ctrl && key.code == KeyCode::Char('x') {
         return app.chat_busy.then_some(Effect::Interrupt);
     }
+    settle_history(app);
     if app.mode == Mode::Write {
         return write_key(app, key, ctrl);
+    }
+    if app.mode == Mode::Find {
+        return find_key(app, key, ctrl);
     }
     if app.help {
         app.help = false;
@@ -85,8 +91,86 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
             app.mode = Mode::Write;
             None
         }
+        KeyCode::Char('h' | 'l') => {
+            switch_tab(app);
+            None
+        }
+        KeyCode::Char('/') => {
+            // Only a tab has something to find in.
+            if app.stack.len() == 1 {
+                app.mode = Mode::Find;
+            }
+            None
+        }
         _ => None,
     }
+}
+
+/// h and l: the other tab, as it was left. Only a tab on its own can switch.
+fn switch_tab(app: &mut App) {
+    if app.stack.len() != 1 {
+        return;
+    }
+    let to = match app.stack[0].screen {
+        Screen::History => Screen::Dispatch,
+        _ => Screen::History,
+    };
+    let at = app.parked.take().filter(|d| d.screen == to);
+    let dest = at.unwrap_or(Dest::new(to.clone(), None));
+    let left = std::mem::replace(&mut app.stack[0], dest);
+    app.parked = Some(left);
+    if app.stack[0].selected.is_none() {
+        app.stack[0].selected = items_of(app, &to).into_iter().next();
+    }
+    if to == Screen::History {
+        // A show while a load runs is spent at once.
+        app.paths_wanted = !app.paths_loading;
+    }
+}
+
+/// A key press while the find text is typed.
+fn find_key(app: &mut App, key: KeyEvent, ctrl: bool) -> Option<Effect> {
+    app.notice = None;
+    if ctrl {
+        return None;
+    }
+    let screen = app.stack.last()?.screen.clone();
+    let text = match screen {
+        Screen::History => &mut app.find_history,
+        _ => &mut app.find_dispatch,
+    };
+    match key.code {
+        KeyCode::Enter => {
+            app.mode = Mode::Normal;
+            return None;
+        }
+        KeyCode::Esc => {
+            app.mode = Mode::Normal;
+            text.clear();
+        }
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) => text.push(c),
+        _ => return None,
+    }
+    refilter(app);
+    None
+}
+
+/// The find text changed: keep the selected item if it is still listed, else
+/// take the first; Dispatch shows the top of the list, History keeps its page
+/// and settles it as little as it must.
+fn refilter(app: &mut App) {
+    let Some(top) = app.stack.last() else {
+        return;
+    };
+    let items = items_of(app, &top.screen);
+    let kept = top.selected.clone().filter(|s| items.contains(s));
+    if let Some(dest) = app.stack.last_mut().filter(|d| d.screen != Screen::History) {
+        dest.scroll = 0;
+    }
+    select(app, kept.or_else(|| items.into_iter().next()));
 }
 
 /// A key press while the chat overlay is open: what is typed goes to the
@@ -200,7 +284,7 @@ fn enter(app: &mut App) -> Option<Effect> {
     let top = app.stack.last()?;
     let (screen, selected) = (top.screen.clone(), top.selected.clone());
     match screen {
-        Screen::Dispatch => {
+        Screen::Dispatch | Screen::History => {
             let dest = match selected? {
                 Item::Plan(id) => {
                     let first = app.queue.plans.iter().find(|p| p.id == id);
@@ -208,17 +292,9 @@ fn enter(app: &mut App) -> Option<Effect> {
                         plan: id.clone(),
                         key: t.key.clone(),
                     });
-                    Dest {
-                        screen: Screen::Plan(id),
-                        selected: first,
-                        scroll: 0,
-                    }
+                    Dest::new(Screen::Plan(id), first)
                 }
-                Item::Planning(id) => Dest {
-                    screen: Screen::Planning(id),
-                    selected: None,
-                    scroll: 0,
-                },
+                Item::Planning(id) => Dest::new(Screen::Planning(id), None),
                 _ => return None,
             };
             app.stack.push(dest);
@@ -262,7 +338,54 @@ fn back(app: &mut App) {
         app.reading = None;
     } else if app.stack.len() > 1 {
         app.stack.pop();
+        if app.stack.len() == 1 && app.stack[0].screen == Screen::History {
+            app.paths_wanted = !app.paths_loading;
+        }
     }
+}
+
+/// Settle History on top against the rows shown: the first row is selected
+/// when the selected plan is not shown, the page starts at row 0 when its top
+/// plan is not shown, then the page moves as little as it takes to show the
+/// selection. Only a draw or a key handled on History calls this.
+fn settle_history(app: &mut App) {
+    if app.stack.last().is_none_or(|d| d.screen != Screen::History) {
+        return;
+    }
+    let items = items_of(app, &Screen::History);
+    let page = history::page_size(app.body_height.get(), &app.find_history);
+    if let Some(dest) = app.stack.last_mut() {
+        let top = dest.top.borrow().clone();
+        let (sel, first) = history::place(&items, dest.chosen().as_ref(), top.as_ref(), page);
+        dest.adopt();
+        dest.selected = items.get(sel).cloned();
+        *dest.top.borrow_mut() = items.get(first).cloned();
+    }
+}
+
+/// PageDown and PageUp on History: the page and the selection move by one
+/// page, the selection keeping its place in the page.
+fn page_history(app: &mut App, down: bool) {
+    let items = items_of(app, &Screen::History);
+    let page = history::page_size(app.body_height.get(), &app.find_history);
+    let Some(dest) = app.stack.last_mut() else {
+        return;
+    };
+    let top = dest.top.borrow().clone();
+    let (sel, first) = history::place(&items, dest.selected.as_ref(), top.as_ref(), page);
+    let (page, offset) = (page.max(1), sel - first);
+    let to = if down {
+        if first + page >= items.len() {
+            return;
+        }
+        first + page
+    } else {
+        first.saturating_sub(page)
+    };
+    *dest.top.borrow_mut() = items.get(to).cloned();
+    dest.selected = items
+        .get((to + offset).min(items.len().saturating_sub(1)))
+        .cloned();
 }
 
 /// Scroll the loaded text, else the text of a detail, by a line or a page.
@@ -290,6 +413,12 @@ fn scroll_by(app: &mut App, down: bool, page: bool) -> Option<Effect> {
         return None;
     }
     let screen = app.stack.last()?.screen.clone();
+    if screen == Screen::History {
+        if page {
+            page_history(app, down);
+        }
+        return None;
+    }
     if screen != Screen::Dispatch {
         let len = if width > 0 {
             screen_body(&app.queue, &screen, width, None).0.len()
@@ -303,19 +432,40 @@ fn scroll_by(app: &mut App, down: bool, page: bool) -> Option<Effect> {
 }
 
 /// The selectable items of `screen`, in the order drawn.
-fn items_of(q: &Queue, screen: &Screen) -> Vec<Item> {
+fn items_in(
+    q: &Queue,
+    screen: &Screen,
+    find: &str,
+    paths: &HashMap<String, Vec<String>>,
+) -> Vec<Item> {
     match screen {
-        Screen::Dispatch => dispatch::items(q),
+        Screen::Dispatch => dispatch::items(q, find),
+        Screen::History => history::items(q, find, paths),
         Screen::Plan(id) => dispatch::detail_items(q, id),
         Screen::Planning(_) => Vec::new(),
     }
 }
 
-/// The body line of `item` on the screen on top.
+/// The find text of a tab.
+fn find_in<'a>(dispatch: &'a str, history: &'a str, screen: &Screen) -> &'a str {
+    match screen {
+        Screen::Dispatch => dispatch,
+        Screen::History => history,
+        _ => "",
+    }
+}
+
+fn items_of(app: &App, screen: &Screen) -> Vec<Item> {
+    let find = find_in(&app.find_dispatch, &app.find_history, screen);
+    items_in(&app.queue, screen, find, &app.paths)
+}
+
+/// The body line of `item` on the screen on top; on History, its row.
 fn line_of(app: &App, item: &Item) -> Option<usize> {
     let screen = &app.stack.last()?.screen;
     match screen {
-        Screen::Dispatch => dispatch::line_of(&app.queue, item),
+        Screen::Dispatch => dispatch::line_of(&app.queue, &app.find_dispatch, item),
+        Screen::History => items_of(app, screen).iter().position(|i| i == item),
         Screen::Plan(_) => {
             let width = app.body_width.get();
             let (_, at) = screen_body(&app.queue, screen, width, None);
@@ -332,7 +482,7 @@ pub(super) fn selected_plan(app: &App) -> Option<&QueuedPlan> {
     let id = match (&d.screen, &d.selected) {
         (Screen::Plan(id), _) => id,
         (
-            Screen::Dispatch,
+            Screen::Dispatch | Screen::History,
             Some(Item::Plan(id) | Item::Task { plan: id, .. } | Item::Need { plan: id, .. }),
         ) => id,
         _ => return None,
@@ -374,7 +524,7 @@ pub(super) fn context(app: &App) -> String {
     };
     let screen = match (&d.screen, &d.selected) {
         (Screen::Dispatch, Some(Item::Planning(id))) => Screen::Planning(id.clone()),
-        (Screen::Dispatch, _) => match selected_plan(app) {
+        (Screen::Dispatch | Screen::History, _) => match selected_plan(app) {
             Some(p) => Screen::Plan(p.id.clone()),
             None => return "Nothing is selected.".into(),
         },
@@ -407,7 +557,7 @@ fn screen_body(
             }
             (out, Vec::new())
         }
-        Screen::Dispatch => (Vec::new(), Vec::new()),
+        Screen::Dispatch | Screen::History => (Vec::new(), Vec::new()),
     }
 }
 
@@ -480,13 +630,24 @@ fn loaded_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 
 /// Select `item` on the current screen and keep its line in view.
 fn select(app: &mut App, item: Option<Item>) {
+    if app
+        .stack
+        .last()
+        .is_some_and(|d| d.screen == Screen::History)
+    {
+        if let Some(dest) = app.stack.last_mut() {
+            dest.selected = item;
+        }
+        return settle_history(app);
+    }
     let line = item.as_ref().and_then(|i| line_of(app, i));
-    let height = app.body_height.get();
+    let known = app.body_height.get() > 0;
+    let height = app.body_height.get().max(1);
     let Some(dest) = app.stack.last_mut() else {
         return;
     };
     dest.selected = item;
-    if let (Some(line), true) = (line, height > 0) {
+    if let (Some(line), true) = (line, known) {
         dest.scroll = visible(dest.scroll, line, height);
     }
 }
@@ -506,7 +667,7 @@ fn move_by(app: &mut App, by: isize) -> Option<Effect> {
     if app.detail.is_some() {
         return None;
     }
-    let items = items_of(&app.queue, &app.stack.last()?.screen);
+    let items = items_of(app, &app.stack.last()?.screen);
     let at = app
         .stack
         .last()
@@ -526,7 +687,7 @@ fn move_to(app: &mut App, last: bool) -> Option<Effect> {
     if app.detail.is_some() {
         return None;
     }
-    let mut items = items_of(&app.queue, &app.stack.last()?.screen);
+    let mut items = items_of(app, &app.stack.last()?.screen);
     let item = if last {
         items.pop()
     } else {
@@ -543,8 +704,22 @@ fn move_to(app: &mut App, last: bool) -> Option<Effect> {
 /// line.
 pub(super) fn reselect(app: &mut App, queue: &Queue) {
     let top = app.stack.len().saturating_sub(1);
-    for (i, dest) in app.stack.iter_mut().enumerate() {
-        let notice = reselect_dest(dest, &app.queue, queue);
+    // The tab that is not shown is kept up to date as well, without a notice;
+    // a parked History is settled when it is drawn again.
+    let dests = app.stack.iter_mut().chain(app.parked.iter_mut());
+    for (i, dest) in dests.enumerate() {
+        // Only the History on show is reselected; any other is settled when
+        // it is drawn again.
+        if i != top && dest.screen == Screen::History {
+            continue;
+        }
+        dest.adopt();
+        let find = find_in(&app.find_dispatch, &app.find_history, &dest.screen);
+        let lens = Lens {
+            find,
+            paths: &app.paths,
+        };
+        let notice = reselect_dest(dest, &app.queue, queue, &lens);
         if i == top && notice.is_some() {
             app.notice = notice;
         }
@@ -559,21 +734,40 @@ pub(super) fn reselect(app: &mut App, queue: &Queue) {
     }
 }
 
-fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue) -> Option<String> {
+/// What a screen shows its items by.
+struct Lens<'a> {
+    find: &'a str,
+    paths: &'a HashMap<String, Vec<String>>,
+}
+
+/// The item of `new` nearest to `sel` in the order of `old`, the later one on
+/// a tie.
+fn nearest(old: &[Item], new: &[Item], sel: &Item) -> Option<Item> {
+    let p = old.iter().position(|i| i == sel)?;
+    (1..old.len()).find_map(|d| {
+        let later = old.get(p + d).filter(|i| new.contains(i));
+        let earlier = p.checked_sub(d).and_then(|e| old.get(e));
+        later.or(earlier.filter(|i| new.contains(i))).cloned()
+    })
+}
+
+/// A refresh never changes the page of History: only the selection moves,
+/// and the page is settled when History is drawn.
+fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue, lens: &Lens) -> Option<String> {
     let screen = dest.screen.clone();
     match &screen {
         Screen::Dispatch => {
-            let lines = dispatch::line_count(newq);
+            let lines = dispatch::line_count(newq, lens.find);
             dest.scroll = dest.scroll.min(lines.saturating_sub(1));
         }
         // A plan that has left the queue is said so in the body; its
         // selection waits in case it comes back.
         Screen::Plan(id) if !newq.plans.iter().any(|p| &p.id == id) => return None,
-        Screen::Plan(_) => {}
+        Screen::Plan(_) | Screen::History => {}
         Screen::Planning(_) => return None,
     }
-    let old = items_of(oldq, &screen);
-    let new = items_of(newq, &screen);
+    let old = items_in(oldq, &screen, lens.find, lens.paths);
+    let new = items_in(newq, &screen, lens.find, lens.paths);
     let Some(sel) = dest.selected.clone() else {
         dest.selected = new.first().cloned();
         return None;
@@ -581,16 +775,9 @@ fn reselect_dest(dest: &mut Dest, oldq: &Queue, newq: &Queue) -> Option<String> 
     if new.contains(&sel) {
         return None;
     }
-    let at = old.iter().position(|i| *i == sel);
-    let near = at.and_then(|p| {
-        (1..old.len()).find_map(|d| {
-            let later = old.get(p + d).filter(|i| new.contains(i));
-            let earlier = p.checked_sub(d).and_then(|e| old.get(e));
-            later.or(earlier.filter(|i| new.contains(i))).cloned()
-        })
-    });
-    dest.selected = near.or_else(|| new.first().cloned());
+    dest.selected = nearest(&old, &new, &sel).or_else(|| new.first().cloned());
     Some(match (&screen, &sel) {
+        (Screen::History, _) => format!("{} is no longer in History", sel.label()),
         (Screen::Plan(id), Item::Task { key, .. }) => format!("{key} of {id} is no longer listed"),
         (Screen::Plan(id), _) => format!("an entry of {id} is no longer listed"),
         _ => format!("{} is no longer on Dispatch", sel.label()),
@@ -614,7 +801,7 @@ fn draw_dispatch(f: &mut Frame, app: &App, body: Rect) {
     let height = body.height as usize;
     app.body_height.set(height);
     app.body_width.set(width);
-    let groups = dispatch::groups(&app.queue);
+    let groups = dispatch::groups(&app.queue, &app.find_dispatch);
     let selected = app.stack.last().and_then(|d| d.selected.as_ref());
     let mut lines: Vec<(Line, bool)> = Vec::new();
     for (group, rows) in &groups {
@@ -742,17 +929,22 @@ pub fn draw(f: &mut Frame, app: &App) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     // The plan or planner run a detail is of.
     let here = app.stack.last().and_then(|d| match &d.screen {
-        Screen::Dispatch => None,
+        Screen::Dispatch | Screen::History => None,
         Screen::Plan(id) | Screen::Planning(id) => Some(id.as_str()),
     });
-    // The cells of "BELAY", two spaces, "›" and "Dispatch", and one space more,
+    // The tab at the bottom of the stack.
+    let tab = match app.stack.first().map(|d| &d.screen) {
+        Some(Screen::History) => "History",
+        _ => "Dispatch",
+    };
+    // The cells of "BELAY", two spaces, "›" and the tab, and one space more,
     // and of " › " and the id of a detail.
-    let fixed = 5 + 2 + 1 + 8 + 1 + here.map_or(0, |id| 3 + Span::raw(id).width());
+    let fixed = 5 + 2 + 1 + tab.len() + 1 + here.map_or(0, |id| 3 + Span::raw(id).width());
     let repo = truncate(&app.repo_name, (crumb_w as usize).saturating_sub(fixed));
     let mut crumbs = vec![
         Span::styled("BELAY", bold),
         Span::raw(format!(" {repo} › ")),
-        Span::styled("Dispatch", bold),
+        Span::styled(tab, bold),
     ];
     if let Some(id) = here {
         crumbs.push(Span::raw(" › "));
@@ -770,6 +962,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     if area.height >= 2 {
         // The terminal's own palette: no 24-bit colour here.
         let keys = match &app.mode {
+            Mode::Find => {
+                let text = find_in(&app.find_dispatch, &app.find_history, &app.stack[0].screen);
+                Line::from(vec![
+                    Span::raw(format!("find: {text}")),
+                    Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+                    Span::styled("  enter keep  esc clear", dim()),
+                ])
+            }
             Mode::Confirm { plan, typed, .. } => Line::from(vec![
                 Span::raw(format!("Type {plan} to approve: {typed}  ")),
                 view::person_key(false, "enter"),
@@ -810,6 +1010,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if body_h > 0 {
         match app.stack.last().map(|d| &d.screen) {
             Some(Screen::Plan(_) | Screen::Planning(_)) => draw_detail(f, app, body),
+            Some(Screen::History) => history::draw(f, app, body),
             _ => draw_dispatch(f, app, body),
         }
     }

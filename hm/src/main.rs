@@ -138,11 +138,12 @@ USAGE
       blocking issues of each review round. --run-root is where to look for
       a run folder that is no longer where the attempt recorded it. --json
       prints one JSON object instead.
-  hm tui [--repo <path>] [--run-root <path>]
-      A prototype of Belay. Open one terminal window with the queue, a chat with
-      Claude and the evidence for the selected entry. The chat runs under
-      the session hook, so it reads and changes nothing. A plan is approved
-      there by typing its id.
+  hm tui [--repo <path>] [--run-root <path>] [--classic]
+      --classic shows the earlier layout of queue, chat and evidence.
+      A prototype of Belay in one terminal window. With --classic the window
+      shows the queue, a chat with Claude and the evidence for the selected
+      entry; the chat runs under the session hook, so it reads and changes
+      nothing, and a plan is approved there by typing its id.
   hm stats [--repo <path>] [--plan <id>] [--json]
       Show outcome figures per plan and task from the work database and the
       run databases of its attempts: tasks by state, attempts, first-round
@@ -790,13 +791,13 @@ fn real_main() -> Result<ExitCode> {
         require_utf8(&raw, &["repo", "run-root"])?;
         if let Some(name) = opts
             .keys()
-            .find(|n| !matches!(n.as_str(), "repo" | "run-root"))
+            .find(|n| !matches!(n.as_str(), "repo" | "run-root" | "classic"))
         {
             bail!("--{name} is not an option of `hm tui`");
         }
         let repo = raw.get("repo").map(PathBuf::from).unwrap_or(".".into());
         let run_root = raw.get("run-root").map(PathBuf::from);
-        hm::tui::run(&repo, run_root.as_deref())?;
+        hm::tui::run(&repo, run_root.as_deref(), opts.contains_key("classic"))?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == "stats" {
@@ -1120,6 +1121,7 @@ fn parse_os_options_for(
                 | "all"
                 | "approve"
                 | "automatic"
+                | "classic"
                 | "dismiss"
                 | "draft"
                 | "dry-run"

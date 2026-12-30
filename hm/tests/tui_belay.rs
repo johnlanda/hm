@@ -687,12 +687,15 @@ fn a_plan_detail_shows_its_tasks_its_needs_and_the_way_back() {
         let rows = rows(&app, w, h);
         let all = rows.join("\n");
         assert!(rows[0].contains("› Dispatch › p1"), "{w}x{h}");
-        assert!(all.contains("> a  needs_person"), "{w}x{h}");
-        assert!(all.contains("  b  planned"), "{w}x{h}");
+        assert!(
+            all.contains("> ✗ ") && all.contains(" a  ✗ needs_person"),
+            "{w}x{h}"
+        );
+        assert!(all.contains(" b  · planned"), "{w}x{h}");
         assert!(all.contains("plan review"), "{w}x{h}");
         assert!(all.contains("Decide the schema") && all.contains("Waiting on a key"));
         assert!(all.contains("Applies now, from the command line: clean"));
-        let sel = rows.iter().position(|r| r.contains("> a ")).unwrap() as u16;
+        let sel = rows.iter().position(|r| r.contains("> ✗ ")).unwrap() as u16;
         let pad = if w >= 110 { 2 } else { 1 };
         assert!(
             buffer(&app, w, h)[(pad, sel)]

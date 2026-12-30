@@ -150,6 +150,8 @@ pub struct Dest {
     pub screen: Screen,
     pub selected: Option<dispatch::Item>,
     pub scroll: usize,
+    /// On a plan: whether the selected task is traced through the graph.
+    pub trace: bool,
     /// On History: the first plan of the page, settled when it is drawn or a
     /// key is handled on it.
     pub top: std::cell::RefCell<Option<dispatch::Item>>,
@@ -165,6 +167,7 @@ impl Dest {
             screen,
             selected,
             scroll: 0,
+            trace: false,
             top: Default::default(),
             picked: Default::default(),
         }

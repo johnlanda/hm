@@ -1564,6 +1564,91 @@ fn a_show_during_a_load_does_not_restart_it_when_it_ends() {
     assert_eq!(app.take_paths_request().len(), 60);
 }
 
+fn history_with_first_load() -> App {
+    let mut app = app_with(sixty());
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.take_paths_request().len(), 60);
+    app.on_paths("p00".into(), vec!["a".into()]);
+    app
+}
+
+fn sixty_and_new() -> Queue {
+    let mut q = sixty();
+    q.plans.push(done("new", Some(5000), Some(100)));
+    q
+}
+
+#[test]
+fn a_plan_finishing_while_history_shows_gets_its_paths_loaded() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    app.set_queue(sixty_and_new());
+    assert_eq!(app.take_paths_request(), vec!["new".to_string()]);
+    app.on_paths("new".into(), vec!["src/fresh_one.rs".into()]);
+    app.on_paths_done();
+    type_find(&mut app, "fresh_one");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(ids_shown(&app, 100, 40), vec!["new".to_string()]);
+}
+
+#[test]
+fn a_refresh_during_a_load_does_not_queue_a_request() {
+    let mut app = history_with_first_load();
+    app.set_queue(sixty_and_new());
+    assert!(app.take_paths_request().is_empty());
+    app.on_paths_done();
+    assert!(app.take_paths_request().is_empty());
+}
+
+#[test]
+fn a_refresh_on_dispatch_asks_for_no_paths() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    press(&mut app, KeyCode::Char('h'));
+    app.set_queue(sixty_and_new());
+    assert!(app.take_paths_request().is_empty());
+}
+
+#[test]
+fn a_refresh_with_no_new_plan_asks_for_no_paths() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    app.set_queue(sixty());
+    assert!(app.take_paths_request().is_empty());
+}
+
+#[test]
+fn a_refresh_under_a_plan_detail_asks_for_no_paths() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.stack.len(), 2);
+    app.set_queue(sixty_and_new());
+    assert!(app.take_paths_request().is_empty());
+}
+
+#[test]
+fn two_refreshes_before_one_ask_lose_no_plan() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    app.set_queue(sixty_and_new());
+    app.set_queue(sixty_and_new());
+    assert_eq!(app.take_paths_request(), vec!["new".to_string()]);
+}
+
+#[test]
+fn a_plan_whose_read_failed_is_not_asked_again_by_a_refresh() {
+    let mut app = history_with_first_load();
+    app.on_paths_done();
+    app.set_queue(sixty_and_new());
+    assert_eq!(app.take_paths_request(), vec!["new".to_string()]);
+    app.on_paths_done();
+    app.set_queue(sixty());
+    assert!(app.take_paths_request().is_empty());
+    app.set_queue(sixty_and_new());
+    assert!(app.take_paths_request().is_empty());
+}
+
 #[test]
 fn a_dispatch_notice_does_not_move_the_saved_history_page() {
     at_sizes(|w, h| {

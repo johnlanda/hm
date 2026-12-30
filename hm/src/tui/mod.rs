@@ -195,6 +195,11 @@ pub struct App {
     pub paths_loading: bool,
     /// History was shown since the paths were last asked for.
     paths_wanted: bool,
+    /// Plans that finished in a refresh while History was shown and have no
+    /// paths yet.
+    paths_new: Vec<String>,
+    /// The ids asked for since History was last shown.
+    paths_asked: std::collections::HashSet<String>,
     /// The height of the body at the last draw; 0 before the first.
     pub body_height: std::cell::Cell<usize>,
     /// The width of the body at the last draw; 0 before the first.
@@ -246,6 +251,8 @@ impl App {
             paths: Default::default(),
             paths_loading: false,
             paths_wanted: false,
+            paths_new: Vec::new(),
+            paths_asked: Default::default(),
             body_height: std::cell::Cell::new(0),
             body_width: std::cell::Cell::new(0),
             read_seq: 0,
@@ -356,6 +363,19 @@ impl App {
     /// still listed.
     pub fn set_queue(&mut self, queue: Queue) {
         if !self.classic {
+            if self.loaded
+                && self.stack.last().map(|d| &d.screen) == Some(&Screen::History)
+                && !self.paths_loading
+            {
+                for id in history::unloaded(&queue, &self.paths) {
+                    let was_done = self.queue.plans.iter().any(|p| p.id == id && p.finished);
+                    if !was_done && !self.paths_new.contains(&id) {
+                        self.paths_new.push(id);
+                    }
+                }
+            } else {
+                self.paths_new.clear();
+            }
             belay::reselect(self, &queue);
             self.queue = queue;
             self.queue_error = None;
@@ -521,8 +541,10 @@ impl App {
 
     /// The ids of finished plans whose paths `run` should load now, when
     /// History was shown since the last ask and no load is running; marks the
-    /// load as running.
+    /// load as running. A refresh on History also asks for the plans that
+    /// finished in it and are not loaded, once per show, when no load runs.
     pub fn take_paths_request(&mut self) -> Vec<String> {
+        let new = std::mem::take(&mut self.paths_new);
         if !self.loaded {
             // A show of History nothing has answered yet lapses when the tab
             // is left.
@@ -532,9 +554,20 @@ impl App {
         if !std::mem::take(&mut self.paths_wanted) || self.paths_loading {
             // A show while a load runs is spent; failed reads wait for the
             // next show.
-            return Vec::new();
+            if self.paths_loading || self.stack.last().map(|d| &d.screen) != Some(&Screen::History)
+            {
+                return Vec::new();
+            }
+            let ids: Vec<String> = new
+                .into_iter()
+                .filter(|id| !self.paths.contains_key(id) && !self.paths_asked.contains(id))
+                .collect();
+            self.paths_loading = !ids.is_empty();
+            self.paths_asked.extend(ids.iter().cloned());
+            return ids;
         }
         let ids = history::unloaded(&self.queue, &self.paths);
+        self.paths_asked = ids.iter().cloned().collect();
         self.paths_loading = !ids.is_empty();
         ids
     }

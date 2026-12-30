@@ -197,6 +197,28 @@ pub fn items(q: &Queue) -> Vec<Item> {
         .collect()
 }
 
+/// Every selectable item of the detail of plan `id`, in the order drawn: its
+/// tasks, its review when it has a folder, then the entries that need you.
+pub fn detail_items(q: &Queue, id: &str) -> Vec<Item> {
+    let Some(p) = q.plans.iter().find(|p| p.id == id) else {
+        return Vec::new();
+    };
+    let tasks = p.tasks.iter().map(|t| Item::Task {
+        plan: id.to_string(),
+        key: t.key.clone(),
+    });
+    let review = p.review_dir.is_some().then(|| Item::Plan(id.to_string()));
+    let needs = q
+        .needs_you
+        .iter()
+        .filter(|n| n.plan == id)
+        .map(|n| Item::Need {
+            plan: id.to_string(),
+            id: n.id.clone(),
+        });
+    tasks.chain(review).chain(needs).collect()
+}
+
 /// The body line of `item`, counting one heading line a group.
 pub fn line_of(q: &Queue, item: &Item) -> Option<usize> {
     let mut line = 0;

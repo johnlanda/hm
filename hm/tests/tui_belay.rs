@@ -511,3 +511,439 @@ fn the_scroll_follows_the_selection_only_as_far_as_needed() {
         assert_eq!(app.stack[0].scroll, scroll);
     });
 }
+
+// ---- Plan detail ----
+
+use hm::tui::{Mode, Screen, Shown};
+
+fn top_selected(app: &App) -> Option<Item> {
+    app.stack.last().unwrap().selected.clone()
+}
+
+fn task_item(plan: &str, key: &str) -> Option<Item> {
+    Some(Item::Task {
+        plan: plan.into(),
+        key: key.into(),
+    })
+}
+
+fn need_item(plan: &str, id: &str) -> Option<Item> {
+    Some(Item::Need {
+        plan: plan.into(),
+        id: id.into(),
+    })
+}
+
+/// Press `g`, then `j` until `item` is selected on the screen on top.
+fn go_to(app: &mut App, item: Option<Item>) {
+    press(app, KeyCode::Char('g'));
+    for _ in 0..20 {
+        if top_selected(app) == item {
+            return;
+        }
+        press(app, KeyCode::Char('j'));
+    }
+    panic!("{item:?} is not reachable");
+}
+
+fn open(app: &mut App, id: &str) {
+    go_to(app, plan_item(id));
+    assert_eq!(press(app, KeyCode::Enter), None);
+}
+
+/// A plan with a review folder, two tasks with a run folder and three
+/// entries that need the person.
+fn detail_queue() -> Queue {
+    let mut p = plan("p1", vec![task("a", "needs_person"), task("b", "planned")]);
+    p.review_dir = Some("/runs/review".into());
+    p.tasks[0].run_dir = Some("/runs/a".into());
+    p.tasks[1].run_dir = Some("/runs/b".into());
+    let mut n1 = need("needs_person", "p1", Some("a"));
+    n1.id = "n1".into();
+    n1.text = "Decide the schema".into();
+    let mut n2 = need("blocked", "p1", Some("b"));
+    n2.id = "n2".into();
+    n2.text = "Waiting on a key".into();
+    let mut n3 = need("cleanup", "p1", None);
+    n3.id = "n3".into();
+    n3.text = "Clean the thread".into();
+    n3.run_dir = Some("/runs/clean".into());
+    n3.actions = vec!["clean"];
+    Queue {
+        plans: vec![p],
+        needs_you: vec![n1, n2, n3],
+        ..Queue::default()
+    }
+}
+
+#[test]
+fn esc_returns_to_the_same_selection_and_scroll() {
+    at_sizes(|w, h| {
+        let ids: Vec<String> = (0..60).map(|i| format!("p{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut app = app_with(waiting_plans(&ids));
+        let _ = rows(&app, w, h);
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let (item, scroll) = (selected(&app), app.stack[0].scroll);
+        assert!(scroll > 0);
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert_eq!(app.stack.len(), 2);
+        assert_eq!(app.stack[1].screen, Screen::Plan("p40".into()));
+        assert_eq!(top_selected(&app), task_item("p40", "a"));
+        let _ = rows(&app, w, h);
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.stack.len(), 1);
+        assert_eq!((selected(&app), app.stack[0].scroll), (item, scroll));
+        let b = buffer(&app, w, h);
+        let y = rows(&app, w, h)
+            .iter()
+            .position(|r| r.contains("> p40"))
+            .unwrap() as u16;
+        let pad = if w >= 110 { 2 } else { 1 };
+        assert!(b[(pad, y)].modifier.contains(Modifier::REVERSED), "{w}x{h}");
+        // Esc on Dispatch does nothing.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.stack.len(), 1);
+    });
+}
+
+#[test]
+fn a_plan_detail_shows_its_tasks_its_needs_and_the_way_back() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        let rows = rows(&app, w, h);
+        let all = rows.join("\n");
+        assert!(rows[0].contains("› Dispatch › p1"), "{w}x{h}");
+        assert!(all.contains("> a  needs_person"), "{w}x{h}");
+        assert!(all.contains("  b  planned"), "{w}x{h}");
+        assert!(all.contains("plan review"), "{w}x{h}");
+        assert!(all.contains("Decide the schema") && all.contains("Waiting on a key"));
+        assert!(all.contains("Applies now, from the command line: clean"));
+        let sel = rows.iter().position(|r| r.contains("> a ")).unwrap() as u16;
+        let pad = if w >= 110 { 2 } else { 1 };
+        assert!(
+            buffer(&app, w, h)[(pad, sel)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    });
+}
+
+#[test]
+fn a_planning_detail_shows_the_run() {
+    at_sizes(|w, h| {
+        let mut app = app_with(synthetic());
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.stack[1].screen, Screen::Planning("run-1-1".into()));
+        let all = rows(&app, w, h).join("\n");
+        assert!(all.contains("› Dispatch › run-1-1") && all.contains("PLANNER RUNNING"));
+        // Nothing to read here.
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+    });
+}
+
+#[test]
+fn the_selection_runs_over_tasks_then_review_then_needs() {
+    let mut app = app_with(detail_queue());
+    open(&mut app, "p1");
+    let mut seen = vec![top_selected(&app)];
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Char('j'));
+        seen.push(top_selected(&app));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            task_item("p1", "a"),
+            task_item("p1", "b"),
+            plan_item("p1"),
+            need_item("p1", "n1"),
+            need_item("p1", "n2"),
+            need_item("p1", "n3"),
+            need_item("p1", "n3"),
+        ]
+    );
+}
+
+#[test]
+fn enter_asks_for_the_folder_the_classic_reads() {
+    let mut app = app_with(detail_queue());
+    open(&mut app, "p1");
+    let dir = |app: &App| app.peek_dir().map(|d| d.display().to_string());
+    assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadDetail));
+    assert_eq!(dir(&app).as_deref(), Some("/runs/a"));
+    press(&mut app, KeyCode::Esc);
+    go_to(&mut app, plan_item("p1"));
+    assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadDetail));
+    assert_eq!(dir(&app).as_deref(), Some("/runs/review"));
+    press(&mut app, KeyCode::Esc);
+    // A need without a folder of its own takes the folder of its task.
+    go_to(&mut app, need_item("p1", "n2"));
+    assert_eq!(dir(&app).as_deref(), Some("/runs/b"));
+    go_to(&mut app, need_item("p1", "n3"));
+    assert_eq!(dir(&app).as_deref(), Some("/runs/clean"));
+    assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadDetail));
+}
+
+#[test]
+fn every_need_without_a_folder_can_be_selected() {
+    let mut q = detail_queue();
+    q.plans[0].review_dir = None;
+    q.plans[0].tasks[1].run_dir = None;
+    q.needs_you[0].key = None;
+    let mut app = app_with(q);
+    open(&mut app, "p1");
+    for id in ["n1", "n2", "n3"] {
+        go_to(&mut app, need_item("p1", id));
+    }
+    assert_eq!(app.peek_dir().unwrap().display().to_string(), "/runs/clean");
+    go_to(&mut app, need_item("p1", "n1"));
+    assert_eq!(app.peek_dir(), None);
+}
+
+fn ok_read(text: &str) -> Result<(String, String), String> {
+    Ok(("transcript".into(), text.into()))
+}
+
+#[test]
+fn the_read_shows_reading_then_the_text_and_esc_drops_it() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        let seq = app.read_seq;
+        assert!(rows(&app, w, h).join("\n").contains("reading…"));
+        // Keys continue while it reads.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(top_selected(&app), task_item("p1", "b"));
+        app.on_read(seq, ok_read("the transcript text"));
+        let all = rows(&app, w, h).join("\n");
+        assert!(all.contains("the transcript text") && !all.contains("TASKS"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.stack.len(), 2);
+        assert!(rows(&app, w, h).join("\n").contains("TASKS"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.stack.len(), 1);
+    });
+}
+
+#[test]
+fn a_late_reply_to_an_old_or_cancelled_request_is_dropped() {
+    let mut app = app_with(detail_queue());
+    open(&mut app, "p1");
+    press(&mut app, KeyCode::Enter);
+    let first = app.read_seq;
+    press(&mut app, KeyCode::Enter);
+    app.on_read(first, ok_read("old"));
+    assert_eq!(app.detail, None);
+    assert!(app.reading.is_some());
+    // Esc while reading cancels it and does not leave the plan.
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.stack.len(), 2);
+    app.on_read(app.read_seq, ok_read("cancelled"));
+    assert_eq!(app.detail, None);
+    // A reply after leaving is dropped too.
+    press(&mut app, KeyCode::Enter);
+    let seq = app.read_seq;
+    app.stack.pop();
+    app.on_read(seq, ok_read("elsewhere"));
+    assert_eq!(app.detail, None);
+}
+
+#[test]
+fn a_failed_read_keeps_the_plan_lines() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        app.on_read(app.read_seq, Err("no such folder".into()));
+        let all = rows(&app, w, h).join("\n");
+        assert!(
+            all.contains("no such folder") && all.contains("TASKS"),
+            "{w}x{h}"
+        );
+    });
+}
+
+fn shown() -> Shown {
+    Shown {
+        plan: "p1".into(),
+        plan_hash: "a".into(),
+        config_hash: "b".into(),
+        destination_hash: "c".into(),
+    }
+}
+
+#[test]
+fn a_asks_for_the_preview_first_and_then_for_the_plan_id() {
+    at_sizes(|w, h| {
+        let mut q = detail_queue();
+        q.plans[0].actions = vec!["approve"];
+        let mut app = app_with(q);
+        open(&mut app, "p1");
+        assert!(rows(&app, w, h).last().unwrap().contains("[A] approve"));
+        press(&mut app, KeyCode::Char('A'));
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.starts_with("Read what approving p1"));
+        assert_eq!(app.mode, Mode::Normal);
+        app.shown = Some(shown());
+        press(&mut app, KeyCode::Char('A'));
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert!(
+            rows(&app, w, h)
+                .last()
+                .unwrap()
+                .contains("Type p1 to approve")
+        );
+        for c in "p2".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::Approve(shown()))
+        );
+        assert_eq!(app.mode, Mode::Normal);
+    });
+}
+
+#[test]
+fn a_plan_without_the_approve_action_has_no_approve_key() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        assert!(!rows(&app, w, h).last().unwrap().contains("[A]"));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("The selected entry has no plan to approve.")
+        );
+    });
+}
+
+#[test]
+fn on_an_approvable_plan_only_a_task_asks_for_the_preview() {
+    let mut q = detail_queue();
+    q.plans[0].actions = vec!["approve"];
+    let mut app = app_with(q);
+    open(&mut app, "p1");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan.as_deref(), Some("p1"));
+    press(&mut app, KeyCode::Esc);
+    go_to(&mut app, plan_item("p1"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan, None);
+    press(&mut app, KeyCode::Esc);
+    go_to(&mut app, need_item("p1", "n3"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.reading.as_ref().unwrap().plan, None);
+}
+
+#[test]
+fn a_plan_leaving_the_queue_drops_its_read_and_its_text() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        let seq = app.read_seq;
+        app.set_queue(Queue::default());
+        assert!(
+            rows(&app, w, h)
+                .join("\n")
+                .contains("p1 is no longer in the queue.")
+        );
+        app.on_read(seq, ok_read("late"));
+        assert_eq!(app.detail, None);
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        press(&mut app, KeyCode::Enter);
+        app.on_read(app.read_seq, ok_read("text"));
+        app.set_queue(Queue::default());
+        assert!(
+            rows(&app, w, h)
+                .join("\n")
+                .contains("p1 is no longer in the queue.")
+        );
+    });
+}
+
+#[test]
+fn esc_closes_the_keys_overlay_and_keeps_the_stack() {
+    let mut app = app_with(detail_queue());
+    open(&mut app, "p1");
+    press(&mut app, KeyCode::Char('?'));
+    assert!(app.help);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.help);
+    assert_eq!(app.stack.len(), 2);
+}
+
+#[test]
+fn a_refresh_removing_the_selected_need_selects_the_nearest_line() {
+    at_sizes(|w, h| {
+        let mut q = detail_queue();
+        let mut app = app_with(q.clone());
+        open(&mut app, "p1");
+        go_to(&mut app, need_item("p1", "n2"));
+        q.needs_you.remove(1);
+        app.set_queue(q.clone());
+        assert_eq!(top_selected(&app), need_item("p1", "n3"));
+        let say = "an entry of p1 is no longer listed";
+        assert_eq!(app.notice.as_deref(), Some(say));
+        assert!(rows(&app, w, h).join("\n").contains(say));
+        go_to(&mut app, task_item("p1", "b"));
+        q.plans[0].tasks.remove(1);
+        app.set_queue(q);
+        // The plan review line follows the removed task.
+        assert_eq!(top_selected(&app), plan_item("p1"));
+        assert_eq!(app.notice.as_deref(), Some("b of p1 is no longer listed"));
+    });
+}
+
+#[test]
+fn a_plan_that_leaves_the_queue_stays_on_the_stack_with_its_say() {
+    at_sizes(|w, h| {
+        let mut app = app_with(detail_queue());
+        open(&mut app, "p1");
+        app.set_queue(Queue::default());
+        assert_eq!(app.stack.len(), 2);
+        let all = rows(&app, w, h).join("\n");
+        assert!(all.contains("p1 is no longer in the queue."));
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.stack.len(), 1);
+    });
+}
+
+#[test]
+fn j_k_and_page_keys_scroll_the_text_of_a_detail() {
+    at_sizes(|w, h| {
+        let mut q = detail_queue();
+        q.needs_you[0].text = "word ".repeat(400);
+        let mut app = app_with(q);
+        open(&mut app, "p1");
+        let _ = rows(&app, w, h);
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!(app.stack[1].scroll, 1);
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.stack[1].scroll > 1);
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(app.stack[1].scroll, 0);
+    });
+}
+
+#[test]
+fn the_context_is_the_screen_on_top() {
+    let mut app = app_with(detail_queue());
+    open(&mut app, "p1");
+    assert!(app.context().contains("Decide the schema"));
+    assert!(app.selected_plan().is_some());
+}

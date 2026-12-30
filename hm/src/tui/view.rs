@@ -56,8 +56,8 @@ fn accent(app: &App) -> Style {
 }
 
 /// A key only a person presses, as a filled block.
-fn person_key(app: &App, key: &str) -> Span<'static> {
-    let style = if app.true_color {
+pub(super) fn person_key(rgb: bool, key: &str) -> Span<'static> {
+    let style = if rgb {
         Style::new().bg(ORANGE).fg(Color::Black)
     } else {
         selected()
@@ -463,7 +463,16 @@ fn wrapped(out: &mut Vec<Line<'static>>, text: &str, width: usize, indent: usize
     }
 }
 
-fn plan_lines(out: &mut Vec<Line<'static>>, app: &App, p: &QueuedPlan, width: usize) {
+/// The lines of a plan, after a blank one. Returns the index in `out` of the
+/// first line of each task, in the order of `p.tasks`. `rgb` is whether the
+/// keys may be drawn in 24-bit colour.
+pub(super) fn plan_lines(
+    out: &mut Vec<Line<'static>>,
+    rgb: bool,
+    p: &QueuedPlan,
+    width: usize,
+) -> Vec<usize> {
+    let mut task_lines = Vec::new();
     out.push(Line::default());
     heading(out, &format!("Plan {} · {}", p.id, plan_fact(p)), width);
     if let Some(goal) = &p.goal_first_line {
@@ -502,6 +511,7 @@ fn plan_lines(out: &mut Vec<Line<'static>>, app: &App, p: &QueuedPlan, width: us
         out.push(Line::default());
         heading(out, &format!("Tasks · {}", p.tasks.len()), width);
         for t in &p.tasks {
+            task_lines.push(out.len());
             let style = match t.state.as_str() {
                 "merged" => ok(),
                 "stalled" | "needs_person" | "cancelled" => bad(),
@@ -578,11 +588,62 @@ fn plan_lines(out: &mut Vec<Line<'static>>, app: &App, p: &QueuedPlan, width: us
     if p.actions.contains(&"approve") {
         out.push(Line::default());
         out.push(Line::from(vec![
-            person_key(app, "A"),
+            person_key(rgb, "A"),
             Span::raw(" approve this plan  "),
             Span::styled("[enter]", bold()),
             Span::raw(" what it approves"),
         ]));
+    }
+    task_lines
+}
+
+/// The lines of a queue entry that needs the person: what it is, its text,
+/// the actions that apply now and the pull request.
+pub(super) fn need_lines(out: &mut Vec<Line<'static>>, n: &Need, width: usize) {
+    heading(out, &format!("{} · {}", n.plan, need_label(n)), width);
+    wrapped(out, &n.text, width, 0, Style::new());
+    let other: Vec<&str> = n
+        .actions
+        .iter()
+        .copied()
+        .filter(|a| *a != "approve")
+        .collect();
+    if !other.is_empty() {
+        out.push(Line::default());
+        wrapped(
+            out,
+            &format!("Applies now, from the command line: {}", other.join(", ")),
+            width,
+            0,
+            dim(),
+        );
+    }
+    if let Some(url) = &n.pr_url {
+        wrapped(out, url, width, 0, dim());
+    }
+}
+
+/// The lines of a planner run: how it stands, its goal, its questions or why
+/// it failed.
+pub(super) fn planning_lines(out: &mut Vec<Line<'static>>, r: &plan_run::Listed, width: usize) {
+    heading(out, planning_state(r), width);
+    wrapped(out, &r.goal, width, 0, Style::new());
+    match &r.state {
+        plan_run::State::Ended(plan_run::Ended::Questions(questions)) => {
+            out.push(Line::default());
+            heading(out, "Questions", width);
+            for question in questions {
+                wrapped(out, &format!("? {}", one_line(question)), width, 0, warn());
+            }
+        }
+        plan_run::State::Ended(plan_run::Ended::Failed { reason }) => wrapped(
+            out,
+            &format!("[failed] {}", one_line(reason)),
+            width,
+            0,
+            bad(),
+        ),
+        _ => {}
     }
 }
 
@@ -596,28 +657,7 @@ pub fn evidence_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     };
     match &row {
         Row::Need(i) => {
-            let n = &q.needs_you[*i];
-            heading(&mut out, &format!("{} · {}", n.plan, need_label(n)), width);
-            wrapped(&mut out, &n.text, width, 0, Style::new());
-            let other: Vec<&str> = n
-                .actions
-                .iter()
-                .copied()
-                .filter(|a| *a != "approve")
-                .collect();
-            if !other.is_empty() {
-                out.push(Line::default());
-                wrapped(
-                    &mut out,
-                    &format!("Applies now, from the command line: {}", other.join(", ")),
-                    width,
-                    0,
-                    dim(),
-                );
-            }
-            if let Some(url) = &n.pr_url {
-                wrapped(&mut out, url, width, 0, dim());
-            }
+            need_lines(&mut out, &q.needs_you[*i], width);
         }
         Row::Task(pi, ti) => {
             let t = &q.plans[*pi].tasks[*ti];
@@ -641,37 +681,12 @@ pub fn evidence_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             }
         }
         Row::Planning(i) => {
-            let r = &q.planning[*i];
-            heading(&mut out, planning_state(r), width);
-            wrapped(&mut out, &r.goal, width, 0, Style::new());
-            match &r.state {
-                plan_run::State::Ended(plan_run::Ended::Questions(questions)) => {
-                    out.push(Line::default());
-                    heading(&mut out, "Questions", width);
-                    for question in questions {
-                        wrapped(
-                            &mut out,
-                            &format!("? {}", one_line(question)),
-                            width,
-                            0,
-                            warn(),
-                        );
-                    }
-                }
-                plan_run::State::Ended(plan_run::Ended::Failed { reason }) => wrapped(
-                    &mut out,
-                    &format!("[failed] {}", one_line(reason)),
-                    width,
-                    0,
-                    bad(),
-                ),
-                _ => {}
-            }
+            planning_lines(&mut out, &q.planning[*i], width);
         }
         Row::Plan(_) => {}
     }
     if let Some(p) = app.selected_plan() {
-        plan_lines(&mut out, app, p, width);
+        plan_lines(&mut out, app.true_color, p, width);
     }
     if app.peek_dir().is_some() && app.approvable().is_none() {
         out.push(Line::default());
@@ -722,7 +737,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             spans.extend(view_key("enter", "detail"));
             spans.extend(view_key("i", "write"));
             if app.approvable().is_some() {
-                spans.push(person_key(app, "A"));
+                spans.push(person_key(app.true_color, "A"));
                 spans.push(Span::raw(" approve  "));
             }
             if app.chat_busy {
@@ -735,7 +750,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             spans.extend(view_key("esc", "back to normal"));
         }
         Mode::Confirm { .. } => {
-            spans.push(person_key(app, "enter"));
+            spans.push(person_key(app.true_color, "enter"));
             spans.push(Span::raw(" approve  "));
             spans.extend(view_key("esc", "back"));
             spans.push(Span::styled("other keys are off while you confirm", dim()));
@@ -784,7 +799,7 @@ fn draw_confirm(f: &mut Frame, app: &App, body: Rect, plan: &str, typed: &str) {
         ]),
         Line::default(),
         Line::from(vec![
-            person_key(app, "enter"),
+            person_key(app.true_color, "enter"),
             Span::raw(format!(" approve {plan}  ")),
             Span::styled("[esc]", bold()),
             Span::raw(" back, nothing changes"),

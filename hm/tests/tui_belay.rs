@@ -400,6 +400,7 @@ fn a_wide_goal_is_cut_in_cells_and_ends_in_one_ellipsis() {
     at_sizes(|w, h| {
         let (row, pad) = body_row_text("中文字符".repeat(30), w, h);
         assert_eq!(row.matches('…').count(), 1, "{w}x{h}");
+        assert!(row.trim_end().ends_with('…'), "{w}x{h}: {row}");
         let cells = ratatui::text::Span::raw(row.trim_end()).width();
         assert!(cells <= (w - 2 * pad) as usize, "{w}x{h}: {cells}");
         assert!(row.contains('中'), "{w}x{h}");

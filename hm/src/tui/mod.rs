@@ -8,6 +8,10 @@
 pub mod belay;
 pub mod chat;
 pub mod dispatch;
+pub mod graph;
+pub mod graph_layout;
+pub mod graph_row;
+pub mod graph_trace;
 pub mod history;
 pub mod launch;
 pub mod view;

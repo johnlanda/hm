@@ -694,7 +694,7 @@ fn a_plan_detail_shows_its_tasks_its_needs_and_the_way_back() {
         assert!(all.contains(" b  · planned"), "{w}x{h}");
         assert!(all.contains("plan review"), "{w}x{h}");
         assert!(all.contains("Decide the schema") && all.contains("Waiting on a key"));
-        assert!(all.contains("Applies now, from the command line: clean"));
+        assert!(all.contains("Applies now: clean (press a)"));
         let sel = rows.iter().position(|r| r.contains("> ✗ ")).unwrap() as u16;
         let pad = if w >= 110 { 2 } else { 1 };
         assert!(

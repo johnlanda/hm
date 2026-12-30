@@ -656,7 +656,7 @@ pub(super) fn plan_lines(
 
 /// The lines of a queue entry that needs the person: what it is, its text,
 /// the actions that apply now and the pull request.
-pub(super) fn need_lines(out: &mut Vec<Line<'static>>, n: &Need, width: usize) {
+pub(super) fn need_lines(out: &mut Vec<Line<'static>>, n: &Need, width: usize, belay: bool) {
     heading(out, &format!("{} · {}", n.plan, need_label(n)), width);
     wrapped(out, &n.text, width, 0, Style::new());
     let other: Vec<&str> = n
@@ -669,7 +669,11 @@ pub(super) fn need_lines(out: &mut Vec<Line<'static>>, n: &Need, width: usize) {
         out.push(Line::default());
         wrapped(
             out,
-            &format!("Applies now, from the command line: {}", other.join(", ")),
+            &if belay {
+                format!("Applies now: {} (press a)", other.join(", "))
+            } else {
+                format!("Applies now, from the command line: {}", other.join(", "))
+            },
             width,
             0,
             dim(),
@@ -714,7 +718,7 @@ pub fn evidence_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     };
     match &row {
         Row::Need(i) => {
-            need_lines(&mut out, &q.needs_you[*i], width);
+            need_lines(&mut out, &q.needs_you[*i], width, false);
         }
         Row::Task(pi, ti) => {
             let t = &q.plans[*pi].tasks[*ti];

@@ -59,8 +59,14 @@ impl Drop for Turn {
 /// the entry the person has selected. Known limit: the hm and repository
 /// paths are written unquoted, so a path with a space or a character that
 /// session's `split_words` refuses is still rejected by the hook.
-pub fn system_prompt(repo: &Path, exe: &Path, context: &str) -> String {
+pub fn system_prompt(repo: &Path, exe: &Path, context: &str, belay: bool) -> String {
     let (hm, repo) = (exe.display(), repo.display());
+    let keys = if belay {
+        ": `A` approves a plan, `a` lists the actions (publish, clean up, cancel, stop, continue, \
+approve a rewording, hold, release, dismiss, start a supervisor) and `o` opens a pull request"
+    } else {
+        ""
+    };
     format!(
         "You are the chat pane of hm's terminal window, working in the repository {repo}. \
 A hook checks every tool call and refuses what is not listed here, so do not try variants.\n\
@@ -77,14 +83,20 @@ command per call, with no pipe, redirection, `&&`, `;` or subshell:\n\
   {hm} backlog list --repo {repo}\n\
   {hm} backlog show --repo {repo} --id <number>\n\
 Approving, publishing, cleaning up, cancelling and merging are the person's, done with keys \
-in this window. When one is needed, say which; do not attempt it.\n\
+in this window{keys}. When one is needed, say which; do not attempt it.\n\
 Answer in plain text without Markdown markup: the pane shows your text as written. Be brief.\n\n\
 The person has this entry selected in the queue:\n{context}"
     )
 }
 
 /// The command for one turn. `exe` is the `hm` that the hook runs.
-pub fn command(repo: &Path, session: Option<&str>, exe: &Path, context: &str) -> Command {
+pub fn command(
+    repo: &Path,
+    session: Option<&str>,
+    exe: &Path,
+    context: &str,
+    belay: bool,
+) -> Command {
     let settings = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
         "type": "command", "command": exe,
         "args": ["hook", "pre-tool", "--repo", repo, "--chat"],
@@ -94,7 +106,10 @@ pub fn command(repo: &Path, session: Option<&str>, exe: &Path, context: &str) ->
         .args(["--output-format", "stream-json", "--verbose"])
         .args(["--strict-mcp-config", "--setting-sources", ""])
         .args(["--settings", &settings.to_string()])
-        .args(["--append-system-prompt", &system_prompt(repo, exe, context)])
+        .args([
+            "--append-system-prompt",
+            &system_prompt(repo, exe, context, belay),
+        ])
         .current_dir(repo);
     if let Some(id) = session {
         cmd.args(["--resume", id]);
@@ -178,12 +193,13 @@ pub fn start(
     session: Option<&str>,
     context: &str,
     path: Option<&OsStr>,
+    belay: bool,
     sink: impl Fn(ChatEvent) + Send + 'static,
 ) -> Result<Turn> {
     let exe = std::fs::canonicalize(std::env::current_exe().context("finding this executable")?)
         .context("resolving this executable")?;
     crate::session_install::check_claude(path, Some(repo))?;
-    let mut cmd = command(repo, session, &exe, context);
+    let mut cmd = command(repo, session, &exe, context, belay);
     if let Some(path) = path {
         cmd.env("PATH", path);
     }
@@ -306,6 +322,7 @@ mod tests {
             Some("4f2a"),
             Path::new("/bin/hm"),
             "p42 acceptance gaps",
+            false,
         );
         let args: Vec<_> = cmd
             .get_args()
@@ -388,7 +405,7 @@ mod tests {
         let sink = move |ev| {
             let _ = tx.send(ev);
         };
-        let turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), sink).unwrap();
+        let turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), false, sink).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             ChatEvent::Session("s".into())
@@ -403,7 +420,7 @@ mod tests {
     #[test]
     fn an_old_claude_starts_nothing() {
         let dir = fake("old", "2.1.294", "echo ran > \"${0%/*}/marker\"");
-        let err = start(&dir, "hi", None, "", Some(dir.as_os_str()), |_| {})
+        let err = start(&dir, "hi", None, "", Some(dir.as_os_str()), false, |_| {})
             .err()
             .expect("an old claude is refused");
         assert!(err.to_string().contains("2.1.295"), "{err}");
@@ -445,7 +462,7 @@ mod tests {
         let sink = move |ev| {
             let _ = tx.send(ev);
         };
-        let _turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), sink).unwrap();
+        let _turn = start(&dir, "hi", None, "", Some(dir.as_os_str()), false, sink).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut events = Vec::new();
         loop {
@@ -479,7 +496,16 @@ mod tests {
         let sink = move |ev| {
             let _ = tx.send(ev);
         };
-        let _turn = start(&dir, "--help me", None, "", Some(dir.as_os_str()), sink).unwrap();
+        let _turn = start(
+            &dir,
+            "--help me",
+            None,
+            "",
+            Some(dir.as_os_str()),
+            false,
+            sink,
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().take_while(|e| *e != ChatEvent::Done).collect();
         assert_eq!(events, vec![ChatEvent::Session("s1".into())]);
         let got = std::fs::read_to_string(dir.join("in.txt")).unwrap();

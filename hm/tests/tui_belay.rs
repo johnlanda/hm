@@ -1859,3 +1859,55 @@ fn an_empty_draw_is_kept_so_a_later_refresh_announces_nothing() {
         );
     });
 }
+
+/// The overlay's log rows: inside the border, above the input line.
+fn log_rows(app: &App, w: u16, h: u16) -> Vec<String> {
+    let all = rows(app, w, h);
+    let top = all
+        .iter()
+        .position(|r| r.contains("CHAT · CLAUDE"))
+        .unwrap()
+        + 1;
+    let end = all.iter().rposition(|r| r.contains("│>")).unwrap();
+    all[top..end].to_vec()
+}
+
+fn long_chat(app: &mut App) {
+    use hm::tui::ChatLine;
+    for i in 0..60 {
+        app.chat.push(ChatLine::Claude(format!("note {i:02}")));
+    }
+}
+
+#[test]
+fn a_scrolled_back_overlay_stays_still_when_text_arrives() {
+    use hm::tui::chat::ChatEvent;
+    let mut app = belay_app();
+    long_chat(&mut app);
+    press(&mut app, KeyCode::Char('i'));
+    app.chat_busy = true;
+    rows(&app, 100, 30);
+    press(&mut app, KeyCode::PageUp);
+    let before = log_rows(&app, 100, 30);
+    assert!(app.chat_scroll > 0);
+    app.on_chat(ChatEvent::Text("word ".repeat(60)));
+    assert_eq!(log_rows(&app, 100, 30), before);
+    app.on_chat(ChatEvent::Done);
+    assert_eq!(log_rows(&app, 100, 30), before);
+}
+
+#[test]
+fn an_overlay_at_the_end_shows_the_last_line_of_new_text() {
+    use hm::tui::chat::ChatEvent;
+    let mut app = belay_app();
+    long_chat(&mut app);
+    press(&mut app, KeyCode::Char('i'));
+    rows(&app, 100, 30);
+    app.on_chat(ChatEvent::Text("first\nthe very last line".into()));
+    assert_eq!(app.chat_scroll, 0);
+    let log = log_rows(&app, 100, 30);
+    assert!(
+        log.last().unwrap().contains("the very last line"),
+        "{log:?}"
+    );
+}

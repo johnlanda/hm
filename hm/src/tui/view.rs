@@ -455,6 +455,7 @@ fn draw_chat(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [log, input] = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(inner);
+    app.chat_width.set(log.width as usize);
     let lines = chat_lines(app, log.width as usize);
     if lines.is_empty() {
         let hint = "Ask about the queue, a plan or the code. Claude reads; it cannot approve, \

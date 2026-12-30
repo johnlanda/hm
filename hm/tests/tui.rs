@@ -566,3 +566,45 @@ fn a_small_or_16_colour_terminal_gets_the_knot_and_the_name_as_text() {
         assert!(s.contains(text), "{text:?} is not in:\n{s}");
     }
 }
+
+fn note_rows(s: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| l.contains("note "))
+        .map(String::from)
+        .collect()
+}
+
+fn classic_long_chat() -> App {
+    use hm::tui::ChatLine;
+    let mut app = app();
+    app.focus = Focus::Chat;
+    for i in 0..60 {
+        app.chat.push(ChatLine::Claude(format!("note {i:02}")));
+    }
+    app
+}
+
+#[test]
+fn a_scrolled_back_classic_chat_stays_still_when_text_arrives() {
+    let mut app = classic_long_chat();
+    app.chat_busy = true;
+    screen(&app, 120, 40);
+    press(&mut app, KeyCode::PageUp);
+    assert!(app.chat_scroll > 0);
+    let before = note_rows(&screen(&app, 120, 40));
+    assert!(!before.is_empty());
+    app.on_chat(ChatEvent::Text("word ".repeat(60)));
+    assert_eq!(note_rows(&screen(&app, 120, 40)), before);
+    app.on_chat(ChatEvent::Done);
+    assert_eq!(note_rows(&screen(&app, 120, 40)), before);
+}
+
+#[test]
+fn a_classic_chat_at_the_end_shows_the_last_line_of_new_text() {
+    let mut app = classic_long_chat();
+    screen(&app, 120, 40);
+    app.on_chat(ChatEvent::Text("first\nthe very last line".into()));
+    assert_eq!(app.chat_scroll, 0);
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("the very last line"), "{s}");
+}

@@ -7,6 +7,7 @@
 
 pub mod belay;
 pub mod chat;
+pub mod dispatch;
 pub mod launch;
 pub mod view;
 
@@ -110,7 +111,26 @@ pub struct Shown {
     pub destination_hash: String,
 }
 
+/// Where Belay shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Dispatch,
+}
+
+/// One screen of the stack, with what is selected on it and how far it is
+/// scrolled: `scroll` is the first body line drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dest {
+    pub screen: Screen,
+    pub selected: Option<dispatch::Item>,
+    pub scroll: usize,
+}
+
 pub struct App {
+    /// The screens of Belay; Dispatch is at the bottom.
+    pub stack: Vec<Dest>,
+    /// The height of the body at the last draw; 0 before the first.
+    pub body_height: std::cell::Cell<usize>,
     pub repo_name: String,
     pub queue: Queue,
     pub queue_error: Option<String>,
@@ -147,6 +167,12 @@ pub struct App {
 impl App {
     pub fn new(repo_name: impl Into<String>) -> Self {
         App {
+            stack: vec![Dest {
+                screen: Screen::Dispatch,
+                selected: None,
+                scroll: 0,
+            }],
+            body_height: std::cell::Cell::new(0),
             repo_name: repo_name.into(),
             queue: Queue::default(),
             queue_error: None,
@@ -242,6 +268,9 @@ impl App {
     /// Replace the queue, keeping the selection on the same entry when it is
     /// still listed.
     pub fn set_queue(&mut self, queue: Queue) {
+        if !self.classic {
+            belay::reselect(self, &queue);
+        }
         let before = self.selected_row().map(|r| self.row_id(&r));
         self.queue = queue;
         self.queue_error = None;

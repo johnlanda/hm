@@ -384,6 +384,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                     "conflicts_with",
                     "forecast",
                     "key",
+                    "needs",
                     "parent",
                     "pr_url",
                     "proposal",
@@ -413,7 +414,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
         json!({"key": "c", "title": "Title of c", "state": "needs_person",
                "waits_on": "stalled", "waits_for": null, "forecast": null, "conflicts_with": null, "pr_url": null, "thread": "p1-c-1",
                "run_dir": run_dir("p1-c-1"), "blocking_per_round": [2, 1], "cleaned": null,
-               "reason": "stalled", "parent": null, "attempt": 1, "starts_used": 1,
+               "reason": "stalled", "parent": null, "needs": [], "attempt": 1, "starts_used": 1,
                "starts_allowed": 2, "cleanup": [], "actions": ["cancel", "continue"], "proposal": null})
     );
     assert_eq!(
@@ -422,7 +423,7 @@ fn queue_json_has_exactly_the_fields_and_the_expected_values() {
                "waits_on": "https://github.com/org/repo/pull/1", "waits_for": null, "forecast": null, "conflicts_with": null,
                "pr_url": "https://github.com/org/repo/pull/1", "thread": null,
                "run_dir": null, "blocking_per_round": null, "cleaned": null,
-               "reason": null, "parent": null, "attempt": null, "starts_used": 0,
+               "reason": null, "parent": null, "needs": [], "attempt": null, "starts_used": 0,
                "starts_allowed": 2, "cleanup": [], "actions": [], "proposal": null})
     );
     // Only an approved plan has a limit of starts to report.
@@ -786,6 +787,42 @@ fn a_plan_that_does_not_load_is_listed_from_the_database_and_cannot_be_cancelled
     let o = fx.hm(&["cancel", &id, "a"]).output().unwrap();
     assert!(!o.status.success());
     assert_eq!(fx.state(&id, "a").0, "planned");
+}
+
+#[test]
+fn a_task_lists_the_keys_it_needs_in_plan_order() {
+    let fx = Fx::new();
+    imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["key"], "a");
+    assert_eq!(tasks[0]["needs"], json!([]));
+    assert_eq!(tasks[1]["key"], "b");
+    assert_eq!(tasks[1]["needs"], json!(["a"]));
+}
+
+#[test]
+fn a_plan_that_does_not_load_gives_no_needs() {
+    let fx = Fx::new();
+    let id = imported(&fx, &[("a", &[]), ("b", &["a"])]);
+    fx.ok(&["plan", "approve", &id]);
+    work::ensure_tasks(
+        &mut fx.db(),
+        &id,
+        &plan::load_stored(&id, &fx.repo).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.repo.join(".hm/config.yaml"),
+        "version: 1\ngate: \"true\"\nwork:\n  max_tasks: 1\n\
+         publish:\n  repo: org/repo\n  remote: origin\n  branch: main\n",
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&fx.ok(&["queue", "--json"])).unwrap();
+    assert_eq!(v["plans"][0]["approval"], "changed");
+    let tasks = v["plans"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t["needs"] == json!([])));
 }
 
 #[test]

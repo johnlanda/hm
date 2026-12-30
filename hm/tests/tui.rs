@@ -25,6 +25,7 @@ fn task(key: &str, state: &str) -> QueuedTask {
         cleaned: None,
         reason: None,
         parent: None,
+        needs: Vec::new(),
         attempt: Some(1),
         starts_used: 1,
         starts_allowed: Some(3),

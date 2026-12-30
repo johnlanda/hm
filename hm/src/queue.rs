@@ -49,7 +49,7 @@ impl Approval {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueuedTask {
     pub key: String,
     /// The plan's title; `None` for a task the plan does not list.
@@ -78,6 +78,9 @@ pub struct QueuedTask {
     pub reason: Option<String>,
     /// The `parent_key` of the task's first attempt.
     pub parent: Option<String>,
+    /// The keys the stored plan says the task needs, in plan order; empty when
+    /// the task is not in the stored plan or the plan does not load.
+    pub needs: Vec<String>,
     /// The number of the task's newest attempt.
     pub attempt: Option<i64>,
     /// The number of attempts the task has.
@@ -1669,6 +1672,12 @@ fn plans(
                 let conflict = (row.state == "pr_open")
                     .then(|| snap.conflicts.get(&(id.clone(), row.key.clone())).cloned())
                     .flatten();
+                let needs = loaded
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.tasks.iter().find(|x| x.key == row.key))
+                    .map(|x| x.needs.clone())
+                    .unwrap_or_default();
                 QueuedTask {
                     forecast: forecast
                         .as_ref()
@@ -1690,6 +1699,7 @@ fn plans(
                     cleaned,
                     reason: row.reason,
                     parent: all.first().and_then(|a| a.parent_key.clone()),
+                    needs,
                     attempt: attempt.map(|a| a.number),
                     starts_used,
                     starts_allowed,
@@ -2036,6 +2046,7 @@ fn task_json(t: &QueuedTask) -> Value {
         "cleaned": t.cleaned,
         "reason": t.reason,
         "parent": t.parent,
+        "needs": t.needs,
         "attempt": t.attempt,
         "starts_used": t.starts_used,
         "starts_allowed": t.starts_allowed,

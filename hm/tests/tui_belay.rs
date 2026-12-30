@@ -947,3 +947,147 @@ fn the_context_is_the_screen_on_top() {
     assert!(app.context().contains("Decide the schema"));
     assert!(app.selected_plan().is_some());
 }
+
+fn ctrl(app: &mut App, c: char) -> Option<Effect> {
+    app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn type_in(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn shows(app: &App, w: u16, h: u16, s: &str) -> bool {
+    rows(app, w, h).iter().any(|r| r.contains(s))
+}
+
+#[test]
+fn the_draft_is_kept_when_the_overlay_is_closed_and_shown_when_it_is_opened() {
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        press(&mut app, KeyCode::Char('i'));
+        type_in(&mut app, "hello");
+        assert!(shows(&app, w, h, "CHAT · CLAUDE"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!shows(&app, w, h, "CHAT · CLAUDE"));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(shows(&app, w, h, "> hello"), "{w}x{h}");
+    });
+}
+
+#[test]
+fn a_reorder_leaves_the_draft_and_the_selected_plan() {
+    at_sizes(|w, h| {
+        let mut q = waiting_plans(&["p1", "p2"]);
+        let mut app = app_with(q.clone());
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('i'));
+        type_in(&mut app, "hello");
+        q.plans.reverse();
+        app.set_queue(q);
+        assert!(shows(&app, w, h, "> hello"), "{w}x{h}");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(selected(&app), plan_item("p2"));
+        let y = rows(&app, w, h)
+            .iter()
+            .position(|r| r.contains("> p2"))
+            .unwrap() as u16;
+        let pad = if w >= 110 { 2 } else { 1 };
+        let b = buffer(&app, w, h);
+        assert!(b[(pad, y)].modifier.contains(Modifier::REVERSED));
+    });
+}
+
+#[test]
+fn typed_keys_are_the_draft_and_enter_sends_it() {
+    let mut app = belay_app();
+    press(&mut app, KeyCode::Char('i'));
+    type_in(&mut app, "qjh/?A");
+    assert_eq!(app.input, "qjh/?A");
+    assert_eq!(app.mode, Mode::Write);
+    assert_eq!(ctrl(&mut app, 'a'), None);
+    assert_eq!(app.input, "qjh/?A");
+    app.input = "hello".into();
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Effect::Send("hello".into()))
+    );
+    assert!(app.chat_busy);
+    // Busy: enter sends nothing.
+    type_in(&mut app, "more");
+    assert_eq!(press(&mut app, KeyCode::Enter), None);
+}
+
+#[test]
+fn ctrl_x_interrupts_only_while_claude_is_busy() {
+    let mut app = belay_app();
+    assert_eq!(ctrl(&mut app, 'x'), None);
+    app.chat_busy = true;
+    assert_eq!(ctrl(&mut app, 'x'), Some(Effect::Interrupt));
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(ctrl(&mut app, 'x'), Some(Effect::Interrupt));
+    at_sizes(|w, h| {
+        let keys = "enter send  esc close, draft kept  ctrl-x interrupt";
+        assert!(shows(&app, w, h, keys), "{w}x{h}");
+    });
+    app.chat_busy = false;
+    assert_eq!(ctrl(&mut app, 'x'), None);
+    at_sizes(|w, h| {
+        assert!(shows(&app, w, h, "enter send  esc close, draft kept"));
+        assert!(!shows(&app, w, h, "ctrl-x interrupt"));
+    });
+}
+
+#[test]
+fn a_long_wide_draft_shows_its_end() {
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        press(&mut app, KeyCode::Char('i'));
+        type_in(&mut app, &"字".repeat(100));
+        type_in(&mut app, "END");
+        assert!(shows(&app, w, h, "END"), "{w}x{h}");
+    });
+}
+
+#[test]
+fn page_down_works_after_the_window_grows() {
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        for i in 0..80 {
+            let line = hm::tui::ChatLine::Tool(format!("tool {i:02}"));
+            app.chat.push(line);
+        }
+        press(&mut app, KeyCode::Char('i'));
+        // An offset left over from a smaller window is above the maximum.
+        app.chat_scroll = 500;
+        assert!(shows(&app, w, h, "tool 00"), "{w}x{h}");
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.chat_scroll < 80, "{w}x{h}");
+        assert!(!shows(&app, w, h, "tool 00"), "{w}x{h}");
+        // One page on from the first line: neither end is in view.
+        assert!(!shows(&app, w, h, "tool 79"), "{w}x{h}");
+    });
+}
+
+#[test]
+fn page_up_and_page_down_scroll_the_chat() {
+    at_sizes(|w, h| {
+        let mut app = belay_app();
+        for i in 0..80 {
+            let line = hm::tui::ChatLine::Tool(format!("tool {i:02}"));
+            app.chat.push(line);
+        }
+        press(&mut app, KeyCode::Char('i'));
+        assert!(shows(&app, w, h, "tool 79") && !shows(&app, w, h, "tool 00"));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        assert!(shows(&app, w, h, "tool 00") && !shows(&app, w, h, "tool 79"));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        assert!(shows(&app, w, h, "tool 79"), "{w}x{h}");
+    });
+}

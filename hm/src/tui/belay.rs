@@ -13,6 +13,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::dispatch::{self, DispatchRow, Item, Mark, PlanRow};
+use super::graph::{Layout, Row, RowTask, TaskNeeds};
+use super::graph_layout;
+use super::graph_row;
+use super::graph_trace;
 use super::history;
 use super::view::{self, WIDE};
 use super::{App, ChatLine, Dest, Effect, Mode, Pending, Screen};
@@ -85,6 +89,15 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
         }
         KeyCode::Char('A') => {
             app.begin_approval();
+            None
+        }
+        KeyCode::Char('t') => {
+            if let Some(d) = app.stack.last_mut()
+                && matches!(d.screen, Screen::Plan(_))
+                && matches!(d.selected, Some(Item::Task { .. }))
+            {
+                d.trace = !d.trace;
+            }
             None
         }
         KeyCode::Char('i') => {
@@ -296,11 +309,9 @@ fn enter(app: &mut App) -> Option<Effect> {
         Screen::Dispatch | Screen::History => {
             let dest = match selected? {
                 Item::Plan(id) => {
-                    let first = app.queue.plans.iter().find(|p| p.id == id);
-                    let first = first.and_then(|p| p.tasks.first()).map(|t| Item::Task {
-                        plan: id.clone(),
-                        key: t.key.clone(),
-                    });
+                    let first = dispatch::detail_items(&app.queue, &id)
+                        .into_iter()
+                        .find(|i| matches!(i, Item::Task { .. }));
                     Dest::new(Screen::Plan(id), first)
                 }
                 Item::Planning(id) => Dest::new(Screen::Planning(id), None),
@@ -429,8 +440,14 @@ fn scroll_by(app: &mut App, down: bool, page: bool) -> Option<Effect> {
         return None;
     }
     if screen != Screen::Dispatch {
+        let (sel, trace) = app
+            .stack
+            .last()
+            .map_or((None, false), |d| (d.selected.clone(), d.trace));
         let len = if width > 0 {
-            screen_body(&app.queue, &screen, width, None).0.len()
+            screen_body(&app.queue, &screen, width, sel.as_ref(), trace, false)
+                .0
+                .len()
         } else {
             usize::MAX
         };
@@ -477,7 +494,9 @@ fn line_of(app: &App, item: &Item) -> Option<usize> {
         Screen::History => items_of(app, screen).iter().position(|i| i == item),
         Screen::Plan(_) => {
             let width = app.body_width.get();
-            let (_, at) = screen_body(&app.queue, screen, width, None);
+            let d = app.stack.last()?;
+            let sel = d.selected.as_ref();
+            let (_, at) = screen_body(&app.queue, screen, width, sel, d.trace, false);
             at.into_iter().find(|(i, _)| i == item).map(|(_, l)| l)
         }
         Screen::Planning(_) => None,
@@ -540,7 +559,7 @@ pub(super) fn context(app: &App) -> String {
         (screen, _) => screen.clone(),
     };
     let mut out = String::new();
-    for line in screen_body(q, &screen, 100, None).0 {
+    for line in screen_body(q, &screen, 100, None, false, true).0 {
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         out.push_str(text.trim_end());
         out.push('\n');
@@ -555,9 +574,11 @@ fn screen_body(
     screen: &Screen,
     width: usize,
     selected: Option<&Item>,
+    trace: bool,
+    plain: bool,
 ) -> (Vec<Line<'static>>, Vec<(Item, usize)>) {
     match screen {
-        Screen::Plan(id) => plan_body(q, id, width, selected),
+        Screen::Plan(id) => plan_body(q, id, width, selected, trace, plain),
         Screen::Planning(id) => {
             let mut out = Vec::new();
             match q.planning.iter().find(|r| &r.id == id) {
@@ -581,11 +602,51 @@ fn led(mut line: Line<'static>, on: bool) -> Line<'static> {
     line
 }
 
+/// The layout of a plan's tasks and what each row shows, in row order. A plan
+/// that does not load is one lane with no lines, in queue order.
+pub(super) fn plan_graph(p: &QueuedPlan) -> (Layout, Vec<RowTask>) {
+    let layout = if p.load_error.is_some() {
+        let rows = p.tasks.iter().enumerate().map(|(i, t)| Row {
+            task: i,
+            key: t.key.clone(),
+            lane: 0,
+            needs: Vec::new(),
+        });
+        Layout {
+            rows: rows.collect(),
+            lanes: 1,
+        }
+    } else {
+        let input: Vec<TaskNeeds> = (p.tasks.iter())
+            .map(|t| TaskNeeds {
+                key: t.key.clone(),
+                needs: t.needs.clone(),
+            })
+            .collect();
+        graph_layout::layout(&input)
+    };
+    let tasks = (layout.rows.iter())
+        .map(|r| {
+            let t = &p.tasks[r.task];
+            RowTask {
+                key: t.key.clone(),
+                state: t.state.clone(),
+                waits_on: t.waits_on.clone(),
+                pr_url: t.pr_url.clone(),
+                blocking_per_round: t.blocking_per_round.clone().unwrap_or_default(),
+            }
+        })
+        .collect();
+    (layout, tasks)
+}
+
 fn plan_body(
     q: &Queue,
     id: &str,
     width: usize,
     selected: Option<&Item>,
+    trace: bool,
+    plain: bool,
 ) -> (Vec<Line<'static>>, Vec<(Item, usize)>) {
     let Some(p) = q.plans.iter().find(|p| p.id == id) else {
         return (vec![gone(id)], Vec::new());
@@ -595,18 +656,47 @@ fn plan_body(
     let task_lines = view::plan_lines(&mut out, false, p, width);
     // The blank line that opens a plan's lines is not wanted at the top.
     out.remove(0);
-    let mut at: Vec<(Item, usize)> = p
-        .tasks
-        .iter()
-        .zip(task_lines)
-        .map(|(t, line)| {
-            let item = Item::Task {
-                plan: id.to_string(),
-                key: t.key.clone(),
-            };
-            (item, line - 1)
-        })
-        .collect();
+    let item = |key: &str| Item::Task {
+        plan: id.to_string(),
+        key: key.to_string(),
+    };
+    let mut at: Vec<(Item, usize)> = Vec::new();
+    if plain || p.tasks.is_empty() {
+        for (t, line) in p.tasks.iter().zip(task_lines) {
+            at.push((item(&t.key), line - 1));
+        }
+    } else {
+        // Where the task lines end: the lines of the plan without what follows.
+        let mut head = p.clone();
+        head.acceptance = None;
+        head.actions.clear();
+        let mut scratch = Vec::new();
+        view::plan_lines(&mut scratch, false, &head, width);
+        let end = scratch.len() - 1;
+        let start = task_lines[0] - 1;
+        let (layout, tasks) = plan_graph(p);
+        let rows = layout.rows.len();
+        let sel = selected.and_then(|s| (0..rows).find(|&r| *s == item(&layout.rows[r].key)));
+        let tr = sel
+            .filter(|_| trace)
+            .map(|s| graph_trace::trace(&layout, s));
+        let w = width.saturating_sub(2);
+        let cells = graph_row::lane_cells(layout.lanes, w);
+        let mut block: Vec<Line<'static>> = (0..rows)
+            .map(|r| graph_row::row_line(&layout, r, &tasks, tr.as_ref(), cells, w))
+            .collect();
+        for (r, row) in layout.rows.iter().enumerate() {
+            at.push((item(&row.key), start + r));
+        }
+        block.extend(graph_row::footer_lines(
+            &layout,
+            tr.as_ref(),
+            sel,
+            cells,
+            width,
+        ));
+        out.splice(start..end, block);
+    }
     if p.review_dir.is_some() {
         out.push(Line::default());
         at.push((Item::Plan(id.to_string()), out.len()));
@@ -649,13 +739,17 @@ fn select(app: &mut App, item: Option<Item>) {
         }
         return settle_history(app);
     }
+    // Measure the body as it is drawn with the incoming selection.
+    let Some(dest) = app.stack.last_mut() else {
+        return;
+    };
+    dest.selected = item.clone();
     let line = item.as_ref().and_then(|i| line_of(app, i));
     let known = app.body_height.get() > 0;
     let height = app.body_height.get().max(1);
     let Some(dest) = app.stack.last_mut() else {
         return;
     };
-    dest.selected = item;
     if let (Some(line), true) = (line, known) {
         dest.scroll = visible(dest.scroll, line, height);
     }
@@ -872,7 +966,8 @@ fn draw_detail(f: &mut Frame, app: &App, body: Rect) {
     } else if app.detail.is_some() {
         (loaded_lines(app, width), None, app.evidence_scroll as usize)
     } else {
-        let (lines, at) = screen_body(&app.queue, &dest.screen, width, dest.selected.as_ref());
+        let sel = dest.selected.as_ref();
+        let (lines, at) = screen_body(&app.queue, &dest.screen, width, sel, dest.trace, false);
         let line = dest
             .selected
             .as_ref()

@@ -219,9 +219,10 @@ pub fn detail_items(q: &Queue, id: &str) -> Vec<Item> {
     let Some(p) = q.plans.iter().find(|p| p.id == id) else {
         return Vec::new();
     };
-    let tasks = p.tasks.iter().map(|t| Item::Task {
+    let (layout, _) = super::belay::plan_graph(p);
+    let tasks = layout.rows.into_iter().map(|r| Item::Task {
         plan: id.to_string(),
-        key: t.key.clone(),
+        key: r.key,
     });
     let review = p.review_dir.is_some().then(|| Item::Plan(id.to_string()));
     let needs = q

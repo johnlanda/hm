@@ -364,7 +364,7 @@ Marks: `✓` merged, `▶` running, `✗` stalled or needs a person, `◆` pull 
 
 **History** (`h` or `l` switches tabs, each keeping its selection) lists finished plans, newest first by the time they finished (else were approved), as `<id>  <merged>/<total>  <goal>`. `PageDown` and `PageUp` move a page; the last line says `rows 1-20 of 57`. `/` finds on the id, the first goal line, a task key or a path any task of the plan plans to change; the paths load in the background (`paths loading`), and a plan matches by them once loaded.
 
-`enter` on a plan opens its detail: the tasks, the plan review and the entries that need you, each selectable. `enter` on a task or entry reads its transcript, or, for a plan that can be approved, what approving it approves (the plan, its tasks and the destination); `esc` drops that text, then leaves the detail. `J`, `K`, `PageDown` and `PageUp` scroll.
+`enter` on a plan opens its detail: the tasks drawn as a graph, the plan review and the entries that need you, each selectable. Each task is one row, in an order that puts a task below the tasks it needs: a lane area, then the key, its mark and its state, then the pull request, review rounds or what it waits on. The task's mark sits in its lane; a line runs down the lane from a task to the task that needs it, and a corner joins a fork or a join. The line into a task that is not started yet is dashed (`┆`, a solid line is `│`). When the lanes do not fit, the last ones fold into one column that says `+N`, and a line under the graph names the needs of the selected task. A plan whose stored plan does not load is drawn as one lane with no lines. The row order and lanes depend only on the keys and needs, so a change of state never moves a task. `t` on a task traces it: its upstream rows say `upstream`, its downstream rows `downstream`, the rest are dimmed as `other branch`, and a line gives the two counts. The trace follows the selection while it is on a task, and `t` again turns it off. `enter` on a task or entry reads its transcript, or, for a plan that can be approved, what approving it approves (the plan, its tasks and the destination); `esc` drops that text, then leaves the detail. `J`, `K`, `PageDown` and `PageUp` scroll.
 
 `i` opens the chat with Claude over the window; it knows the screen you are on, and runs under the session hook, so it is read-only: it may read and search files but changes nothing. Type, `enter` sends, `esc` closes it with the draft kept, `ctrl-x` interrupts a reply in progress, except while the plan id of an approval is being typed, where it is not an interrupt.
 
@@ -378,6 +378,7 @@ To approve a plan, open its detail, press `enter` on a task to read the preview,
 | `h` `l` | switch between Dispatch and History |
 | `/` | find (`enter` keeps it, `esc` clears it) |
 | `i`, `ctrl-x` | chat; interrupt Claude |
+| `t` | on a plan's task: trace its upstream and downstream tasks on or off |
 | `A` | approve the shown plan by typing its id |
 | `r`, `?`, `q` | refresh now; list the keys; quit |
 
